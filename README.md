@@ -6,6 +6,41 @@
 
 ---
 
+## English · Download & Coexisting With Other Mods (Easiest First)
+
+> GitHub Releases limits single files to 2 GiB, so download **both** **`WitcherGuide-v0.2.2-alpha.7z.001`** (`1.46 GiB`) and **`WitcherGuide-v0.2.2-alpha.7z.002`** (`1.10 GiB`) from [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases) into the **same folder**, right-click `.001` with **7-Zip** → **Extract Here** (`WitcherGuide/`, ~`2.98 GiB` unpacked).
+
+### Launch Options (From Easiest to Advanced)
+
+1. **Method 1 · Easiest Standalone Launch (No Other Mods)**
+   - Double-click **`WitcherGuide\WitcherGuide.exe`**.
+   - Automatically disables EAC and launches Steam ELDEN RING offline via bundled Mod Engine 3 (`me3-0.13.0`), starting both the bilingual HUD and DX12 3D ground trails.
+   - *(Make sure `eldenring.exe` is completely closed before launching so ME3 can load the native DLL.)*
+
+2. **Method 2 · Recommended for Coexisting With Other ME3 Mods (Just 2 Lines, Auto-HUD!)**
+   - `v0.2.2-alpha` introduces **native ME3 auto-HUD launch** — you don't even need to click `WitcherGuide.exe`.
+   - Append these 2 lines to your own `.me3` profile (**reference the original path; do NOT copy the DLL out of `WitcherGuide/`**):
+     ```toml
+     [[natives]]
+     path = "D:\YourPath\WitcherGuide\app\ground-guide\elden_ground_guide.dll"
+     ```
+   - Launch ELDEN RING through your own ME3 profile as usual: `elden_ground_guide.dll` automatically launches sibling `GuideTestHud.exe` with the bundled `.NET` runtime and connects 3D ground trails alongside your other mods! *(Opt-out anytime via `"auto_launch_hud_from_dll": false` in `user-config.json`.)*
+
+3. **Method 3 · Built-in `.me3` Profile / Mod Managers (ME3 Manager / Vortex / Mod Organizer 2)**
+   - The root folder ships a portable relative-path profile **`WitcherGuide\witcherguide-mod.me3`** (`me3 launch --profile WitcherGuide\witcherguide-mod.me3`).
+   - Compatible with **ME3 Manager**, **Vortex** (hardlink & cross-drive symlink), and **Mod Organizer 2** (USVFS), keeping a clean single top-level `WitcherGuide/` root with zero stray runtime DLLs.
+
+4. **Method 4 · Coexisting With Mod Engine 2 (ME2)**
+   - Add the original path `"D:\YourPath\WitcherGuide\app\ground-guide\elden_ground_guide.dll"` to `external_dlls` in `config_eldenring.toml`, then launch via ME2 — HUD & 3D trails start automatically.
+
+### What's New in `v0.2.2-alpha` (vs `v0.2.0-alpha`)
+- **ME3 / Mod Manager Native Support (Option C):** Auto-launch sibling HUD from `elden_ground_guide.dll` (duplicate-launch safe, Vortex symlink & MO2 USVFS aware, 0 static DX12 imports), relative-path `witcherguide-mod.me3`, and already-running-game launcher guard.
+- **Complete English Feedback Dialog & Portable UI Cleanup:** Full English localization for Feedback Submit/History/Screenshot Preview/Search/Errors, clean portable History buttons, and sanitized `feedback-categories.json` (0 internal dev ticket IDs).
+- **Live Teardrop Scarab Nearby Markers:** Fixed `NearbyCollectibles` so 86 fixed live `c4191` Teardrop Scarabs surface cleanly instead of being hidden as `enemy_drop`.
+- **16 Real-Play Feedback Fixes (offline-verified, `fieldVerified = 0`):** Stormveil live lift plate-vs-lever detection & Gostoc shortcut, Rampart drop, Chapel/Upper Yard order, 6-phase Roderika/Hewg ESD targeting, Lightning Scarab / Morningstar Scarab ordering, Rampart/Stormgate/Church of Pilgrimage clipping fixes (`t43_34` rebake), loop erasure, ≤1000m cross-world walk-first routing with portal/partial-route guards, and Evergaol Stonesword Key imp statue targeting.
+
+---
+
 ## 简体中文 · 下载与与其他 Mod 共存启动指南（从最容易开始）
 
 > GitHub Releases 限制单文件不超过 2 GiB，请前往 [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases) 将 **`WitcherGuide-v0.2.2-alpha.7z.001`**（`1.46 GiB`）和 **`WitcherGuide-v0.2.2-alpha.7z.002`**（`1.10 GiB`）下载到**同一个文件夹**，用 **7-Zip** 右键 `.001` → **提取到当前位置**，得到完整的 `WitcherGuide/` 目录（约 `2.98 GiB`）。
@@ -52,41 +87,6 @@
 - **16 项最新实机反馈修复（离线验证，尚未真机复走）**：
   - **史东薇尔城（8 项）**：外墙深坑与兵器库升降机实时状态检测（踏空指机关、到位直指踩点）、葛托克单向电梯捷径、城墙塔安全下落、教堂/庭院上层收集顺序调整、罗德莉卡与修古 6 阶段对话导航精准拆分；
   - **宁姆格福 & 啜泣半岛（8 项）**：雷击圣甲虫收集顺序修正、晨星锤圣甲虫提前、城墙前方高落差收紧、风暴关卡与巡礼教堂穿模治本（重烘 `t43_34`）、歌唱蝙蝠路线消环、≤1000m 跨世界洞口支持直导（赐福传送可选，同时防传送门/残线劫持）、监牢石剑钥匙石像前置指向。
-
----
-
-## English · Download & Coexisting With Other Mods (Easiest First)
-
-> GitHub Releases limits single files to 2 GiB, so download **both** **`WitcherGuide-v0.2.2-alpha.7z.001`** (`1.46 GiB`) and **`WitcherGuide-v0.2.2-alpha.7z.002`** (`1.10 GiB`) from [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases) into the **same folder**, right-click `.001` with **7-Zip** → **Extract Here** (`WitcherGuide/`, ~`2.98 GiB` unpacked).
-
-### Launch Options (From Easiest to Advanced)
-
-1. **Method 1 · Easiest Standalone Launch (No Other Mods)**
-   - Double-click **`WitcherGuide\WitcherGuide.exe`**.
-   - Automatically disables EAC and launches Steam ELDEN RING offline via bundled Mod Engine 3 (`me3-0.13.0`), starting both the bilingual HUD and DX12 3D ground trails.
-   - *(Make sure `eldenring.exe` is completely closed before launching so ME3 can load the native DLL.)*
-
-2. **Method 2 · Recommended for Coexisting With Other ME3 Mods (Just 2 Lines, Auto-HUD!)**
-   - `v0.2.2-alpha` introduces **native ME3 auto-HUD launch** — you don't even need to click `WitcherGuide.exe`.
-   - Append these 2 lines to your own `.me3` profile (**reference the original path; do NOT copy the DLL out of `WitcherGuide/`**):
-     ```toml
-     [[natives]]
-     path = "D:\YourPath\WitcherGuide\app\ground-guide\elden_ground_guide.dll"
-     ```
-   - Launch ELDEN RING through your own ME3 profile as usual: `elden_ground_guide.dll` automatically launches sibling `GuideTestHud.exe` with the bundled `.NET` runtime and connects 3D ground trails alongside your other mods! *(Opt-out anytime via `"auto_launch_hud_from_dll": false` in `user-config.json`.)*
-
-3. **Method 3 · Built-in `.me3` Profile / Mod Managers (ME3 Manager / Vortex / Mod Organizer 2)**
-   - The root folder ships a portable relative-path profile **`WitcherGuide\witcherguide-mod.me3`** (`me3 launch --profile WitcherGuide\witcherguide-mod.me3`).
-   - Compatible with **ME3 Manager**, **Vortex** (hardlink & cross-drive symlink), and **Mod Organizer 2** (USVFS), keeping a clean single top-level `WitcherGuide/` root with zero stray runtime DLLs.
-
-4. **Method 4 · Coexisting With Mod Engine 2 (ME2)**
-   - Add the original path `"D:\YourPath\WitcherGuide\app\ground-guide\elden_ground_guide.dll"` to `external_dlls` in `config_eldenring.toml`, then launch via ME2 — HUD & 3D trails start automatically.
-
-### What's New in `v0.2.2-alpha` (vs `v0.2.0-alpha`)
-- **ME3 / Mod Manager Native Support (Option C):** Auto-launch sibling HUD from `elden_ground_guide.dll` (duplicate-launch safe, Vortex symlink & MO2 USVFS aware, 0 static DX12 imports), relative-path `witcherguide-mod.me3`, and already-running-game launcher guard.
-- **Complete English Feedback Dialog & Portable UI Cleanup:** Full English localization for Feedback Submit/History/Screenshot Preview/Search/Errors, clean portable History buttons, and sanitized `feedback-categories.json` (0 internal dev ticket IDs).
-- **Live Teardrop Scarab Nearby Markers:** Fixed `NearbyCollectibles` so 86 fixed live `c4191` Teardrop Scarabs surface cleanly instead of being hidden as `enemy_drop`.
-- **16 Real-Play Feedback Fixes (offline-verified, `fieldVerified = 0`):** Stormveil live lift plate-vs-lever detection & Gostoc shortcut, Rampart drop, Chapel/Upper Yard order, 6-phase Roderika/Hewg ESD targeting, Lightning Scarab / Morningstar Scarab ordering, Rampart/Stormgate/Church of Pilgrimage clipping fixes (`t43_34` rebake), loop erasure, ≤1000m cross-world walk-first routing with portal/partial-route guards, and Evergaol Stonesword Key imp statue targeting.
 
 ---
 
