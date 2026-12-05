@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 mod navigation;
 mod display_surface;
 mod dx12_renderer;
+mod hud_launcher;
 
 const BUILD: &str = "1A3547101327F65D0C76DA2F9190AC0AA66871EA42BAE2AECC61E11A8B597891";
 // 2.7.2.0 (Steam 2026-10-20): bug-fix patch, data unchanged; RVAs via the vendored fromsoftware-rs bundle RVAS_2720.
@@ -1392,10 +1393,20 @@ fn frame_inner(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Statu
 fn start(root:PathBuf) {
     log(&root,"starting build-gated native backend");
     let Ok(exe)=std::env::current_exe()else{return;};
-    let Ok(bytes)=fs::read(exe)else{return;};
+    let game_dir=exe.parent().map(|p|p.to_path_buf());
+    let Ok(bytes)=fs::read(&exe)else{return;};
     let hash=format!("{:X}",Sha256::digest(&bytes));
     if hash!=BUILD&&hash!=BUILD_2720{log(&root,"unsupported executable fingerprint; no engine calls");return;}
     drop(bytes);
+    {
+        let root_for_hud=root.clone();
+        let game_dir_for_hud=game_dir.clone();
+        std::thread::spawn(move||{
+            let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                hud_launcher::maybe_auto_launch_hud(&root_for_hud,game_dir_for_hud.as_deref(),PIPE,|msg|log(&root_for_hud,msg));
+            }));
+        });
+    }
     let already_booted = unsafe { WorldChrMan::instance().is_ok() };
     dx12_renderer::install_async(root.clone(), already_booted, || unsafe { WorldChrMan::instance().is_ok() });
     let input=Arc::new(RwLock::new(None));let status=Arc::new(Mutex::new(Status::default()));

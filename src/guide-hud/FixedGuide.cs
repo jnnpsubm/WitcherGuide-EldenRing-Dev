@@ -112,7 +112,7 @@ sealed partial class FixedGuide {
 
  // Claude 2026-11-03 (Codex ACC-C30 URGENT 19:42Z): saved records are relocated BEFORE the membership check, so a record parked on a module
 
- // that a reorder removed from the guide (dlc1.sweep.76805 after the 参考攻略 rebuild) is moved to its relocation target instead of being dropped
+ // that a reorder removed from the guide (dlc1.sweep.76805 after the route-ref rebuild) is moved to its relocation target instead of being dropped
 
  // (which restarted the journey at the first module).
 
@@ -806,7 +806,7 @@ sealed partial class FixedGuide {
 
   }
 
-  // Claude 2026-11-03 (ticket 20261103-104153, 参考攻略 DLC leftovers): a catch-up into a loose module (no visit plan, e.g. dlc.zy.p02.b) had no
+  // Claude 2026-11-03 (ticket 20261103-104153, route-ref DLC leftovers): a catch-up into a loose module (no visit plan, e.g. dlc.zy.p02.b) had no
 
   // exit to wait for, so it never returned: the window walked forward from it and returnToModule/returnAfterStep stayed set for good (stale
 

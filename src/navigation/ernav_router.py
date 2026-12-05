@@ -3725,9 +3725,12 @@ def _filter_torrent_jumps(keep, selected, data, indices, destinations, clearance
     # or sheer vertical wall climbs (dz > 2.6m with dxz < 0.75m), such as jumping
     # straight up sheer exterior ruin walls (ticket 20261202-214640-bd58f1c1).
     # Unverified candidate Torrent jumps at the razor edge of the theoretical 8.5m
-    # limit (e.g. 8.49m chasm hops in Ancient Ruins of Rauh, ticket 20261203-164208-6ae6a216)
-    # are not reliably passable for normal players; cap unverified candidate jumps at 7.5m
-    # while preserving field/video/game-verified jumps up to the full capability limit.
+    # horizontal or 4.98m vertical limit (e.g. 8.49m chasm hops in Ancient Ruins of Rauh,
+    # ticket 20261203-164208-6ae6a216; +4.83m/+4.79m sheer cliff climbs in Castle Morne
+    # Rampart, ticket 20261205-133656-c9692754; +4.96m climb in Stormgate, ticket
+    # 20261205-125340-999109ab) are not reliably passable for normal players; cap
+    # unverified candidate jumps at 7.5m horizontal / 3.8m vertical while preserving
+    # field/video/game-verified jumps up to the full capability limit.
     rows = np.flatnonzero(keep & selected)
     if not len(rows):
         return
@@ -3742,9 +3745,11 @@ def _filter_torrent_jumps(keep, selected, data, indices, destinations, clearance
     if is_candidate is not None and gap > 0:
         cand_rows = np.asarray(is_candidate, dtype=bool)[rows]
         max_gap = np.where(cand_rows, min(gap, 7.5) + 0.05, gap + 0.05)
+        max_up = np.where(cand_rows, min(up, 3.8) + 0.05, up + 0.05)
     else:
         max_gap = gap + 0.05
-    keep[rows] &= ((up > 0) & (gap > 0) & (dz <= up + 0.05)
+        max_up = up + 0.05
+    keep[rows] &= ((up > 0) & (gap > 0) & (dz <= max_up)
                    & (dxz_sq <= max_gap * max_gap)
                    & ~upward_wall_cheese
                    & _ordinary_drop_allowed(dz, dst_clr))
@@ -6170,6 +6175,14 @@ def plan_ernav_overworld(
                     # (e.g. ernav:ow:1445114 -14.422m vertical plunge) so safe lifts + stepped descents always win.
                     pen_drop += np.where(dz_raw_drop > 12.0, 500.0 + 120.0 * (dz_raw_drop - 12.0), 0.0)
                     pen[is_non_spring_jump_drop] += pen_drop
+                if cand_ow_code >= 0 and mounted_both_codes:
+                    # R203 (Ticket 20261205-133656-c9692754): penalize steep upward unverified candidate
+                    # torrent_jump climbs (>2.2m) so safe lower roads/slopes win over high cliff climbs.
+                    cand_tj_mask = mb_ty_mask[ty_k] & (st_k == cand_ow_code)
+                    if np.any(cand_tj_mask):
+                        dz_up_tj = np.maximum(0.0, by_k[cand_tj_mask].astype(np.float64) - ay_k[cand_tj_mask].astype(np.float64))
+                        pen_up_tj = np.where(dz_up_tj > 2.2, 18.0 * ((dz_up_tj - 2.2) ** 2), 0.0)
+                        pen[cand_tj_mask] += pen_up_tj
                 if _is_dev_strict() or all_b3:
                     if cand_ow_code >= 0:
                         cand_jump_mask = is_non_spring_jump_drop & (st_k == cand_ow_code)
@@ -7076,6 +7089,15 @@ def plan_ernav_overworld(
                         exp_path.extend(sp_ex)
                         continue
                     exp_path.append(v)
+                if wg_sub_paths:
+                    def _is_pure_walk_edge(a_n: int, b_n: int) -> bool:
+                        if (a_n, b_n) in custom_edge_map:
+                            return False
+                        li_e = _find_link(a_n, b_n)
+                        if li_e is None:
+                            return True
+                        return types[ty_k[li_e]] in br.WALK_LIKE
+                    exp_path = _erase_walk_cycles(exp_path, _is_pure_walk_edge)
                 path = exp_path
 
                 sa_xy = _clamp2(s_node, [a_er[0], a_er[2]])
@@ -7603,6 +7625,39 @@ def plan_ernav_overworld(
         if _ex.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
             raise
         return None
+
+
+def _erase_walk_cycles(seq: list[int], is_walk_edge) -> list[int]:
+    """Erase repeated-node cycles whose interior edges are all pure walkable steps.
+
+    R204 (ticket 20261205-153429-bb943b3d): walk_gap expansion (`wg_sub_paths`) can
+    revisit a polygon already present in `raw_path`, producing reversed portal pairs
+    (`u -> v -> u -> v`) that force `br.funnel` into 180-degree hairpins.
+    """
+    if len(seq) < 3:
+        return list(seq)
+    out: list[int] = [int(seq[0])]
+    pos: dict[int, int] = {int(seq[0]): 0}
+    for nxt_raw in seq[1:]:
+        nxt = int(nxt_raw)
+        prev_idx = pos.get(nxt)
+        if prev_idx is not None:
+            pure = True
+            for k in range(prev_idx, len(out)):
+                a = out[k]
+                b = out[k + 1] if (k + 1) < len(out) else nxt
+                if not is_walk_edge(a, b):
+                    pure = False
+                    break
+            if pure:
+                for removed in out[prev_idx + 1:]:
+                    if pos.get(removed) is not None and pos[removed] > prev_idx:
+                        del pos[removed]
+                del out[prev_idx + 1:]
+                continue
+        pos[nxt] = len(out)
+        out.append(nxt)
+    return out
 
 
 def _is_raw_pickup_off_native_mesh(tmap: str, target_loc) -> bool:

@@ -443,6 +443,14 @@ def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: 
                 raise ValueError(f"Runtime/user data in release receipt: {rel}")
             if logical == "witcherguide.me3" or logical.endswith("/witcherguide.me3"):
                 raise ValueError(f"Host-path witcherguide.me3 forbidden in portable archive: {rel}")
+            if logical == "witcherguide-mod.me3":
+                me3_text = src.read_text(encoding="utf-8", errors="strict")
+                if re.search(r"[A-Za-z]:[\\/]", me3_text):
+                    raise ValueError(f"Host absolute path leaked in portable witcherguide-mod.me3: {rel}")
+                if "start_online = false" not in me3_text or 'path = "app/ground-guide/elden_ground_guide.dll"' not in me3_text:
+                    raise ValueError(f"Invalid portable witcherguide-mod.me3 content: {rel}")
+            if "/" not in logical and logical.endswith(".dll"):
+                raise ValueError(f"Top-level DLL forbidden in portable archive root (breaks Mod Managers): {rel}")
             if "/__pycache__/" in f"/{logical}/" or logical.endswith((".pyc", ".pyo")):
                 raise ValueError(f"Python bytecode forbidden in portable archive: {rel}")
             if sha256_file(src) != expected:
@@ -487,11 +495,17 @@ def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: 
             bad_root = [p for p in paths if not (p == "WitcherGuide" or p.startswith(("WitcherGuide\\", "WitcherGuide/")))]
             dist_leak = [p for p in paths if p.replace("\\", "/").lower().startswith(("dist/", "witcherguide/dist/")) or p.replace("\\", "/").lower() in ("dist", "witcherguide/dist")]
             me3_leak = [p for p in paths if p.replace("\\", "/").lower() == "witcherguide.me3" or p.replace("\\", "/").lower().endswith("/witcherguide.me3")]
+            root_dll_leak = [
+                p for p in paths
+                if p.replace("\\", "/").lower().startswith("witcherguide/")
+                and "/" not in p.replace("\\", "/")[len("witcherguide/"):]
+                and p.lower().endswith(".dll")
+            ]
             pyc_leak = [p for p in paths if "/__pycache__/" in ("/" + p.replace("\\", "/").lower() + "/") or p.lower().endswith((".pyc", ".pyo"))]
-            if bad_root or dist_leak or me3_leak or pyc_leak:
+            if bad_root or dist_leak or me3_leak or root_dll_leak or pyc_leak:
                 raise ValueError(
                     f"Invalid 7z archive contents: bad_root={bad_root[:3]} dist_leak={dist_leak[:3]} "
-                    f"me3_leak={me3_leak[:3]} pyc_leak={pyc_leak[:3]}"
+                    f"me3_leak={me3_leak[:3]} root_dll_leak={root_dll_leak[:3]} pyc_leak={pyc_leak[:3]}"
                 )
             if not any(p.replace("/", "\\").lower() == "witcherguide\\witcherguide.exe" for p in paths):
                 raise ValueError("7z archive missing top-level WitcherGuide\\WitcherGuide.exe")

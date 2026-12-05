@@ -157,7 +157,7 @@ sealed partial class Hud {
   if(fixedGuide.Unavailable.Length>0)note.Text+=UiI18n.T(" 本段有 "+fixedGuide.Unavailable.Length+" 项受剧情状态限制，保留为未完成。",$" ({fixedGuide.Unavailable.Length} story-gated item(s) kept pending.)");
   if(fixedGuide.CurrentModuleCategorySkippedCount>0)note.Text+=UiI18n.T(" 本段已按收集筛选跳过 "+fixedGuide.CurrentModuleCategorySkippedCount+" 项。",$" ({fixedGuide.CurrentModuleCategorySkippedCount} filtered out in this section.)");
   if(decision.kind=="active"&&worldMarkers?.RouteHint is {Length:>0} routeHint)note.Text=routeHint;
-  if(rodPhase!=null)note.Text=UiI18n.T("剧情目标 · 已实时检测罗德莉卡当前位置并自动细分步骤。","Story objective · Live-tracking Roderika's phase automatically.");
+  if(rodPhase!=null)note.Text=UiI18n.T("剧情目标 · 已实时检测罗德莉卡／修古当前阶段并自动细分步骤。","Story objective · Live-tracking Roderika / Hewg dialogue phase automatically.");
   else if(decision.step?.instructionOnly==true)note.Text=UiI18n.T("剧情目标 · 按交谈完成标志自动推进。圆桌需从地图传送；未校准NPC坐标，当前使用文字方位指引。","Story objective · Auto-advances on dialogue flag. Follow text guidance.");
   note.ToolTip=decision.step?.plan?.evidence+"\n"+decision.step?.plan?.limitation;
   if(!showFixedOverview&&decision.step?.navigation is {Length:>0} via){

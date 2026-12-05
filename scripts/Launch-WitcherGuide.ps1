@@ -145,30 +145,7 @@ if ($DryRun) {
     exit 0
 }
 
-# 4. Guard against duplicate game instances & EAC (never kill running user processes)
-foreach ($eacName in @('start_protected_game', 'EasyAntiCheat', 'EasyAntiCheat_EOS')) {
-    if (Get-Process -Name $eacName -ErrorAction SilentlyContinue) {
-        throw (Select-GuideText $Lang "检测到反作弊进程 $eacName 正在运行：本向导仅限单机离线使用，已阻止启动。" "Easy Anti-Cheat process ($eacName) is active: WitcherGuide is strictly offline-only. Launch blocked.")
-    }
-}
-if (-not ((Get-Content -LiteralPath $ProfilePath -Raw -Encoding UTF8) -match 'start_online\s*=\s*false')) {
-    throw (Select-GuideText $Lang "安全校验失败：me3 配置文件缺少 start_online = false，已阻止启动。" "Safety check failed: me3 profile missing start_online = false. Launch blocked.")
-}
-$runningGame = Get-Process -Name 'eldenring' -ErrorAction SilentlyContinue
-if ($runningGame) {
-    throw (Select-GuideText $Lang "检测到 eldenring.exe 正在运行 (PID=$($runningGame.Id -join ','))。请先正常退出游戏再启动。" "eldenring.exe is already running (PID=$($runningGame.Id -join ',')). Please exit the game first.")
-}
-if (-not (Test-Path -LiteralPath $Me3Exe)) {
-    throw (Select-GuideText $Lang "未找到便携版 me3.exe ($Me3Exe)。请先运行 tools\extract_release.py 完成打包抽离。" "Portable me3.exe not found ($Me3Exe). Please run tools\extract_release.py first.")
-}
-$privateRuntime = Join-Path $PayloadRoot 'app\dotnet'
-if (Test-Path -LiteralPath (Join-Path $privateRuntime 'dotnet.exe')) {
-    $env:DOTNET_ROOT_X64 = $privateRuntime
-    $env:DOTNET_ROOT = $privateRuntime
-    $env:DOTNET_MULTILEVEL_LOOKUP = '0'
-}
-
-# 5. Launch checked companion helpers & log diagnostics to runtime\logs\launcher.log
+# 4. Logging helper & pre-launch guards (duplicate game / EAC / missing native heartbeat)
 $LogsDir = Join-Path $ScriptRoot 'runtime\logs'
 $LauncherLog = Join-Path $LogsDir 'launcher.log'
 function Write-LauncherLog([string]$Message) {
@@ -193,6 +170,76 @@ function Write-LauncherLog([string]$Message) {
         [IO.File]::AppendAllText($LauncherLog, $line, [Text.UTF8Encoding]::new($false))
     } catch {}
 }
+
+function Test-NativeRendererHeartbeat {
+    param(
+        [string]$StatusPath,
+        [int]$MaxAgeSeconds = 10
+    )
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try {
+            if (-not (Test-Path -LiteralPath $StatusPath)) { return $false }
+            $item = Get-Item -LiteralPath $StatusPath -ErrorAction Stop
+            $mtimeAgeSec = ([DateTime]::UtcNow - $item.LastWriteTimeUtc).TotalSeconds
+            if ($mtimeAgeSec -gt $MaxAgeSeconds -or $mtimeAgeSec -lt -60) { return $false }
+            $raw = Get-Content -LiteralPath $StatusPath -Raw -Encoding UTF8 -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) {
+                if ($attempt -eq 0) { Start-Sleep -Milliseconds 100; continue }
+                return $false
+            }
+            $doc = $raw | ConvertFrom-Json -ErrorAction Stop
+            if (-not $doc -or -not $doc.PSObject.Properties['atMs'] -or $null -eq $doc.atMs) {
+                return $false
+            }
+            $atMs = [int64]$doc.atMs
+            if ($atMs -le 0) { return $false }
+            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $ageMs = $nowMs - $atMs
+            if ($ageMs -gt ($MaxAgeSeconds * 1000) -or $ageMs -lt -60000) { return $false }
+            return $true
+        } catch {
+            if ($attempt -eq 0) { Start-Sleep -Milliseconds 100; continue }
+            return $false
+        }
+    }
+    return $false
+}
+
+foreach ($eacName in @('start_protected_game', 'EasyAntiCheat', 'EasyAntiCheat_EOS')) {
+    if (Get-Process -Name $eacName -ErrorAction SilentlyContinue) {
+        Write-LauncherLog "BLOCKED eac_process_running name=$eacName"
+        throw (Select-GuideText $Lang "检测到反作弊进程 $eacName 正在运行：本向导仅限单机离线使用，已阻止启动。" "Easy Anti-Cheat process ($eacName) is active: WitcherGuide is strictly offline-only. Launch blocked.")
+    }
+}
+if (-not ((Get-Content -LiteralPath $ProfilePath -Raw -Encoding UTF8) -match 'start_online\s*=\s*false')) {
+    Write-LauncherLog "BLOCKED profile_missing_start_online_false path=$ProfilePath"
+    throw (Select-GuideText $Lang "安全校验失败：me3 配置文件缺少 start_online = false，已阻止启动。" "Safety check failed: me3 profile missing start_online = false. Launch blocked.")
+}
+$runningGame = Get-Process -Name 'eldenring' -ErrorAction SilentlyContinue
+if ($runningGame) {
+    $pids = ($runningGame.Id -join ',')
+    $nativeStatusPath = Join-Path $PayloadRoot 'app\ground-guide\native-status.json'
+    $heartbeatFresh = Test-NativeRendererHeartbeat -StatusPath $nativeStatusPath -MaxAgeSeconds 10
+    if (-not $heartbeatFresh) {
+        Write-LauncherLog "BLOCKED eldenring_already_running_no_native_heartbeat pids=$pids nativeStatus=$nativeStatusPath heartbeatFresh=false"
+        throw (Select-GuideText $Lang `
+            "检测到 eldenring.exe 已在运行 (PID=$pids)，且近 10 秒内未收到地面绘制组件心跳（native-status.json）。`r`n原因：游戏可能是先从 Steam 或其他启动器打开的，ME3 无法向已运行的进程注入 elden_ground_guide.dll（继续等待向导只会长时间卡在“等待绘制组件连接”）。`r`n解决方法（二选一）：`r`n  1. 先彻底关闭游戏，再通过 WitcherGuide.exe（或本启动脚本）重新启动；`r`n  2. 若使用自定义 ME3 / Mod Engine 2 / Mod 管理器启动，请将本目录下的 app\ground-guide\elden_ground_guide.dll 添加到您自己的 .me3 / config_eldenring.toml 配置中（参考根目录 witcherguide-mod.me3），进游戏后会自动拉起向导 HUD。" `
+            "eldenring.exe is already running (PID=$pids) with no native renderer heartbeat in native-status.json within the last 10 seconds.`r`nCause: The game was likely started from Steam or another launcher first; ME3 cannot inject elden_ground_guide.dll into an already-running process (otherwise the HUD hangs waiting for the renderer).`r`nHow to fix (choose one):`r`n  1. Completely exit ELDEN RING, then relaunch via WitcherGuide.exe (or this script);`r`n  2. If using your own ME3 / Mod Engine 2 / Mod Manager setup, add app\ground-guide\elden_ground_guide.dll to your own .me3 / config_eldenring.toml profile (see witcherguide-mod.me3 in the root folder) — the DLL will auto-launch the Guide HUD in-game.")
+    }
+    Write-LauncherLog "BLOCKED eldenring_already_running_with_native_heartbeat pids=$pids nativeStatus=$nativeStatusPath heartbeatFresh=true"
+    throw (Select-GuideText $Lang "检测到 eldenring.exe 已在运行 (PID=$pids) 且地面绘制组件已有心跳。请勿重复启动；如需重新启动，请先正常退出游戏。" "eldenring.exe is already running (PID=$pids) with an active native renderer heartbeat. Please exit the game first if you want a fresh launch.")
+}
+if (-not (Test-Path -LiteralPath $Me3Exe)) {
+    throw (Select-GuideText $Lang "未找到便携版 me3.exe ($Me3Exe)。请先运行 tools\extract_release.py 完成打包抽离。" "Portable me3.exe not found ($Me3Exe). Please run tools\extract_release.py first.")
+}
+$privateRuntime = Join-Path $PayloadRoot 'app\dotnet'
+if (Test-Path -LiteralPath (Join-Path $privateRuntime 'dotnet.exe')) {
+    $env:DOTNET_ROOT_X64 = $privateRuntime
+    $env:DOTNET_ROOT = $privateRuntime
+    $env:DOTNET_MULTILEVEL_LOOKUP = '0'
+}
+
+# 5. Launch checked companion helpers & log diagnostics to runtime\logs\launcher.log
 
 Write-LauncherLog "LAUNCH START ver=$MatchedVersion shaMatched=$HashMatched gameDir=$DetectedGameDir"
 if ($GuidePlan.runHud -and (Test-Path -LiteralPath $HudExe)) {

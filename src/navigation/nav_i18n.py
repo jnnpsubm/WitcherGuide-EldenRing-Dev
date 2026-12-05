@@ -74,6 +74,8 @@ _EXACT_EN: dict[str, str] = {
     "当前通路未连接到目标，导航暂停；不要从通路尽头直接下落。": "Current path does not connect to the target; navigation paused—do not drop off the edge.",
     "地面导航已按解包巡逻点完整绘制「前往马车路线 → 马车行进路径直至终点停车处」；沿箭头前进途中遇到马车即可直接拦截开箱，若马车已走远则继续沿线追至终点开启后方宝箱。": "Follow the route onto the carriage patrol road and along its full path to the terminal stop; intercept the carriage en route or open the rear chest at its final stop.",
     "已抵达巡逻马车终点停车处；若马车尚未到达，可沿原导航线迎面拦截或在此稍候开启后方宝箱。": "Arrived at the carriage's terminal stop; wait here or walk back along the route to intercept it and open the rear chest.",
+    "升降机已在下层：直接站上平台中央踩点即可启动并解锁（无需拉开关）。": "Lift is at the lower landing: step onto the center pressure plate to activate and unlock it.",
+    "升降机当前在上层（直接进入会踏空）：请先拉动入口旁的呼叫开关将平台降下，再站上踩点。": "Lift is at the upper landing (open shaft): pull the call lever first, then step onto the platform.",
 }
 
 _EN_PREFIXES = (

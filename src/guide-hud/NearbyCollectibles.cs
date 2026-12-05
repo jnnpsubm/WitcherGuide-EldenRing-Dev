@@ -15,6 +15,8 @@ sealed class NearbyCollectibles {
  sealed record Candidate(string id,string stepId,string moduleId,string title,string flag,string map,float[] position,string source);
  readonly Candidate[] catalog;
  NearbyCollectibles(Candidate[] candidates){catalog=candidates;}
+ internal static string ClassifySource(string? kind,string? model)=>
+  kind is "treasure" or "gathering"||(kind=="scripted-reward"&&string.Equals(model,"c4191",StringComparison.OrdinalIgnoreCase))?"fixed":"enemy_drop";
  public NearbyCollectibles(GuideLibrary library,string root){
   var steps=library.modules.SelectMany(m=>m.steps.Select(s=>(module:m,step:s))).ToDictionary(x=>x.step.id);
   using var atlas=JsonDocument.Parse(File.ReadAllText(Path.Combine(root,"data/guides/regional-atlas.json")));
@@ -22,14 +24,18 @@ sealed class NearbyCollectibles {
   var world=JsonSerializer.Deserialize<WorldTargetLibrary>(File.ReadAllText(Path.Combine(root,"data/guides/world-marker-targets.json")))!;
   catalog=world.targets.Where(t=>steps.ContainsKey(t.stepId)&&steps[t.stepId].step.status=="ready"&&records.ContainsKey(t.sourceId)).Select(t=>{
    var native=records[t.sourceId];var kind=native.GetProperty("kind").GetString();var row=steps[t.stepId];
+   var model=native.TryGetProperty("model",out var mEl)&&mEl.ValueKind==JsonValueKind.String?mEl.GetString():null;
    // Enemy spawn points are potential rewards. Only a live resolved drop can
    // annotate those as an item on the ground.
+   // Teardrop Scarabs (kind=="scripted-reward", model=="c4191") award permanent one-time
+   // rewards directly into inventory on defeat without spawning a groundLoot item, so they
+   // are classified as fixed nearby collectibles while their reward flag remains false.
    if(native.GetProperty("map").GetString()!=t.map)return null;
    var position=native.GetProperty("localPosition").EnumerateArray().Select(x=>x.GetSingle()).ToArray();
    if(!position.SequenceEqual(t.position))return null;
    var flag=kind=="gathering"?"geo|"+native.GetProperty("geometryKey").GetString():native.GetProperty("flag").GetUInt32().ToString();
    if(flag=="0"||flag!=t.flag)return null;
-   return new Candidate(t.sourceId,t.stepId,row.module.id,row.step.title,flag,t.map,position,kind is "treasure" or "gathering"?"fixed":"enemy_drop");
+   return new Candidate(t.sourceId,t.stepId,row.module.id,row.step.title,flag,t.map,position,ClassifySource(kind,model));
   }).Where(c=>c!=null).Select(c=>c!).DistinctBy(c=>c.id+":"+c.flag+":"+c.stepId).ToArray();
  }
  internal static bool? Flag(JsonElement sample,string id){
@@ -93,6 +99,29 @@ sealed class NearbyCollectibles {
   if(shared.Observe(guide,Shot(false,false),"one").annotations.Single().goalId!="one")throw new Exception("Target switch kept old grouped source");
   if(shared.Observe(guide,Shot(true,false),"one").annotations.Any(a=>a.goalId=="one"))throw new Exception("Collected active source remained highlighted");
   if(after.annotations.Single(a=>a.source=="enemy_drop").goalId!="enemy")throw new Exception("Actual enemy drop lost atomic goal binding");
-
+  // QA P0-3 / Ticket 20261205-141303-3bcef3b7: live Teardrop Scarabs (scripted-reward c4191) must surface as fixed nearby collectibles while uncollected and clear once defeated, while normal enemies stay enemy_drop.
+  if(ClassifySource("treasure",null)!="fixed"||ClassifySource("gathering",null)!="fixed")throw new Exception("Treasure/gathering classification regressed");
+  if(ClassifySource("scripted-reward","c4191")!="fixed")throw new Exception("Teardrop Scarab (scripted-reward c4191) must classify as fixed nearby collectible");
+  if(ClassifySource("enemy-guaranteed","c4240")!="enemy_drop"||ClassifySource("scripted-reward","c4810")!="enemy_drop")throw new Exception("Non-scarab enemy spawn must remain enemy_drop");
+  var libPath=Path.Combine(Hud.Root,"data/guides/library.json");
+  var atlasPath=Path.Combine(Hud.Root,"data/guides/regional-atlas.json");
+  var wmtPath=Path.Combine(Hud.Root,"data/guides/world-marker-targets.json");
+  if(File.Exists(libPath)&&File.Exists(atlasPath)&&File.Exists(wmtPath)){
+   var shippedLib=JsonSerializer.Deserialize<GuideLibrary>(File.ReadAllText(libPath))!;
+   var shippedNearby=new NearbyCollectibles(shippedLib,Hud.Root);
+   var scarabFixed=shippedNearby.catalog.Where(c=>c.id.Contains(":actor:c4191_",StringComparison.OrdinalIgnoreCase)&&c.source=="fixed").ToArray();
+   if(scarabFixed.Length<80)throw new Exception($"Expected >=80 c4191 Teardrop Scarabs indexed as fixed, got {scarabFixed.Length}");
+   if(!scarabFixed.Any(c=>c.stepId=="native.pickup.540136"&&c.flag=="540136"))throw new Exception("Ticket 3bcef3b7 scarab native.pickup.540136 missing from fixed nearby catalog");
+   var shippedGuide=new FixedGuide(shippedLib,visitPlans:VisitPlans.Load(shippedLib,Hud.Root));
+   shippedGuide.Initialize(0,"m60_43_33_00",null);
+   shippedGuide.SelectModule("limgrave.weeping-valley");
+   var shotUncollected=JsonSerializer.SerializeToElement(new{map="m60_43_33_00",position=new{x=54.0f,y=46.0f,z=-75.0f},flags=new Dictionary<string,bool>{{"540136",false}}});
+   var resUncollected=shippedNearby.Observe(shippedGuide,shotUncollected);
+   if(!resUncollected.annotations.Any(a=>a.goalId=="native.pickup.540136"&&a.source=="fixed"))throw new Exception("3bcef3b7 live scarab 540136 not surfaced within 80m before defeat");
+   var shotCollected=JsonSerializer.SerializeToElement(new{map="m60_43_33_00",position=new{x=54.0f,y=46.0f,z=-75.0f},flags=new Dictionary<string,bool>{{"540136",true}}});
+   var resCollected=shippedNearby.Observe(shippedGuide,shotCollected);
+   if(resCollected.annotations.Any(a=>a.goalId=="native.pickup.540136"))throw new Exception("3bcef3b7 scarab 540136 remained after flag=true");
+   Console.WriteLine($"PASS NearbyCollectibles c4191 Teardrop Scarab checks ({scarabFixed.Length} fixed scarabs indexed; 540136 surfaced & cleared)");
+  }
  }
 }

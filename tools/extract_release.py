@@ -22,7 +22,7 @@ import subprocess
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from portable_payload import additional_files, raw_game_asset, finish_runtime, scan, verify_features, verify_route_worker, verify_library, verify_hud_self_test
+from portable_payload import additional_files, raw_game_asset, finish_runtime, scan, verify_features, verify_route_worker, verify_library, verify_hud_self_test, write_portable_me3_profile
 from portable_hud import build as build_portable_hud, build_hotkeys
 from installer.build_installer import verify_installer_build
 
@@ -69,6 +69,7 @@ COPY_RULES = [
     ("outputs/elden-ring-kb/areas/fort-haight.json", "elden-ring-kb/areas/fort-haight.json"),
     ("outputs/elden-ring-kb/areas/mistwood-ruins.json", "elden-ring-kb/areas/mistwood-ruins.json"),
     ("outputs/elden-guide-lab/data/detection-catalog.json", "app/data/detection-catalog.json"),
+    ("outputs/elden-guide-lab/data/feedback-categories.json", "app/data/feedback-categories.json"),
     # Start the portable dynamic watch window from the certified base list.
     ("outputs/elden-guide-lab/data/base-live-flag-ids.json", "app/data/live-flag-ids.json"),
     ("outputs/elden-ground-guide/bin-v45/elden_ground_guide.dll", "app/ground-guide/elden_ground_guide.dll"),
@@ -358,6 +359,18 @@ def extract(cleanup):
         exe_src = installer_bin / exe_name
         if exe_src.is_file():
             shutil.copy2(exe_src, stage / exe_name)
+    write_portable_me3_profile(stage)
+    # Strip internal developer ticket assignments from portable feedback-categories.json
+    # so only public schemaVersion + categories (with labelEn/templateEn) ship in dist/.
+    fb_cats_path = stage / "app" / "data" / "feedback-categories.json"
+    if fb_cats_path.is_file():
+        fb_cats_doc = json.loads(fb_cats_path.read_text(encoding="utf-8-sig"))
+        if isinstance(fb_cats_doc, dict) and fb_cats_doc.get("assignments"):
+            fb_cats_doc["assignments"] = {}
+            fb_cats_path.write_text(
+                json.dumps(fb_cats_doc, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
     (stage / "manifest").mkdir(exist_ok=True)
     shutil.copy2(MANIFEST_PATH, stage / "manifest" / "features-and-mods.json")
     (stage / "runtime" / "cache").mkdir(parents=True, exist_ok=True)

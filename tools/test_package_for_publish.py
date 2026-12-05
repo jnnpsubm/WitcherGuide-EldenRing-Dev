@@ -213,6 +213,74 @@ class PackageForPublishVersionTests(unittest.TestCase):
             self.assertEqual(sha_file.read_text(encoding="utf-8").strip(), f"{digest} *WitcherGuide-v0.2.0-alpha.7z")
             self.assertEqual(legacy.read_bytes(), b"LEGACY_UNTOUCHED")
 
+    def test_portable_me3_profile_allowed_clean_and_guards_host_paths_and_root_dlls(self):
+        import portable_payload as pp
+
+        with tempfile.TemporaryDirectory(prefix="wg-pfp-me3-") as td:
+            root = Path(td)
+            dist = root / "dist"
+            pub = root / "publish"
+            dist.mkdir()
+            pub.mkdir()
+            exe = dist / "WitcherGuide.exe"
+            exe.write_bytes(b"MZ-DUMMY")
+            manifest = {"categories": [{"id": "guide_core"}], "items": [{"id": "guide_hud", "category": "guide_core", "required": True}]}
+
+            # 1. Host absolute path inside witcherguide-mod.me3 must be rejected
+            bad_me3 = dist / "witcherguide-mod.me3"
+            bad_me3.write_text(
+                'profileVersion = "v1"\nstart_online = false\n[[supports]]\ngame = "eldenring"\n[[natives]]\npath = "D:/Work/leak/elden_ground_guide.dll"\n',
+                encoding="utf-8",
+            )
+            meta_bad_me3 = {
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(exe.read_bytes()),
+                    "witcherguide-mod.me3": _sha256_bytes(bad_me3.read_bytes()),
+                }
+            }
+            (dist / "release-meta.json").write_text(json.dumps(meta_bad_me3), encoding="utf-8")
+            with mock.patch.object(pfp, "check_dist", return_value=(meta_bad_me3, manifest)), \
+                 mock.patch.object(pfp, "_find_7z_exe", return_value="7z.exe"):
+                with self.assertRaisesRegex(ValueError, "absolute path"):
+                    pfp.build_portable_7z(dist, pub / "WitcherGuide-v0.2.1-alpha.7z")
+
+            # 2. Stray root-level DLL must be rejected (prevents Vortex/Mod Manager blind loading)
+            bad_me3.unlink()
+            stray_dll = dist / "stray_native.dll"
+            stray_dll.write_bytes(b"MZ-STRAY")
+            meta_dll = {
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(exe.read_bytes()),
+                    "stray_native.dll": _sha256_bytes(stray_dll.read_bytes()),
+                }
+            }
+            (dist / "release-meta.json").write_text(json.dumps(meta_dll), encoding="utf-8")
+            with mock.patch.object(pfp, "check_dist", return_value=(meta_dll, manifest)), \
+                 mock.patch.object(pfp, "_find_7z_exe", return_value="7z.exe"):
+                with self.assertRaisesRegex(ValueError, "Top-level DLL"):
+                    pfp.build_portable_7z(dist, pub / "WitcherGuide-v0.2.1-alpha.7z")
+
+            # 3. Valid portable relative-path witcherguide-mod.me3 packs cleanly when 7z is available
+            stray_dll.unlink()
+            pp.write_portable_me3_profile(dist)
+            good_me3 = dist / "witcherguide-mod.me3"
+            meta_ok = {
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(exe.read_bytes()),
+                    "witcherguide-mod.me3": _sha256_bytes(good_me3.read_bytes()),
+                }
+            }
+            (dist / "release-meta.json").write_text(json.dumps(meta_ok), encoding="utf-8")
+            try:
+                pfp._find_7z_exe()
+            except FileNotFoundError:
+                return
+            out_7z = pfp.resolve_portable_7z_path(pub, "v0.2.1-alpha", None)
+            with mock.patch.object(pfp, "check_dist", return_value=(meta_ok, manifest)):
+                n_files, _ = pfp.build_portable_7z(dist, out_7z, level=1, threads=2)
+            self.assertEqual(n_files, 4)
+            self.assertTrue(out_7z.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

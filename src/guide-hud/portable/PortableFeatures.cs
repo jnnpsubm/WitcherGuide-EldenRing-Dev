@@ -16,9 +16,27 @@ static class PortableFeatures
         var path = Environment.GetEnvironmentVariable("WITCHERGUIDE_CONFIG")
             ?? Path.Combine(Hud.Root, "..", "user-config.json");
         if (!File.Exists(path)) return new Dictionary<string, bool>();
-        using var doc = JsonDocument.Parse(File.ReadAllText(path));
-        return doc.RootElement.GetProperty("enabled").Deserialize<Dictionary<string, bool>>()
-            ?? throw new InvalidDataException(UiI18n.T("缺少功能选择。", "Missing feature selection."));
+        try
+        {
+            var raw = File.ReadAllText(path).TrimStart('\uFEFF');
+            if (string.IsNullOrWhiteSpace(raw)) return new Dictionary<string, bool>();
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("enabled", out var en)
+                || en.ValueKind != JsonValueKind.Object)
+                return new Dictionary<string, bool>();
+            var map = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var prop in en.EnumerateObject())
+            {
+                if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    map[prop.Name] = prop.Value.GetBoolean();
+            }
+            return map;
+        }
+        catch
+        {
+            return new Dictionary<string, bool>();
+        }
     }
 
     public static bool On(string id, bool fallback = true) =>

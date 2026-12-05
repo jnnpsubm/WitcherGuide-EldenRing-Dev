@@ -1585,6 +1585,11 @@ def ernav_dungeon_corridor(
         for x in (req_for_doors.get("lifts") or ())
         if isinstance(x, dict) and x.get("id")
     }
+    live_lift_docks = {
+        str(x.get("id")): x.get("dockState")
+        for x in (req_for_doors.get("lifts") or ())
+        if isinstance(x, dict) and x.get("id")
+    }
     traced_lift_ids = {
         str(e.row.get("liftId"))
         for e in mesh.links
@@ -1609,13 +1614,28 @@ def ernav_dungeon_corridor(
     _fv_ids_set = _fv_canonical_ids()
     for edge, (pa_eff, pb_eff) in zip(mesh.links, tight_pairs_list):
         row = edge.row
-        if edge.kind == "lift" and (str(row.get("id")) in traced_lift_ids or str(row.get("id")) in state_only_lifts):
-            continue
+        one_way_from_b = False
+        if edge.kind == "lift":
+            lid_row = str(row.get("id") or "")
+            if lid_row in traced_lift_ids:
+                continue
+            # Tickets 20261205-164928-52ae75a8 & 20261205-165054-01c5a46d:
+            # Lifts locked only on the upper call lever (EMEVD 90005502 locking callFrom, unlockFromSide=='b')
+            # start docked at the lower landing (dockState=='b') and are physically rideable ONE-WAY upward (b -> a),
+            # while a -> b from the locked upper landing remains strictly blocked.
+            if (
+                row.get("unlockFromSide") == "b"
+                and live_lift_states.get(lid_row) == "locked"
+                and live_lift_docks.get(lid_row) == "b"
+            ):
+                one_way_from_b = True
+            elif lid_row in state_only_lifts:
+                continue
         if row.get("goalIds") and not scoped_goals.intersection(row["goalIds"]):
             continue
         if any(str(fl) not in open_req_flags or "!"+str(fl) in open_req_flags for fl in (row.get("requiredOpenFlags") or ())):
             continue
-        reason = restriction(edge, req_for_doors, map_layer=mesh.map_layer)
+        reason = None if one_way_from_b else restriction(edge, req_for_doors, map_layer=mesh.map_layer)
         # In preview mode, allow reusablePhysicalPassage walk_gap links whose requiredOpenFlag belongs to previewed doors
         if reason == "locked or unknown" and preview_open_door_ids and edge.kind == "traversal":
             if row.get("reusablePhysicalPassage") and row.get("kind") == "walk_gap":
@@ -1657,9 +1677,12 @@ def ernav_dungeon_corridor(
                 continue
 
         pa_eff, pb_eff = int(pa_eff), int(pb_eff)
-        directions = [(False, pa_eff, pb_eff)]
-        if edge.both:
-            directions.append((True, pb_eff, pa_eff))
+        if one_way_from_b:
+            directions = [(True, pb_eff, pa_eff)]
+        else:
+            directions = [(False, pa_eff, pb_eff)]
+            if edge.both:
+                directions.append((True, pb_eff, pa_eff))
 
         for rev, u_raw, v_raw in directions:
             det = _edge_detail(edge, rev, req_for_doors)
@@ -5479,6 +5502,57 @@ def _try_ernav_cross_world_entrance(
     return None
 
 
+def _has_nearby_cross_world_entrance(
+    req: dict,
+    world: str,
+    start_w: list[float],
+    tw: str,
+    target_w: list[float],
+    max_mouth_m: float = WALK_FIRST_MAX_M,
+) -> bool:
+    """Return True when overworld -> dungeon has an enabled walk-through entrance within max_mouth_m."""
+    if not (world.startswith(("m60_", "m61_")) and not tw.startswith(("m60_", "m61_"))):
+        return False
+    import route_server as rs
+    ents_raw = _jcached(_GUIDES_DIR / "dungeon-entrances.json")
+    entrances = ents_raw if isinstance(ents_raw, list) else (ents_raw.get("entrances") or ())
+    if not entrances:
+        return False
+    gid = str(req.get("goalId") or "")
+    for ent in entrances:
+        int_mp_e = str(ent.get("interiorMap") or "")
+        if not int_mp_e or ent.get("entryEnabled", True) is False:
+            continue
+        eid = str(ent.get("id") or "")
+        if eid in _WARP_ENTRANCE_IDS or bool(ent.get("warpCutscene")):
+            continue
+        int_pos = ent.get("interiorPosition")
+        if not (isinstance(int_pos, list) and len(int_pos) == 3):
+            continue
+        try:
+            iw_e, _ = rs.normalize(int_mp_e, [0.0, 0.0, 0.0])
+        except Exception:
+            iw_e = int_mp_e
+        if int_mp_e != tw and iw_e != tw:
+            continue
+        if ent.get("goalIds") and gid not in ent["goalIds"]:
+            continue
+        if not ent.get("map") or not isinstance(ent.get("position"), list):
+            continue
+        try:
+            ew, mouth_np = rs.normalize(ent["map"], ent["position"])
+        except Exception:
+            continue
+        if ew != world:
+            continue
+        if ent.get("targetMinY") is not None and target_w[1] < float(ent["targetMinY"]):
+            continue
+        mouth_w = mouth_np.tolist()
+        if math.hypot(float(start_w[0]) - float(mouth_w[0]), float(start_w[2]) - float(mouth_w[2])) <= max_mouth_m:
+            return True
+    return False
+
+
 def _try_ernav_eager_travel_handoff(req: dict, world: str, start_w: list[float], tw: str, target_w: list[float]) -> dict | None:
     """ERNav-native eager travel-handoffs.json evaluation (exact mirror of route_server.plan_once lines 561-603)."""
     import route_server as rs
@@ -5555,10 +5629,19 @@ def _try_ernav_eager_travel_handoff(req: dict, world: str, start_w: list[float],
             reply["handoffId"] = str(handoff.get("id") or "")
             # R178 (tickets 115705/141819/160520/191016/192139): grace warps are optional for the player; a walking
             # route is tried first when in the same coordinate world unless the handoff is a one-way / exit warp.
-            reply["_walkFirstAllowed"] = (
-                world == tw
-                and not (handoff.get("oneWayExit") or handoff.get("exitWarp") or req.get("targetKind") == "exit")
+            # R204 (ticket 20261205-154454-20927242): also allow walking first for overworld -> dungeon goals when
+            # an enabled dungeon-entrances.json mouth is within WALK_FIRST_MAX_M (grace warp stays optionalHandoff).
+            _no_walk_override = bool(
+                handoff.get("oneWayExit") or handoff.get("exitWarp") or req.get("targetKind") == "exit"
             )
+            _handoff_id = str(handoff.get("id") or "")
+            _cross_walk_ok = (
+                not _no_walk_override
+                and not near_ok
+                and not _handoff_id.startswith("marker.")
+                and _has_nearby_cross_world_entrance(req, world, start_w, tw, target_w)
+            )
+            reply["_walkFirstAllowed"] = (world == tw and not _no_walk_override) or _cross_walk_ok
             return reply
     return None
 
@@ -5716,7 +5799,12 @@ def plan_with_ernav_stages(
                     authoritative_failures=False,
                     fail_state_fn=fail_state_fn,
                 )
-                if walk is not None and walk.get("state") == "ready" and len(walk.get("points") or ()) >= 2:
+                if (
+                    walk is not None
+                    and walk.get("state") == "ready"
+                    and not walk.get("partialRoute")
+                    and len(walk.get("points") or ()) >= 2
+                ):
                     pts_w = walk["points"]
                     walk_len = sum(math.dist(pts_w[i], pts_w[i + 1]) for i in range(len(pts_w) - 1))
                     if walk_len <= WALK_FIRST_MAX_M:

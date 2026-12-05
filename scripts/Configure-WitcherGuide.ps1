@@ -96,6 +96,9 @@ function Save-Selection([hashtable]$selectedMap) {
         product = (Select-GuideText $lang $manifest.productName $(if ($manifest.productNameEn) { $manifest.productNameEn } else { $manifest.productName }))
         enabled = $cleanMap
     }
+    if ($rawCfg -and $rawCfg.PSObject.Properties['auto_launch_hud_from_dll'] -and $rawCfg.auto_launch_hud_from_dll -is [bool]) {
+        $cfgObj['auto_launch_hud_from_dll'] = [bool]$rawCfg.auto_launch_hud_from_dll
+    }
 
     # 动态生成离线不开启反作弊系统（EAC）的 ME3 Profile（仅挂载向导核心所需的地面导引 DLL，不含其他 Mod）
     $lines = New-Object System.Collections.Generic.List[string]

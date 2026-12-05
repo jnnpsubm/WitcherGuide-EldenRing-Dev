@@ -16,6 +16,51 @@ STEAM = re.compile(rb"76561(?:19|20)[0-9]{10}")
 WIDE = re.compile(b"7\x006\x005\x006\x001\x00(?:1\x009|2\x000)\x00(?:[0-9]\x00){10}")
 WIDE_BE = re.compile(b"\x007\x006\x005\x006\x001(?:\x001\x009|\x002\x000)(?:\x00[0-9]){10}")
 SAVE = re.compile(r"\.(?:sl2|co2)(?:$|\.)",re.I)
+ABS_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+
+PORTABLE_ME3_PROFILE_NAME = "witcherguide-mod.me3"
+PORTABLE_ME3_PROFILE_TEXT = (
+    "# WitcherGuide for ELDEN RING (女巫的指引) — Portable Mod Engine 3 (ME3) Profile\n"
+    "#\n"
+    "# [English]\n"
+    "# Dual-mode launch & Mod Manager support (Standalone / ME3 Manager / Vortex / MO2):\n"
+    "#   1. Standalone 1-click launch: run WitcherGuide.exe directly (starts HUD + offline game).\n"
+    "#   2. External ME3 / ME3 Manager: run `me3 launch --profile witcherguide-mod.me3`\n"
+    "#      (elden_ground_guide.dll automatically launches the sibling Guide HUD in-game).\n"
+    "#   3. Co-exist with other mods (ME3 / Vortex / MO2): copy the two `[[natives]]` lines below\n"
+    "#      into your own `.me3` profile (adjust `path` if your `.me3` is in another directory).\n"
+    "#   * Offline single-player only (start_online = false, EAC disabled). Never play online.\n"
+    "#\n"
+    "# [简体中文]\n"
+    "# 双模式启动与 Mod 管理器兼容说明（独立一键启动 / ME3 Manager / Vortex / MO2）：\n"
+    "#   1. 独立一键启动：直接运行根目录 WitcherGuide.exe（自动拉起向导 HUD 并离线启动游戏）。\n"
+    "#   2. 外部 ME3 / ME3 Manager：可直接执行 `me3 launch --profile witcherguide-mod.me3`\n"
+    "#      （加载 elden_ground_guide.dll 后会在游戏内自动拉起同级向导 HUD，无需手动另开）。\n"
+    "#   3. 与其他 Mod 共存（ME3 / Vortex / MO2）：将下方两行 `[[natives]]` 复制到你自己的 `.me3` 配置中\n"
+    "#      （若你的 `.me3` 不在本目录，请将 `path` 改为指向本目录的 `app/ground-guide/elden_ground_guide.dll`）。\n"
+    "#   * 仅限单机离线游玩（start_online = false，不开启反作弊系统 EAC），严禁用于官方联机。\n"
+    "\n"
+    'profileVersion = "v1"\n'
+    "start_online = false\n"
+    "disable_arxan = true\n"
+    "debug_properties = {}\n"
+    "\n"
+    "[[supports]]\n"
+    'game = "eldenring"\n'
+    "\n"
+    "# WitcherGuide 3D Ground Guidance + Auto-Launch Sibling Guide HUD\n"
+    "[[natives]]\n"
+    'path = "app/ground-guide/elden_ground_guide.dll"\n'
+)
+
+
+def write_portable_me3_profile(stage: Path) -> Path:
+    """Write portable relative-path witcherguide-mod.me3 into the release root."""
+    if ABS_WIN_PATH_RE.search(PORTABLE_ME3_PROFILE_TEXT):
+        raise ValueError("Portable ME3 profile template unexpectedly contains an absolute Windows path")
+    out = stage / PORTABLE_ME3_PROFILE_NAME
+    out.write_text(PORTABLE_ME3_PROFILE_TEXT, encoding="utf-8", newline="\n")
+    return out
 
 
 def raw_game_asset(name):
@@ -545,6 +590,22 @@ Write-Host "WPF_SELECTION_OK"
             if r_me3.returncode != 0 or "EldenRing: Supported" not in combined_me3 or "Start Online: false" not in combined_me3:
                 raise ValueError(f"ME3 schema validation failed ({label}) rc={r_me3.returncode}: {combined_me3[-1200:]}")
         _validate_me3_file(test / "runtime/witcherguide.me3", "Configure-WitcherGuide.ps1")
+        # Validate portable relative-path witcherguide-mod.me3 in both Chinese-path and ASCII-path directories
+        portable_me3 = stage / PORTABLE_ME3_PROFILE_NAME
+        if not portable_me3.is_file():
+            raise FileNotFoundError(f"Portable ME3 profile missing from staged distribution: {portable_me3}")
+        portable_me3_text = portable_me3.read_text(encoding="utf-8")
+        if ABS_WIN_PATH_RE.search(portable_me3_text):
+            raise ValueError("Portable witcherguide-mod.me3 leaked an absolute Windows path")
+        for req_tok in ('profileVersion = "v1"', "start_online = false", 'game = "eldenring"', 'path = "app/ground-guide/elden_ground_guide.dll"'):
+            if req_tok not in portable_me3_text:
+                raise ValueError(f"Portable witcherguide-mod.me3 missing required line: {req_tok}")
+        shutil.copy2(portable_me3, test / PORTABLE_ME3_PROFILE_NAME)
+        _validate_me3_file(test / PORTABLE_ME3_PROFILE_NAME, "portable witcherguide-mod.me3 (Unicode path)")
+        with tempfile.TemporaryDirectory(prefix="wg-me3-ascii-", dir=stage.parent) as ascii_scratch:
+            ascii_me3 = Path(ascii_scratch) / PORTABLE_ME3_PROFILE_NAME
+            shutil.copy2(portable_me3, ascii_me3)
+            _validate_me3_file(ascii_me3, "portable witcherguide-mod.me3 (ASCII path)")
         # Also validate the profile written by compiled WitcherGuide.exe (--dry-run) using InstallerCore.SaveConfigAndProfile!
         wg_exe = stage / "WitcherGuide.exe"
         if wg_exe.is_file():

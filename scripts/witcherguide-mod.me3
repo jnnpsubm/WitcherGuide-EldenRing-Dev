@@ -1,0 +1,31 @@
+# WitcherGuide for ELDEN RING (女巫的指引) — Portable Mod Engine 3 (ME3) Profile
+#
+# [English]
+# Dual-mode launch & Mod Manager support (Standalone / ME3 Manager / Vortex / MO2):
+#   1. Standalone 1-click launch: run WitcherGuide.exe directly (starts HUD + offline game).
+#   2. External ME3 / ME3 Manager: run `me3 launch --profile witcherguide-mod.me3`
+#      (elden_ground_guide.dll automatically launches the sibling Guide HUD in-game).
+#   3. Co-exist with other mods (ME3 / Vortex / MO2): copy the two `[[natives]]` lines below
+#      into your own `.me3` profile (adjust `path` if your `.me3` is in another directory).
+#   * Offline single-player only (start_online = false, EAC disabled). Never play online.
+#
+# [简体中文]
+# 双模式启动与 Mod 管理器兼容说明（独立一键启动 / ME3 Manager / Vortex / MO2）：
+#   1. 独立一键启动：直接运行根目录 WitcherGuide.exe（自动拉起向导 HUD 并离线启动游戏）。
+#   2. 外部 ME3 / ME3 Manager：可直接执行 `me3 launch --profile witcherguide-mod.me3`
+#      （加载 elden_ground_guide.dll 后会在游戏内自动拉起同级向导 HUD，无需手动另开）。
+#   3. 与其他 Mod 共存（ME3 / Vortex / MO2）：将下方两行 `[[natives]]` 复制到你自己的 `.me3` 配置中
+#      （若你的 `.me3` 不在本目录，请将 `path` 改为指向本目录的 `app/ground-guide/elden_ground_guide.dll`）。
+#   * 仅限单机离线游玩（start_online = false，不开启反作弊系统 EAC），严禁用于官方联机。
+
+profileVersion = "v1"
+start_online = false
+disable_arxan = true
+debug_properties = {}
+
+[[supports]]
+game = "eldenring"
+
+# WitcherGuide 3D Ground Guidance + Auto-Launch Sibling Guide HUD
+[[natives]]
+path = "app/ground-guide/elden_ground_guide.dll"

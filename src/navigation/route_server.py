@@ -814,8 +814,16 @@ def plan_once(req, native_gap_recovery=None):
   if lift.get('stateOnly'):continue
   if lift.get('id') in traced:continue
   if lift.get('id')=='lift:34101510':continue # explicit shaft path, never a diagonal call-switch link
+  _row_meta=None
+  try:
+   from lift_shafts import footprint as _lift_fp,_json as _lift_json
+   _rows=_lift_json(ROOT.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or []
+   _rows=_rows.get('links',_rows) if isinstance(_rows,dict) else _rows
+   _row_meta=next((r for r in _rows if isinstance(r,dict) and r.get('id')==lift.get('id')),None)
+  except Exception:_row_meta=None
+  _one_way_b=bool(_row_meta and _row_meta.get('unlockFromSide')=='b' and lift.get('state')=='locked' and lift.get('dockState')=='b')
   # Claude 2026-11-04: a lift callable from both landings is passable in any state but locked (lift_traces.two_way)
-  if lift.get('state') not in ('a','b','moving') and not (lift.get('state')=='unknown' and __import__('lift_traces').two_way(lift.get('id'),req.get('openEntranceFlags',[]))):continue
+  if not _one_way_b and lift.get('state') not in ('a','b','moving') and not (lift.get('state')=='unknown' and __import__('lift_traces').two_way(lift.get('id'),req.get('openEntranceFlags',[]))):continue
   lw,a=normalize(lift['map'],lift['from']);_,b=normalize(lift['map'],lift['to'])
   # Claude 2026-11-02 (fix_ashen_east_frame.py): in a cross-map plan of a CROSS_ONLY_FRAMES pair the other map's lifts count too
   # Claude 2026-11-06 (route-ref p12 catch-up from the storehouse m21_01 to the main gate door in m21_00: the planner went without the m21_00 rampart
@@ -826,16 +834,15 @@ def plan_once(req, native_gap_recovery=None):
   # centre, lift_shafts.footprint) -> vertical ride -> platform column -> other landing. Falls back to the straight link if unknown.
   ride=None
   try:
-   from lift_shafts import footprint as _lift_fp,_json as _lift_json
-   _rows=_lift_json(ROOT.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or []
-   _rows=_rows.get('links',_rows) if isinstance(_rows,dict) else _rows
-   _row=next((r for r in _rows if isinstance(r,dict) and r.get('id')==lift.get('id')),None)
-   _fp=_lift_fp(ROOT.parents[3],_row) if _row else None
+   _fp=_lift_fp(ROOT.parents[3],_row_meta) if _row_meta else None
    if _fp:
     _,ca=normalize(lift['map'],[_fp['center'][0],float(lift['from'][1]),_fp['center'][1]]);_,cb=normalize(lift['map'],[_fp['center'][0],float(lift['to'][1]),_fp['center'][1]])
     ride=[a.tolist(),ca.tolist(),cb.tolist(),b.tolist()]
   except Exception:ride=None
-  if ride:
+  if _one_way_b:
+   if ride:transitions.append(dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':b.tolist(),'to':a.tolist()},points=ride[::-1],segmentKinds=['lift_b']*3))
+   else:transitions.append(dict(kind='lift_b',**{'from':b.tolist(),'to':a.tolist()}))
+  elif ride:
    transitions.extend([dict(kind='lift_a',id=str(lift.get('id'))+':a',**{'from':a.tolist(),'to':b.tolist()},points=ride,segmentKinds=['lift_a']*3),dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':b.tolist(),'to':a.tolist()},points=ride[::-1],segmentKinds=['lift_b']*3)])
   else:transitions.extend([dict(kind='lift_a',**{'from':a.tolist(),'to':b.tolist()}),dict(kind='lift_b',**{'from':b.tolist(),'to':a.tolist()})])
  for ladder in req.get('ladders',[]):
@@ -1221,12 +1228,40 @@ def _arrival_interaction_stage(req):
  return None
 
 
+def _lift_unlock_target_override(req):
+ """Tickets 20261205-163917-1de47f22 & 20261205-165054-01c5a46d:
+ For one-way bottom-unlocked lifts (platformBottomPosition in lift-links.json), inspect live dockState:
+ - dockState == 'b' (platform docked at lower landing, safe): route directly onto the center pressure plate;
+ - dockState != 'b' (platform at upper landing / open shaft / moving / unknown): route safely to the lower call lever.
+ """
+ gid=req.get('goalId')
+ if not gid:return req,None,None
+ ll_path=ROOT.parent/'guides/lift-links.json'
+ if not ll_path.is_file():return req,None,None
+ try:
+  rows=json.loads(ll_path.read_text(encoding='utf-8-sig')).get('links') or []
+ except Exception:
+  return req,None,None
+ match=next((r for r in rows if isinstance(r,dict) and r.get('unlockGoalId')==gid and r.get('platformBottomPosition')),None)
+ if not match:return req,None,None
+ live=next((l for l in (req.get('lifts') or ()) if isinstance(l,dict) and l.get('id')==match.get('id')),None)
+ dock=(live.get('dockState') or live.get('state')) if live else None
+ if dock=='b':
+  plate=[float(v) for v in match['platformBottomPosition']]
+  op='升降机已在下层：直接站上平台中央踩点即可启动并解锁（无需拉开关）。'
+  return dict(req,target=plate),plate,op
+ lever=[float(v) for v in match['toPosition']]
+ op='升降机当前在上层（直接进入会踏空）：请先拉动入口旁的呼叫开关将平台降下，再站上踩点。'
+ return dict(req,target=lever),None,op
+
+
 def plan(req):
  arrival=_arrival_interaction_stage(req)
  if arrival is not None:return arrival
  from nav_i18n import localize_reply
  advice=_unsafe_approach_advice(req)
  if advice is not None:return localize_reply(advice,lang=req.get('lang'))
+ req,_lift_plate_pt,_lift_op_hint=_lift_unlock_target_override(req)
  _torrent_state(req)
  import planner_jobs
  from grace_recovery import eligible,bounded_recover,explain_unverified
@@ -1254,6 +1289,15 @@ def plan(req):
    result=bounded_recover(req,result,normalize,_leg_fn)
   else:
    result=bounded_recover(req,result,normalize,plan_once)
+ if result.get('state')=='ready' and _lift_op_hint:
+  pts_r=result.get('points')
+  if _lift_plate_pt is not None and isinstance(pts_r,list) and pts_r:
+   last_pt=pts_r[-1]
+   if math.hypot(float(last_pt[0])-_lift_plate_pt[0],float(last_pt[2])-_lift_plate_pt[2])<=5.0 and abs(float(last_pt[1])-_lift_plate_pt[1])<=1.5:
+    if math.hypot(float(last_pt[0])-_lift_plate_pt[0],float(last_pt[2])-_lift_plate_pt[2])>0.35:
+     pts_r=list(pts_r)+[list(_lift_plate_pt)]
+     result=dict(result,points=pts_r,target=list(_lift_plate_pt))
+  result=dict(result,operation=_lift_op_hint)
  if result.get('state')=='ready' and result.get('geometrySource') in ('baked','supplemented'):
   # A staged or cross-world route may have inherited the tail's metadata.
   from ernav_router import _wire_points_hash
