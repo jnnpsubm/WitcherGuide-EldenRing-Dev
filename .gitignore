@@ -1,0 +1,11 @@
+bin/
+obj/
+target/
+__pycache__/
+*.pyc
+*.dll
+*.exe
+*.pdb
+*.7z
+*.zip
+runtime/

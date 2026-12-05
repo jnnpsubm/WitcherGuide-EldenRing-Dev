@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>WitcherGuide</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\InstallerCore.cs" Link="InstallerCore.cs" />
+    <Compile Include="..\WpfUiHelpers.cs" Link="WpfUiHelpers.cs" />
+  </ItemGroup>
+</Project>

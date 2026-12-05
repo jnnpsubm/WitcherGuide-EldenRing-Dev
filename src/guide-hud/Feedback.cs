@@ -1,0 +1,427 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace GuideTestHud;
+
+sealed record FeedbackEntry(string id,DateTimeOffset createdAt,string kind,string description,string status,string goal,string folder,string? response=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? statusBeforeUserMark=null,string? categoryId=null,string? categoryLabel=null,string? categorySource=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? priority=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? playthrough=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? clearCount=null){
+ public string Display=>id+"\n"+(priority is null?"":"["+FeedbackStore.PriorityShort(priority)+"] ")+(playthrough is int pt and >=1?$"[{FeedbackStore.PlaythroughLabel(pt)}] ":"")+(categoryLabel is null?"":"【"+categoryLabel+"】 ")+FeedbackStore.DisplayText(createdAt,kind,status,description);
+}
+sealed record FeedbackCapture(byte[]? image,string status,DateTimeOffset? capturedAt=null,int width=0,int height=0,JsonElement? navigation=null);
+sealed record FeedbackDraft(DateTimeOffset openedAt,JsonElement openedSnapshot,string openedGoal,byte[]? guideImage,Task<FeedbackCapture> gameCapture,Dictionary<string,byte[]>? openedFiles=null);
+
+sealed class FeedbackStore {
+ public readonly string Root;
+ static readonly JsonSerializerOptions Json=new(){WriteIndented=true,PropertyNamingPolicy=JsonNamingPolicy.CamelCase};
+ public FeedbackStore(string root){Root=Path.GetFullPath(root);}
+ // Claude 2026-11-10 (user ticket 180738: “反馈系统本身增加一个撤回和用户实收通过功能，但是所有反馈单不要求用户都实收通过”):
+ // the user can withdraw a ticket or mark it walked-and-passed from the history list. Both marks are the user's own, both can be undone,
+ // and neither is required: a ticket the repair side has answered is finished whether or not the user ever marks it.
+ public const string Withdrawn="用户撤回",Accepted="实走通过";
+ public const string PriorityHigh="P1",PriorityNormal="P2",PriorityLow="P3";
+ public static readonly (string code,string label)[] PriorityOptions=new[]{(PriorityHigh,"P1 高（紧急）"),(PriorityNormal,"P2 中（普通）"),(PriorityLow,"P3 低（建议）")};
+ public static string NormalizePriority(string? value){if(string.IsNullOrWhiteSpace(value))return PriorityNormal;var v=value.Trim().ToUpperInvariant();return v is PriorityHigh or PriorityNormal or PriorityLow?v:throw new ArgumentException("反馈优先级无效，仅支持 P1 / P2 / P3。");}
+ public static string PriorityLabel(string? value)=>NormalizePriority(value) switch{PriorityHigh=>"P1 高（紧急）",PriorityLow=>"P3 低（建议）",_=>"P2 中（普通）"};
+ public static string PriorityShort(string? value)=>NormalizePriority(value) switch{PriorityHigh=>"P1 高",PriorityLow=>"P3 低",_=>"P2 中"};
+ public static string PlaythroughLabel(int? playthrough)=>playthrough is int n and >=1?$"第{n}周目":"未知";
+ internal static (int? playthrough,int? clearCount) ExtractPlaythrough(JsonElement primary,JsonElement fallback=default){
+  static (int? playthrough,int? clearCount) ReadOne(JsonElement snap){
+   if(snap.ValueKind!=JsonValueKind.Object)return (null,null);
+   if(snap.TryGetProperty("clearCount",out var cc)&&cc.ValueKind==JsonValueKind.Number&&cc.TryGetInt32(out var c)&&c is >=0 and <=9999)return (c+1,c);
+   if(snap.TryGetProperty("playthrough",out var pt)&&pt.ValueKind==JsonValueKind.Number&&pt.TryGetInt32(out var p)&&p is >=1 and <=10000)return (p,p-1);
+   return (null,null);
+  }
+  var first=ReadOne(primary);return first.playthrough!=null?first:ReadOne(fallback);
+ }
+ static readonly JsonSerializerOptions Readable=new(){WriteIndented=true,Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
+ static readonly JsonSerializerOptions Line=new(){Encoder=System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
+ public static bool IsUserMark(string? status)=>status is Withdrawn or Accepted;
+ public static bool CanWithdraw(string? status)=>!IsUserMark(status);
+ // Walked-and-passed only means something once the ticket has been answered.
+ public static bool CanAccept(string? status)=>!IsUserMark(status)&&status is not (null or "" or "待处理" or "处理中");
+ internal static string DisplayText(DateTimeOffset createdAt,string kind,string status,string description)=>$"{createdAt.LocalDateTime:MM-dd HH:mm} · {kind} · {status}\n{description[..Math.Min(description.Length,72)].Replace('\r',' ').Replace('\n',' ').Trim()}";
+ public FeedbackEntry UserMark(FeedbackEntry entry,string action){
+  var file=Path.Combine(entry.folder,"report.json");var bytes=File.ReadAllBytes(file);
+  var bom=bytes.Length>=3&&bytes[0]==0xEF&&bytes[1]==0xBB&&bytes[2]==0xBF;
+  // Edit the stored report as a tree: the repair side adds keys (release, respondedAt, …) this program does not model.
+  var report=JsonNode.Parse(new ReadOnlySpan<byte>(bytes,bom?3:0,bytes.Length-(bom?3:0))) as JsonObject??throw new InvalidOperationException("反馈记录文件无法读取。");
+  var previous=report["status"]?.GetValue<string>()??"";var now=DateTimeOffset.Now;string next,logged;
+  switch(action){
+   case "withdraw":
+    if(!CanWithdraw(previous))throw new InvalidOperationException($"这张单已经是“{previous}”，要改请先取消。");
+    next=Withdrawn;logged="withdraw";report["statusBeforeUserMark"]=previous;report["userWithdrawnAt"]=now;break;
+   case "accept":
+    if(!CanAccept(previous))throw new InvalidOperationException(IsUserMark(previous)?$"这张单已经是“{previous}”，要改请先取消。":"这张单还没有处理，不能标实走通过。");
+    next=Accepted;logged="accept";report["statusBeforeUserMark"]=previous;report["userAcceptedAt"]=now;break;
+   case "undo":
+    if(!IsUserMark(previous))throw new InvalidOperationException("这张单没有撤回或实走通过的标记。");
+    next=report["statusBeforeUserMark"]?.GetValue<string>() is {Length:>0} before?before:"待处理";logged=previous==Withdrawn?"undo-withdraw":"undo-accept";
+    report.Remove("statusBeforeUserMark");report.Remove("userWithdrawnAt");report.Remove("userAcceptedAt");break;
+   default:throw new ArgumentException("未知的标记操作。");
+  }
+  report["status"]=next;report["display"]=DisplayText(entry.createdAt,entry.kind,next,entry.description);
+  var temporary=file+".tmp";File.WriteAllText(temporary,report.ToJsonString(Readable),new UTF8Encoding(bom));File.Move(temporary,file,true);
+  // One line per mark at the store root, so the repair side sees what the user did without rereading every ticket.
+  try{File.AppendAllText(Path.Combine(Root,"user-actions.jsonl"),JsonSerializer.Serialize(new{at=now,id=entry.id,action=logged,@from=previous,to=next,goal=entry.goal},Line)+"\n",new UTF8Encoding(false));}catch{/* The report is the record; the log only helps the repair side notice the mark. */}
+  return entry with{status=next,statusBeforeUserMark=action=="undo"?null:previous};
+ }
+ static object NavigationSummary(Dictionary<string,byte[]> files){
+  JsonElement? Read(string file,string property){try{using var d=JsonDocument.Parse(files[file]);return d.RootElement.TryGetProperty(property,out var p)?p.Clone():null;}catch{return null;}}
+  var active=Read("fixed-guide-status.json","current");var requested=Read("offline-navigation-request.json","goalId");
+  return new{activeGoal=active,requestedGoal=requested,requestMatchesActive=active?.ValueKind==JsonValueKind.String&&requested?.ValueKind==JsonValueKind.String?(bool?)(active.Value.GetString()==requested.Value.GetString()):null,plannerState=Read("offline-navigation-status.json","state"),plannerAt=Read("offline-navigation-status.json","at"),elapsedSeconds=Read("offline-navigation-status.json","elapsedSeconds"),rendererReason=Read("navigation-render-status.json","reason"),rendererGoal=Read("navigation-render-status.json","routeGoal"),rendererAt=Read("navigation-render-status.json","at")};
+ }
+ public static Dictionary<string,byte[]> CaptureContext(string root){
+  var result=new Dictionary<string,byte[]>();
+  foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json"})try{result[name]=ReadDiagnostic(Path.Combine(root,name),1024*1024);}catch{}
+  try{var path=Path.GetFullPath(Path.Combine(root,"../elden-ground-guide/bin-v45/native-status.json"));result["native-status.json"]=ReadDiagnostic(path,1024*1024);}catch{}
+  return result;
+ }
+ public FeedbackCategories Categories=>FeedbackCategories.Load(Root);
+ public List<FeedbackEntry> List(){
+  var catalog=Categories;
+  var rows=new List<FeedbackEntry>();if(!Directory.Exists(Root))return rows;
+  foreach(var directory in Directory.EnumerateDirectories(Root))try{
+   var file=Path.Combine(directory,"report.json");if(!File.Exists(file))continue;
+   var entry=JsonSerializer.Deserialize<FeedbackEntry>(File.ReadAllText(file),Json);
+   if(entry!=null)rows.Add(catalog.Classify(entry with{folder=directory}));
+  }catch{/* A report in progress or damaged file does not hide other reports. */}
+  return rows.OrderByDescending(x=>x.createdAt).ToList();
+ }
+ internal static object NearbyContext(JsonElement snap,string root,float radius=60f){
+  if(snap.ValueKind!=JsonValueKind.Object||!snap.TryGetProperty("map",out var me)||me.ValueKind!=JsonValueKind.String||!snap.TryGetProperty("position",out var mp))return new{note="快照没有位置"};
+  static bool Open(string m)=>m.StartsWith("m60_")||m.StartsWith("m61_");
+  static float[] World(string m,float[] p){if(!Open(m))return p;var o=WorldMapFrame.Origin(m);return new[]{p[0]+o[0],p[1],p[2]+o[2]};}
+  var map=me.GetString()!;var here=World(map,new[]{mp.GetProperty("x").GetSingle(),mp.GetProperty("y").GetSingle(),mp.GetProperty("z").GetSingle()});
+  var steps=new Dictionary<string,(string module,string title)>();
+  foreach(var m in JsonSerializer.Deserialize<GuideLibrary>(File.ReadAllText(Path.Combine(root,"data/guides/library.json")))!.modules)foreach(var s in m.steps)steps.TryAdd(s.id,(m.id,s.title));
+  using var doc=JsonDocument.Parse(File.ReadAllText(Path.Combine(root,"data/guides/world-marker-targets.json")));
+  var rows=new List<(float d,object row)>();var seen=new HashSet<string>();
+  foreach(var t in doc.RootElement.GetProperty("targets").EnumerateArray()){
+   var tm=t.GetProperty("map").GetString()??"";if(Open(tm)!=Open(map)||!Open(tm)&&tm!=map)continue;
+   var a=t.GetProperty("position");var p=World(tm,new[]{a[0].GetSingle(),a[1].GetSingle(),a[2].GetSingle()});
+   var d=MathF.Sqrt((p[0]-here[0])*(p[0]-here[0])+(p[1]-here[1])*(p[1]-here[1])+(p[2]-here[2])*(p[2]-here[2]));
+   var id=t.GetProperty("stepId").GetString()??"";if(d>radius||!seen.Add(id))continue;
+   var flag=t.TryGetProperty("flag",out var f)&&f.ValueKind==JsonValueKind.String?f.GetString():null;
+   bool? done=flag!=null&&snap.TryGetProperty("flags",out var fs)&&fs.ValueKind==JsonValueKind.Object&&fs.TryGetProperty(flag,out var v)?v.ValueKind==JsonValueKind.True:null;
+   steps.TryGetValue(id,out var st);
+   rows.Add((d,new{stepId=id,title=st.title,module=st.module,kind=t.TryGetProperty("kind",out var k)?k.GetString():null,flag,done,meters=MathF.Round(d,1)}));
+  }
+  return new{map,world=here,radius,targets=rows.OrderBy(r=>r.d).Take(40).Select(r=>r.row).ToList()};
+ }
+ public async Task<FeedbackEntry> Save(string kind,string description,FeedbackDraft draft,JsonElement submittedSnapshot,string submittedGoal,string diagnosticRoot,string? categoryId=null,string? priority=null){
+  var resolved=Categories.ResolveDraft(description,categoryId);description=resolved.text;
+  var normalizedPriority=NormalizePriority(priority);
+  if(kind is not ("问题" or "建议"))throw new ArgumentException("反馈类型无效。");
+  var now=DateTimeOffset.Now;var id=now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N")[..8];
+  var directory=Path.Combine(Root,id);Directory.CreateDirectory(directory);
+  var failures=new List<string>();
+  void Write(string name,object value)=>File.WriteAllText(Path.Combine(directory,name),JsonSerializer.Serialize(value,Json),new UTF8Encoding(false));
+  try{
+   File.WriteAllText(Path.Combine(directory,"description.txt"),description,new UTF8Encoding(false));
+   Write("click-context.json",new{draft.openedAt,goal=draft.openedGoal,snapshot=draft.openedSnapshot.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:draft.openedSnapshot});
+   Write("submit-context.json",new{at=now,goal=submittedGoal,snapshot=submittedSnapshot.ValueKind==JsonValueKind.Undefined?(JsonElement?)null:submittedSnapshot});
+   if(draft.openedFiles is {Count:>0}){var openedDirectory=Path.Combine(directory,"at-open");Directory.CreateDirectory(openedDirectory);foreach(var pair in draft.openedFiles)if(Path.GetFileName(pair.Key)==pair.Key)File.WriteAllBytes(Path.Combine(openedDirectory,pair.Key),pair.Value);}
+   Write("navigation-summary.json",new{atOpen=NavigationSummary(draft.openedFiles??new()),atSubmit=NavigationSummary(CaptureContext(diagnosticRoot))});
+   if(draft.guideImage!=null)File.WriteAllBytes(Path.Combine(directory,"guide.png"),draft.guideImage);
+   FeedbackCapture game;
+   try{game=await draft.gameCapture.WaitAsync(TimeSpan.FromSeconds(2));}catch(Exception ex){game=new(null,"游戏画面未取得："+ex.GetType().Name);}
+   if(game.image!=null)File.WriteAllBytes(Path.Combine(directory,"game.png"),game.image);
+   Write("game-navigation-capture.json",new{game.capturedAt,game.status,game.navigation});
+   // Claude 2026-11-03 (user ticket 155601: “关于反馈系统本身如果有可以升级的地方可以直接做”): the guide's goals within 60 m of the player at
+   // submit (graces included), with their section and done state, so a ticket about a nearby grace or item says where the guide keeps it.
+   try{Write("nearby-context.json",NearbyContext(submittedSnapshot,diagnosticRoot));}catch(Exception ex){failures.Add("附近目标："+ex.GetType().Name);}
+   // Explicit whitelist: no save file (the character save is attached separately by the save tool, see FeedbackCharacter),
+   // general desktop capture, account tokens,
+   // arbitrary user paths, or full process dump is attached.
+   foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json","map-overlay-status.json"})
+    CopySmall(Path.Combine(diagnosticRoot,name),Path.Combine(directory,name),1024*1024,failures);
+   CopySmall(Path.GetFullPath(Path.Combine(diagnosticRoot,"../elden-ground-guide/bin-v45/native-status.json")),Path.Combine(directory,"native-status.json"),1024*1024,failures);
+   var log=Path.Combine(diagnosticRoot,"hud-trial.jsonl");
+   if(File.Exists(log))try{File.WriteAllText(Path.Combine(directory,"guide-log-tail.txt"),ReadTail(log,128*1024),new UTF8Encoding(false));}catch(Exception ex){failures.Add("向导日志："+ex.GetType().Name);}
+   var versions=new Dictionary<string,string>();
+   foreach(var name in new[]{"hud-bin/GuideTestHud.dll","navigation/route_server.py","data/guides/library.json","data/guides/visit-plans.json","data/guides/traversal-links.json","data/guides/door-links.json"})try{
+    using var stream=File.OpenRead(Path.Combine(diagnosticRoot,name));versions[name]=Convert.ToHexString(SHA256.HashData(stream));
+   }catch(Exception ex){failures.Add(name+"："+ex.GetType().Name);}
+   Write("capture-info.json",new{openedAt=draft.openedAt,submittedAt=now,gameCapture=game.status,gameCapturedAt=game.capturedAt,game.width,game.height,gameImageBytes=game.image?.Length??0,gameImageSha256=game.image==null?null:Convert.ToHexString(SHA256.HashData(game.image)),guideCapture=draft.guideImage!=null,guideImageBytes=draft.guideImage?.Length??0,guideImageSha256=draft.guideImage==null?null:Convert.ToHexString(SHA256.HashData(draft.guideImage)),versions,missing=failures});
+   var (playthrough,clearCount)=ExtractPlaythrough(draft.openedSnapshot,submittedSnapshot);
+   var entry=new FeedbackEntry(id,now,kind,description,"待处理",draft.openedGoal,directory,categoryId:resolved.category?.id,categoryLabel:resolved.category?.label,categorySource:resolved.category==null?null:"user",priority:normalizedPriority,playthrough:playthrough,clearCount:clearCount);
+   // Publishing the manifest last makes incomplete bundles invisible to the list.
+   var temporary=Path.Combine(directory,"report.json.tmp");File.WriteAllText(temporary,JsonSerializer.Serialize(entry,Json),new UTF8Encoding(false));File.Move(temporary,Path.Combine(directory,"report.json"));return entry;
+  }catch{
+   // Preserve partial diagnostics for recovery; never claim submission succeeded.
+   throw;
+  }
+ }
+ static void CopySmall(string source,string destination,long max,List<string> missing){
+  try{File.WriteAllBytes(destination,ReadDiagnostic(source,max));}
+  catch(Exception ex){missing.Add(Path.GetFileName(source)+"："+ex.GetType().Name);}
+ }
+ static byte[] ReadDiagnostic(string source,long max){
+  Exception? last=null;for(int attempt=0;attempt<3;attempt++)try{if(new FileInfo(source).Length>max)throw new IOException("诊断文件超过附件限制");using var input=new FileStream(source,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);using var copy=new MemoryStream();input.CopyTo(copy);if(copy.Length>max)throw new IOException("诊断文件超过附件限制");var bytes=copy.ToArray();using var json=JsonDocument.Parse(bytes);return bytes;}catch(Exception ex) when(ex is IOException or JsonException){last=ex;if(attempt<2)System.Threading.Thread.Sleep(15);}throw last??new IOException("诊断文件不可用");
+ }
+ static string ReadTail(string path,int maximum){using var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);var skip=Math.Max(0,f.Length-maximum);f.Position=skip;using var r=new StreamReader(f,Encoding.UTF8);var text=r.ReadToEnd();if(skip>0){var n=text.IndexOf('\n');if(n>=0)text=text[(n+1)..];}return text;}
+ public static void Tests(){
+  FeedbackCategoryTests.Run();
+  {var nr=Path.Combine(Path.GetTempPath(),"elden-feedback-nearby-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(Path.Combine(nr,"data/guides"));
+   try{
+    File.WriteAllText(Path.Combine(nr,"data/guides/library.json"),"{\"schemaVersion\":1,\"defaultGuideId\":\"g\",\"guides\":[],\"modules\":[{\"id\":\"mod\",\"title\":\"m\",\"maps\":[],\"coverageComplete\":true,\"coverageNote\":\"\",\"steps\":[{\"id\":\"near\",\"title\":\"附近赐福\",\"status\":\"ready\",\"detectorReady\":true,\"locationVerified\":true,\"required\":true,\"sources\":[],\"requires\":[]},{\"id\":\"far\",\"title\":\"远处\",\"status\":\"ready\",\"detectorReady\":true,\"locationVerified\":true,\"required\":true,\"sources\":[],\"requires\":[]}]}]}");
+    File.WriteAllText(Path.Combine(nr,"data/guides/world-marker-targets.json"),"{\"targets\":[{\"stepId\":\"near\",\"flag\":\"7\",\"map\":\"m10_00_00_00\",\"position\":[3,0,4],\"kind\":\"grace\"},{\"stepId\":\"far\",\"flag\":\"8\",\"map\":\"m10_00_00_00\",\"position\":[300,0,0],\"kind\":\"item\"}]}");
+    var s=JsonSerializer.SerializeToElement(new{map="m10_00_00_00",position=new{x=0f,y=0f,z=0f},flags=new Dictionary<string,bool>{{"7",true}}});
+    var j=JsonSerializer.SerializeToElement(NearbyContext(s,nr));var t=j.GetProperty("targets").EnumerateArray().ToList();
+    if(t.Count!=1||t[0].GetProperty("stepId").GetString()!="near"||t[0].GetProperty("module").GetString()!="mod"||!t[0].GetProperty("done").GetBoolean()||Math.Abs(t[0].GetProperty("meters").GetSingle()-5f)>0.01f)throw new Exception("Feedback nearby context missed the 5 m grace or listed the 300 m item");
+   }finally{try{Directory.Delete(nr,true);}catch{}}}
+  var root=Path.Combine(Path.GetTempPath(),"elden-feedback-test-"+Guid.NewGuid().ToString("N"));var store=new FeedbackStore(root);Directory.CreateDirectory(root);
+  try{
+   var snapshot=JsonSerializer.SerializeToElement(new{at=DateTimeOffset.Now,map="test",slot=2,position=new{x=1,y=2,z=3},flags=new Dictionary<string,bool?>{{"1",null}}});
+   File.WriteAllText(Path.Combine(root,"offline-navigation-status.json"),"{\"goal\":\"at-click\"}");
+   var draft=new FeedbackDraft(DateTimeOffset.Now,snapshot,"测试目标",null,Task.FromResult(new FeedbackCapture(null,"fixture: game not running")),CaptureContext(root));
+   File.WriteAllText(Path.Combine(root,"offline-navigation-status.json"),"{\"goal\":\"at-submit\"}");
+   bool rejected=false;try{store.Save("问题"," ",draft,snapshot,"测试目标",root).GetAwaiter().GetResult();}catch(ArgumentException){rejected=true;}if(!rejected||store.List().Count!=0)throw new Exception("Empty feedback published");
+   var saved=store.Save("问题","导航指向墙后\n第二行 ../ remains plain text",draft,snapshot,"更新后的目标",root).GetAwaiter().GetResult();
+   if(store.List().Count!=1||store.List()[0].description!=saved.description||!File.Exists(Path.Combine(saved.folder,"click-context.json"))||!File.Exists(Path.Combine(saved.folder,"submit-context.json")))throw new Exception("Feedback bundle lost description or both contexts");
+   if(!File.ReadAllText(Path.Combine(saved.folder,"at-open/offline-navigation-status.json")).Contains("at-click")||!File.ReadAllText(Path.Combine(saved.folder,"offline-navigation-status.json")).Contains("at-submit"))throw new Exception("Typing-time navigation changes replaced issue-time evidence");
+   Directory.CreateDirectory(Path.Combine(root,"incomplete"));if(store.List().Count!=1)throw new Exception("Partial feedback bundle appeared submitted");
+   if(FeedbackCharacter.Read(saved.folder).state!="none"||FeedbackCharacter.Loadable(saved.folder))throw new Exception("Missing character save reported as attached");
+   FeedbackCharacter.MarkRequested(saved.folder);if(FeedbackCharacter.Read(saved.folder).state!="requested"||FeedbackCharacter.Loadable(saved.folder))throw new Exception("Requested character save treated as loadable");
+   File.WriteAllText(Path.Combine(saved.folder,"character-save.json"),"{\"state\":\"saved\",\"character\":\"测试\",\"snapshotId\":\"x\",\"at\":\"2026-10-21T19:00:00+08:00\"}");if(!FeedbackCharacter.Loadable(saved.folder)||!FeedbackCharacter.Text(saved.folder).Contains("测试"))throw new Exception("Saved character not loadable");
+   var badId=false;try{FeedbackCharacter.Request("--feedback-restore","../x");}catch(ArgumentException){badId=true;}if(!badId)throw new Exception("Invalid feedback id passed to save tool");
+   using var doc=JsonDocument.Parse(File.ReadAllText(Path.Combine(saved.folder,"click-context.json")));if(doc.RootElement.GetProperty("snapshot").GetProperty("flags").GetProperty("1").ValueKind!=JsonValueKind.Null)throw new Exception("Unknown flag converted to false in report");
+   // Claude 2026-11-10 (user ticket 180738): the user's own withdraw / walked-and-passed marks.
+   static bool Refused(Action act){try{act();return false;}catch(InvalidOperationException){return true;}}
+   var reportFile=Path.Combine(saved.folder,"report.json");
+   if(!Refused(()=>store.UserMark(saved,"accept")))throw new Exception("Unanswered feedback marked as walked and passed");
+   var withdrawn=store.UserMark(saved,"withdraw");var listed=store.List().Single();
+   if(withdrawn.status!=Withdrawn||listed.status!=Withdrawn||listed.statusBeforeUserMark!="待处理"||listed.description!=saved.description||!listed.Display.Contains(Withdrawn))throw new Exception("Withdraw did not persist or lost the report");
+   if(!Refused(()=>store.UserMark(listed,"accept")))throw new Exception("Withdrawn feedback marked as walked and passed");
+   var restored=store.UserMark(listed,"undo");listed=store.List().Single();
+   if(restored.status!="待处理"||listed.status!="待处理"||listed.statusBeforeUserMark!=null||File.ReadAllText(reportFile).Contains("userWithdrawnAt"))throw new Exception("Undo withdraw did not restore the pending ticket");
+   // The repair side answers the ticket; its byte-order mark, extra keys and wording must survive the user's mark.
+   var answered=JsonNode.Parse(File.ReadAllText(reportFile))!.AsObject();answered["status"]="已修复·待实走";answered["response"]="已改";answered["release"]="batch-test";
+   File.WriteAllText(reportFile,answered.ToJsonString(),new UTF8Encoding(true));
+   listed=store.List().Single();var accepted=store.UserMark(listed,"accept");listed=store.List().Single();var stored=File.ReadAllText(reportFile);
+   if(accepted.status!=Accepted||listed.status!=Accepted||listed.statusBeforeUserMark!="已修复·待实走"||listed.response!="已改"||File.ReadAllBytes(reportFile)[0]!=0xEF||!stored.Contains("batch-test")||!stored.Contains("已改")||!stored.Contains("userAcceptedAt")||!listed.Display.Contains(Accepted))throw new Exception("Walked-and-passed mark lost the repair side's fields or encoding");
+   if(!Refused(()=>store.UserMark(listed,"withdraw")))throw new Exception("Second user mark replaced the first without undo");
+   store.UserMark(listed,"undo");listed=store.List().Single();stored=File.ReadAllText(reportFile);
+   if(listed.status!="已修复·待实走"||stored.Contains("userAcceptedAt")||stored.Contains("statusBeforeUserMark")||!stored.Contains("batch-test")||File.ReadAllBytes(reportFile)[0]!=0xEF)throw new Exception("Undo walked-and-passed did not restore the answered ticket");
+   if(!Refused(()=>store.UserMark(listed,"undo")))throw new Exception("Undo accepted on an unmarked ticket");
+   if(File.ReadAllLines(Path.Combine(root,"user-actions.jsonl")).Length!=4)throw new Exception("User marks were not logged once each");
+   // 3-level priority tests (ticket 20261115-164320-2b3b8e0d)
+   if(saved.priority!=PriorityNormal||!saved.Display.Contains("[P2 中]"))throw new Exception("Default priority should be P2");
+   var p1=store.Save("问题","高优断线",draft,snapshot,"目标",root,priority:PriorityHigh).GetAwaiter().GetResult();
+   if(p1.priority!=PriorityHigh||!p1.Display.Contains("[P1 高]")||!File.ReadAllText(Path.Combine(p1.folder,"report.json")).Contains("\"priority\": \"P1\""))throw new Exception("P1 priority did not persist");
+   var badPrio=false;try{store.Save("问题","x",draft,snapshot,"目标",root,priority:"P9").GetAwaiter().GetResult();}catch(ArgumentException){badPrio=true;}if(!badPrio)throw new Exception("Invalid priority accepted");
+   // Playthrough / clearCount tests (ticket 20261122-195933-3f088a5a)
+   if(saved.playthrough!=null||saved.clearCount!=null||File.ReadAllText(Path.Combine(saved.folder,"report.json")).Contains("\"playthrough\""))throw new Exception("Missing playthrough fabricated a cycle count");
+   var ngSnap=JsonSerializer.SerializeToElement(new{at=DateTimeOffset.Now,map="m60_42_36_00",saveSlot=1,clearCount=2,playthrough=3,position=new{x=1,y=2,z=3}});
+   var ngDraft=new FeedbackDraft(DateTimeOffset.Now,ngSnap,"测试目标",null,Task.FromResult(new FeedbackCapture(null,"fixture")));
+   var ngSaved=store.Save("问题","三周目导航问题",ngDraft,ngSnap,"测试目标",root).GetAwaiter().GetResult();
+   var ngJson=File.ReadAllText(Path.Combine(ngSaved.folder,"report.json"));
+   if(ngSaved.playthrough!=3||ngSaved.clearCount!=2||!ngSaved.Display.Contains("[第3周目]")||!ngJson.Contains("\"playthrough\": 3")||!ngJson.Contains("\"clearCount\": 2"))throw new Exception("Playthrough did not persist or display");
+   var ngMarked=store.UserMark(ngSaved,"withdraw");var ngListed=store.List().Single(x=>x.id==ngSaved.id);
+   if(ngMarked.playthrough!=3||ngListed.playthrough!=3||ngListed.clearCount!=2)throw new Exception("UserMark lost playthrough metadata");
+  }finally{Directory.Delete(root,true);}
+ }
+}
+
+static class FeedbackScreenshots {
+ [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+ static long captureUntil;
+ public static bool NavigationCaptureForeground(){if(System.Threading.Volatile.Read(ref capturing)==0||Environment.TickCount64>System.Threading.Interlocked.Read(ref captureUntil))return false;GetWindowThreadProcessId(GetForegroundWindow(),out var pid);return pid==(uint)Environment.ProcessId;}
+ static JsonElement? CaptureNavigation(){try{using var d=JsonDocument.Parse(File.ReadAllText(Path.GetFullPath(Path.Combine(Hud.Root,"../elden-ground-guide/bin-v45/native-status.json"))));return d.RootElement.Clone();}catch{return null;}}
+ [StructLayout(LayoutKind.Sequential)]struct Rect{public int left,top,right,bottom;}
+ [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
+ [DllImport("user32.dll")]static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
+ static int capturing;
+ public static byte[]? Guide(Window window){try{var dpi=VisualTreeHelper.GetDpi(window);var bitmap=new RenderTargetBitmap(Math.Max(1,(int)(window.ActualWidth*dpi.DpiScaleX)),Math.Max(1,(int)(window.ActualHeight*dpi.DpiScaleY)),96*dpi.DpiScaleX,96*dpi.DpiScaleY,PixelFormats.Pbgra32);bitmap.Render(window);var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bitmap));using var stream=new MemoryStream();png.Save(stream);return stream.ToArray();}catch{return null;}}
+ public static Task<FeedbackCapture> Game()=>Task.Run(async()=>{
+  if(System.Threading.Interlocked.Exchange(ref capturing,1)!=0)return new FeedbackCapture(null,"上一次游戏画面读取尚未完成");
+  System.Threading.Interlocked.Exchange(ref captureUntil,Environment.TickCount64+2500);
+  try{
+   var games=KnownBuilds.LiveGames();if(games.Length!=1){foreach(var g in games)g.Dispose();return new FeedbackCapture(null,"未找到唯一游戏窗口");}
+   using var game=games[0];var hwnd=game.MainWindowHandle;if(hwnd==IntPtr.Zero||!GetWindowRect(hwnd,out var r))return new FeedbackCapture(null,"游戏窗口不可用");var width=r.right-r.left;var height=r.bottom-r.top;
+   if(width<100||height<100||width>8192||height>8192)return new FeedbackCapture(null,"游戏窗口尺寸不可用");
+   // A UI-automation click or accessibility activation may foreground the HUD.
+   // Permit the same fresh route briefly while our own app captures it, then
+   // wait for the 250 ms producer tick and a native drawing frame.
+   await Task.Delay(500);
+   var foreground=GetForegroundWindow()==hwnd;var before=CaptureNavigation();
+   using var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppRgb);using(var graphics=System.Drawing.Graphics.FromImage(bitmap)){var dc=graphics.GetHdc();try{if(!PrintWindow(hwnd,dc,2))return new FeedbackCapture(null,"游戏未提供窗口画面");}finally{graphics.ReleaseHdc(dc);}}var capturedAt=DateTimeOffset.Now;
+   int low=255,high=0;for(int x=0;x<width;x+=Math.Max(1,width/24))for(int y=0;y<height;y+=Math.Max(1,height/24)){var p=bitmap.GetPixel(x,y);int v=(p.R+p.G+p.B)/3;low=Math.Min(low,v);high=Math.Max(high,v);}
+   if(high-low<8)return new FeedbackCapture(null,"游戏窗口画面为空，已保留向导截图与诊断数据");
+   var capturedMs=capturedAt.ToUnixTimeMilliseconds();JsonElement? after=null;for(int i=0;i<8;i++){await Task.Delay(250);after=CaptureNavigation();if(after is JsonElement ae&&ae.TryGetProperty("atMs",out var am)&&am.ValueKind==JsonValueKind.Number&&am.GetDouble()>=capturedMs)break;}
+   // The native renderer draws inside the game's own frames. If the game produced no frames
+   // across the capture, overlay the current route as a clearly labelled top-down composite.
+   var (framesAdvanced,routeDrawn)=RenderGate.CapturedFrame(before,after,capturedMs);var route=WorldMarkerBridge.LastRoute;var composited=!framesAdvanced&&route!=null&&FeedbackComposite.Draw(bitmap,route);
+   var navigation=JsonSerializer.SerializeToElement(new{foregroundBefore=foreground,foregroundAfter=GetForegroundWindow()==hwnd,gameFramesAdvancedAcrossCapture=framesAdvanced,routeDrawnInCapturedFrame=routeDrawn,composited,compositeNote=composited?"游戏在采集期间未出帧；右下角路线为 HUD 合成的俯视投影，不是游戏内渲染":null,before,after,pixelVerification="请在预览中确认路线；绘制状态不代替图像核对"});
+   using var output=new MemoryStream();bitmap.Save(output,System.Drawing.Imaging.ImageFormat.Png);return new FeedbackCapture(output.ToArray(),routeDrawn?"游戏窗口截图；采集帧内已绘制路线":composited?"游戏窗口截图；游戏未出帧，路线为合成叠加（非游戏内渲染）":framesAdvanced?"游戏窗口截图；采集帧内未绘制路线（见导航状态原因）":"游戏窗口截图；无法确认采集帧是否含路线",capturedAt,width,height,navigation);
+  }catch(Exception ex){return new FeedbackCapture(null,"游戏画面未取得："+ex.GetType().Name);}finally{System.Threading.Interlocked.Exchange(ref capturing,0);}
+ });
+}
+
+// Claude 2026-10-21 (Xiannan): attach the character at submit time; load it back from history for acceptance.
+// The save tool (elden-save-hotkeys) does the native save / title-screen restore and writes the status files.
+static class FeedbackCharacter {
+ static string Exe=>Path.GetFullPath(Path.Combine(Hud.Root,"../elden-save-hotkeys/bin/EldenSaveHotkeys.exe"));
+ public static void Request(string flag,string id){if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"^\d{8}-\d{6}-[a-f0-9]{8}$"))throw new ArgumentException("反馈编号无效");Process.Start(new ProcessStartInfo(Exe,flag+" "+id){UseShellExecute=true,WindowStyle=ProcessWindowStyle.Hidden});}
+ public static void MarkRequested(string folder)=>File.WriteAllText(Path.Combine(folder,"character-save.json"),JsonSerializer.Serialize(new{state="requested",at=DateTimeOffset.Now}),new UTF8Encoding(false));
+ public sealed record Status(string state,string? character,string? error,DateTimeOffset? at);
+ public static Status Read(string folder,string file="character-save.json"){
+  try{var path=Path.Combine(folder,file);if(!File.Exists(path))return new("none",null,null,null);using var d=JsonDocument.Parse(File.ReadAllText(path));var r=d.RootElement;
+   string? S(string n)=>r.TryGetProperty(n,out var v)&&v.ValueKind==JsonValueKind.String?v.GetString():null;
+   DateTimeOffset? at=r.TryGetProperty("at",out var a)&&a.TryGetDateTimeOffset(out var t)?t:null;
+   return new(S("state")??"unknown",S("character"),S("error"),at);}
+  catch{return new("unknown",null,"状态文件无法读取",null);}
+ }
+ public static bool Loadable(string folder)=>Read(folder).state=="saved";
+ public static string Text(string folder){
+  var s=Read(folder);var text=s.state switch{
+   "saved"=>$"已附带（{s.character}，{s.at?.LocalDateTime:MM-dd HH:mm:ss}）",
+   "requested"=>(s.at is DateTimeOffset at&&DateTimeOffset.Now-at>TimeSpan.FromMinutes(2)?"已请求，但存档工具未回应（是否在运行？）":"正在保存…"),
+   "failed"=>"未附带："+s.error,"none"=>"未附带（旧反馈或当时未请求）",_=>"状态未知"};
+  var r=Read(folder,"character-restore.json");
+  if(r.state!="none")text+="\n最近一次载入："+(r.state switch{"loading"=>"已保存当前角色，正在返回标题载入…","loaded"=>"已载入","failed"=>"失败："+r.error,_=>r.state})+(r.at is DateTimeOffset ra?$"（{ra.LocalDateTime:MM-dd HH:mm:ss}）":"");
+  return text;
+ }
+}
+
+sealed partial class FeedbackWindow:Window {
+ // The HUD does not activate on click. Capture while the game is still foreground;
+ // showing this normal window first would withdraw the native route before capture.
+ public async Task WaitForCapture(){try{await draft.gameCapture.WaitAsync(TimeSpan.FromSeconds(3));}catch{draft=draft with{gameCapture=Task.FromResult(new FeedbackCapture(null,"游戏画面读取超时，未使用反馈窗口显示后的画面"))};}}
+ readonly FeedbackStore store;readonly Func<JsonElement> snapshot;readonly Func<string> goal;FeedbackDraft draft;
+ readonly ComboBox category=new(){MinWidth=250,DisplayMemberPath="label",SelectedValuePath="id",HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(12,0,0,0)};
+ readonly FeedbackCategories catalog;
+ readonly TextBox description=new(){AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,MinHeight=110,MaxLength=8000,Padding=new Thickness(10)};
+ readonly TextBlock status=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,12,0,0)};
+ readonly ListBox history=new(){DisplayMemberPath="Display"};readonly TextBox detail=new(){IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(10)};
+ readonly ComboBox kind=new(){ItemsSource=new[]{"问题","建议"},SelectedIndex=0,Width=110,HorizontalAlignment=HorizontalAlignment.Left};readonly ComboBox priority=new(){MinWidth=135,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(12,0,0,0),ToolTip="选择问题优先级（P1 高 / P2 中 / P3 低），默认 P2 中。"};readonly Button submit=new(){Content="提交",Padding=new Thickness(24,8,24,8),HorizontalAlignment=HorizontalAlignment.Right};
+ readonly Button withdraw=new(){Content="撤回",Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false,ToolTip="提错了或不用处理了：标成“用户撤回”，这张单不再处理。可以取消。"};
+ readonly Button accept=new(){Content="实走通过",Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false,ToolTip="自己走过、确认没问题时可以点。可选：不点也算处理完。可以取消。"};
+ bool submitting,submitted;
+ // The interface preview drives the buttons without dialogs and lets errors surface.
+ internal bool quiet;
+ public FeedbackWindow(Window owner,Func<JsonElement> sample,Func<string> currentGoal,bool capture=true,FeedbackStore? storeOverride=null,IssueBridge? issueBridge=null,FeedbackCategories? categoryOverride=null){
+  if(capture)Owner=owner;snapshot=sample;goal=currentGoal;store=storeOverride??new(Path.Combine(Hud.Root,"feedback"));catalog=categoryOverride??store.Categories;bridge=issueBridge??new IssueBridge(store.Root,Path.GetDirectoryName(store.Root)!);
+  var opened=snapshot();draft=new(DateTimeOffset.Now,opened.ValueKind==JsonValueKind.Undefined?default:opened.Clone(),goal(),capture?FeedbackScreenshots.Guide(owner):null,capture?FeedbackScreenshots.Game():Task.FromResult(new FeedbackCapture(null,"界面预览，不采集游戏画面")),capture?FeedbackStore.CaptureContext(Hud.Root):null);
+  Title="问题与建议 · 法环向导";Width=840;Height=650;MinWidth=650;MinHeight=500;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI");FontSize=14;Background=new SolidColorBrush(Color.FromRgb(244,246,249));Foreground=Brushes.Black;
+  var tabs=feedbackTabs;Content=tabs;
+  var form=new Grid{Margin=new Thickness(20)};foreach(var h in new[]{GridLength.Auto,GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star),GridLength.Auto,GridLength.Auto})form.RowDefinitions.Add(new RowDefinition{Height=h});
+  var context=new TextBlock{Text="当前目标："+draft.openedGoal+"\n"+ContextText(draft.openedSnapshot),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,14)};form.Children.Add(context);
+  var categoryRow=new WrapPanel();categoryRow.Children.Add(kind);priority.ItemsSource=FeedbackStore.PriorityOptions.Select(x=>x.label).ToArray();priority.SelectedIndex=1;categoryRow.Children.Add(priority);category.ItemsSource=catalog.Items.Prepend(new FeedbackCategory("","选择反馈类别…",""));category.SelectedIndex=0;categoryRow.Children.Add(category);category.ToolTip="选择常用类别即可直接提交；其他问题请填写说明。";Grid.SetRow(categoryRow,1);form.Children.Add(categoryRow);
+  var label=new TextBlock{Text="选择类别即可提交。补充说明可不填；其他问题请填写说明。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,14,0,8)};var labelPanel=new StackPanel();labelPanel.Children.Add(label);AddIssueSubmitControls(labelPanel);AddRelatedControls(labelPanel);Grid.SetRow(labelPanel,2);form.Children.Add(labelPanel);Grid.SetRow(description,3);form.Children.Add(description);
+  var footer=new DockPanel{Margin=new Thickness(0,12,0,0)};DockPanel.SetDock(submit,Dock.Right);footer.Children.Add(submit);footer.Children.Add(new TextBlock{Text="附带当前角色存档、游戏截图、攻略截图及目标、位置、路线和日志。\n可在“截图预览”检查采集状态；反馈保存在项目本地。",FontSize=12,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center});Grid.SetRow(footer,4);form.Children.Add(footer);Grid.SetRow(status,5);form.Children.Add(status);
+  tabs.Items.Add(new TabItem{Header="提交反馈",Content=form});
+  var capturePanel=new StackPanel{Margin=new Thickness(18)};
+  var captureStatus=new TextBlock{Text="正在检查游戏截图…\n攻略截图："+(draft.guideImage!=null?"已采集":"未取得"),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};capturePanel.Children.Add(captureStatus);
+  var gamePreview=new Image{MaxHeight=260,Stretch=Stretch.Uniform};var guidePreview=new Image{MaxHeight=260,Stretch=Stretch.Uniform};
+  void Preview(Image target,byte[]? bytes){if(bytes==null)return;using var stream=new MemoryStream(bytes);var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;bitmap.DecodePixelWidth=720;bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();target.Source=bitmap;}
+  capturePanel.Children.Add(new TextBlock{Text="游戏截图",Margin=new Thickness(0,6,0,6)});capturePanel.Children.Add(gamePreview);capturePanel.Children.Add(new TextBlock{Text="攻略截图（打开反馈前的状态）",Margin=new Thickness(0,12,0,6)});capturePanel.Children.Add(guidePreview);Preview(guidePreview,draft.guideImage);
+  tabs.Items.Add(new TabItem{Header="截图预览",Content=new ScrollViewer{Content=capturePanel,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}});
+  Loaded+=async(_,_)=>{try{var game=await draft.gameCapture.WaitAsync(TimeSpan.FromSeconds(2));Preview(gamePreview,game.image);captureStatus.Text="游戏截图："+(game.image!=null?$"已采集 {game.width}×{game.height}":game.status)+"\n攻略截图："+(draft.guideImage!=null?"已采集":"未取得")+"\n打开反馈："+draft.openedAt.ToLocalTime().ToString("HH:mm:ss.fff")+(game.capturedAt is DateTimeOffset at?"；游戏截图："+at.ToLocalTime().ToString("HH:mm:ss.fff"):"");}catch(Exception ex){captureStatus.Text="游戏截图暂未取得："+ex.GetType().Name+"\n仍可提交描述、攻略截图与诊断数据。";}};
+  var listGrid=new Grid{Margin=new Thickness(12)};listGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(280)});listGrid.ColumnDefinitions.Add(new ColumnDefinition());listGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});listGrid.RowDefinitions.Add(new RowDefinition());listGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});Grid.SetRow(history,1);Grid.SetRow(detail,1);AddHistorySearch(listGrid);history.Margin=new Thickness(0,0,12,0);listGrid.Children.Add(history);Grid.SetColumn(detail,1);listGrid.Children.Add(detail);
+  var bar=new WrapPanel{Margin=new Thickness(0,12,0,0)};var refresh=new Button{Content="刷新记录",Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6)};refresh.Click+=(_,_)=>Refresh();bar.Children.Add(refresh);var folder=new Button{Content="打开反馈文件夹",Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6)};folder.Click+=(_,_)=>{var path=(history.SelectedItem as FeedbackEntry)?.folder??store.Root;Directory.CreateDirectory(path);Process.Start(new ProcessStartInfo("explorer.exe",'"'+path+'"'){UseShellExecute=true});};bar.Children.Add(folder);
+  var load=new Button{Content="载入当时角色验收…",Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false,ToolTip="先把正在玩的角色带备注保存到 F11 存档管理器，再返回标题载入提交反馈时的角色"};
+  load.Click+=(_,_)=>{if(history.SelectedItem is not FeedbackEntry e)return;var c=FeedbackCharacter.Read(e.folder);if(c.state!="saved"){load.IsEnabled=false;return;}
+   var ok=System.Windows.MessageBox.Show(this,$"将执行：\n1. 把正在玩的角色保存到 F11 存档管理器，备注“验收反馈 {e.id} 前自动保存的当前角色”。\n2. 返回标题，载入提交反馈时的角色（{c.character}，{c.at?.LocalDateTime:MM-dd HH:mm}），攻略进度也回到当时。\n\n验收完后，按 F11 选择这条备注存档即可回到现在的进度。\n继续吗？","载入反馈时的角色",MessageBoxButton.OKCancel,MessageBoxImage.Question);
+   if(ok!=MessageBoxResult.OK)return;
+   try{bridge.BeginRestore(e.id);FeedbackCharacter.Request("--feedback-restore",e.id);detail.Text+="\n\n已发送载入请求：存档工具会先保存当前角色，再返回标题载入。向导会短暂关闭并自动重开。";load.IsEnabled=false;}catch(Exception ex){bridge.RestoreRequestFailed(ex.Message);System.Windows.MessageBox.Show(this,ex.Message,"载入反馈时的角色");}};
+  bar.Children.Add(load);AddIssueHistoryButtons(bar);
+  // User ticket 180738: withdraw and walked-and-passed. Each button turns into its own undo once the ticket carries that mark.
+  void Mark(string action){
+   if(history.SelectedItem is not FeedbackEntry e)return;
+   if(action=="withdraw"&&!quiet&&System.Windows.MessageBox.Show(this,"撤回这张反馈？\n\n撤回后这张单不再处理；已经改过的内容不会自动还原。\n撤回后可以随时点“取消撤回”。","撤回反馈",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
+   try{store.UserMark(e,action);}catch(Exception ex) when(!quiet){System.Windows.MessageBox.Show(this,ex.Message,"反馈记录");}
+   Refresh();history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(x=>x.id==e.id);if(history.SelectedItem!=null)history.ScrollIntoView(history.SelectedItem);
+  }
+  withdraw.Click+=(_,_)=>Mark(history.SelectedItem is FeedbackEntry{status:FeedbackStore.Withdrawn}?"undo":"withdraw");
+  accept.Click+=(_,_)=>{
+   if(history.SelectedItem is FeedbackEntry e&&e.status!=FeedbackStore.Accepted&&bridge.Session is {phase:"active"} session&&session.issueId==e.id){BeginResultEntry(true);return;}
+   Mark(history.SelectedItem is FeedbackEntry{status:FeedbackStore.Accepted}?"undo":"accept");
+  };
+  bar.Children.Add(withdraw);bar.Children.Add(accept);
+  Grid.SetRow(bar,2);Grid.SetColumnSpan(bar,2);listGrid.Children.Add(bar);tabs.Items.Add(new TabItem{Header="历史记录",Content=listGrid});
+  history.SelectionChanged+=(_,_)=>{if(history.SelectedItem is FeedbackEntry e){
+   var marked=FeedbackStore.IsUserMark(e.status)&&e.statusBeforeUserMark!=null?$"（你标记的；标记前：{e.statusBeforeUserMark}）":"";
+   var optional=FeedbackStore.CanAccept(e.status)?"\n\n“实走通过”是可选的：自己走过、确认没问题可以点；不点也算处理完。":"";
+   detail.Text=$"反馈单号：{e.id}\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\n{e.kind} · {e.status}{marked}\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\n类别：{e.categoryLabel??"未分类"}\n目标：{e.goal}\n\n{e.description}\n\n处理说明：{e.response??"尚未处理"}{optional}\n\n角色存档：{FeedbackCharacter.Text(e.folder)}\n\n附件位置：\n{e.folder}";load.IsEnabled=FeedbackCharacter.Loadable(e.folder);
+   withdraw.Content=e.status==FeedbackStore.Withdrawn?"取消撤回":"撤回";withdraw.IsEnabled=e.status==FeedbackStore.Withdrawn||FeedbackStore.CanWithdraw(e.status);
+   accept.Content=e.status==FeedbackStore.Accepted?"取消实走通过":"实走通过";accept.IsEnabled=e.status==FeedbackStore.Accepted||FeedbackStore.CanAccept(e.status);
+  }else{load.IsEnabled=false;withdraw.IsEnabled=false;accept.IsEnabled=false;}};
+  void UpdateSubmit(){category.IsEnabled=!IsRetestSubmission&&!submitting&&!submitted;submit.IsEnabled=!submitting&&!submitted&&(IsRetestSubmission?!string.IsNullOrWhiteSpace(description.Text):catalog.CanSubmit(description.Text,category.SelectedValue as string));}
+  description.TextChanged+=(_,_)=>UpdateSubmit();category.SelectionChanged+=(_,_)=>UpdateSubmit();submit.IsEnabled=false;submit.Click+=async(_,_)=>await Submit();PreviewKeyDown+=async(_,e)=>{if(e.Key==System.Windows.Input.Key.Enter&&System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control)){e.Handled=true;await Submit();}};
+  Loaded+=(_,_)=>{Refresh();description.Focus();};Closing+=(_,e)=>{if(submitting){e.Cancel=true;status.Text="正在保存反馈，请稍等。";}};
+ }
+ async Task Submit(){
+  if(IsRetestSubmission){await SubmitRetest();return;}
+  if(submitting||submitted||!catalog.CanSubmit(description.Text,category.SelectedValue as string))return;category.IsEnabled=false;submitting=true;submit.IsEnabled=false;description.IsReadOnly=true;status.Text="正在保存诊断信息…";
+  try{var current=snapshot();var prioCode=priority.SelectedIndex>=0&&priority.SelectedIndex<FeedbackStore.PriorityOptions.Length?FeedbackStore.PriorityOptions[priority.SelectedIndex].code:FeedbackStore.PriorityNormal;var entry=await store.Save((string)kind.SelectedItem,description.Text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),Hud.Root,category.SelectedValue as string,prioCode);
+   var characterNote="角色存档：已请求保存（几秒后在“历史记录”可见）";try{FeedbackCharacter.MarkRequested(entry.folder);FeedbackCharacter.Request("--feedback-save",entry.id);}catch(Exception ex){characterNote="角色存档：未能请求存档工具（"+ex.Message+"）";try{File.WriteAllText(Path.Combine(entry.folder,"character-save.json"),JsonSerializer.Serialize(new{state="failed",at=DateTimeOffset.Now,error=ex.Message}),new UTF8Encoding(false));}catch{}}status.Text="已提交到本地，编号 "+entry.id+"。\n游戏截图："+(File.Exists(Path.Combine(entry.folder,"game.png"))?"已附带":"未取得，已保留原因")+"；攻略截图："+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"已附带":"未取得")+"。\n"+characterNote+"。可以关闭页面继续游戏。";submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;category.IsEnabled=false;submit.Content="已提交";Refresh();history.SelectedItem=store.List().FirstOrDefault(x=>x.id==entry.id);}
+  catch(Exception ex){status.Text="保存失败，描述仍保留："+ex.Message;description.IsReadOnly=false;priority.IsEnabled=true;category.IsEnabled=true;submit.IsEnabled=true;}
+  finally{submitting=false;}
+ }
+ void Refresh(){var selected=(history.SelectedItem as FeedbackEntry)?.id;var q=historySearch.Text.Trim();history.ItemsSource=store.List().Where(e=>q.Length==0||$"{e.id} {e.description} {e.goal} {e.status} {e.categoryLabel} {e.priority} {FeedbackStore.PriorityLabel(e.priority)} {FeedbackStore.PlaythroughLabel(e.playthrough)}".Contains(q,StringComparison.OrdinalIgnoreCase)).ToList();if(selected!=null)history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(e=>e.id==selected);}
+ public static void RenderPreview(){
+  var owner=new Window();var sample=JsonSerializer.SerializeToElement(new{at=DateTimeOffset.Now,map="m34_11_00_00",slot=0});
+  // Sample tickets live in a temporary store: the preview never lists or marks real feedback.
+  var temp=Path.Combine(Path.GetTempPath(),"elden-feedback-preview-"+Guid.NewGuid().ToString("N"));
+  try{
+   void Sample(string id,int minutesAgo,string status,string text,string? response,string? before=null){
+    var d=Path.Combine(temp,id);Directory.CreateDirectory(d);var o=new JsonObject{["id"]=id,["createdAt"]=DateTimeOffset.Now.AddMinutes(-minutesAgo),["kind"]="问题",["description"]=text,["status"]=status,["goal"]="颠倒书斋｜米丽安与倒置拱桥",["folder"]=d,["response"]=response};
+    if(before!=null)o["statusBeforeUserMark"]=before;File.WriteAllText(Path.Combine(d,"report.json"),o.ToJsonString(),new UTF8Encoding(false));
+   }
+   const string pending="20261110-180001-aaaaaaaa",answered="20261110-170001-bbbbbbbb",withdrawnId="20261110-160001-cccccccc";
+   Sample(pending,5,"待处理","导航线在桥头断开",null);Sample(answered,65,"已修复·待实走","升降梯下来后箭头指向墙里","升降梯下站补了一段连接，线从门口出去。未现场核对。");Sample(withdrawnId,125,FeedbackStore.Withdrawn,"看错了，这条不用处理",null,"待处理");
+   var window=new FeedbackWindow(owner,()=>sample,()=>"颠倒书斋｜米丽安与倒置拱桥",false,new FeedbackStore(temp),categoryOverride:FeedbackCategories.Load(Path.Combine(Hud.Root,"feedback"))){quiet=true};
+   var root=(FrameworkElement)window.Content;var tabs=(TabControl)root;
+   void Shot(string name,int w,int h){root.Measure(new Size(w,h));root.Arrange(new Rect(0,0,w,h));root.UpdateLayout();var image=new RenderTargetBitmap(w,h,96,96,PixelFormats.Pbgra32);image.Render(root);var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(image));using var file=File.Create(name);png.Save(file);}
+   window.category.SelectedValue="collect_earlier";
+   Shot("work/feedback-preview.png",840,620);Shot("work/feedback-preview-narrow.png",650,500);
+   // History tab: pictures of the two new buttons, then a click-through of every mark and its undo.
+   void Select(string id)=>window.history.SelectedItem=(window.history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(x=>x.id==id);
+   void Click(Button b)=>b.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+   void Expect(bool ok,string what){if(!ok)throw new Exception("Feedback history buttons: "+what);}
+   string? Status()=>(window.history.SelectedItem as FeedbackEntry)?.status;
+   string Label(Button b)=>b.Content as string??"";
+   tabs.SelectedIndex=2;window.Refresh();Select(answered);
+   Expect(Status()=="已修复·待实走"&&window.accept.IsEnabled&&window.withdraw.IsEnabled&&Label(window.accept)=="实走通过"&&Label(window.withdraw)=="撤回","an answered ticket offers both marks");
+   Shot("work/feedback-preview-history.png",840,620);Shot("work/feedback-preview-history-narrow.png",650,500);
+   Click(window.accept);Expect(Status()==FeedbackStore.Accepted&&Label(window.accept)=="取消实走通过"&&window.accept.IsEnabled&&!window.withdraw.IsEnabled,"walked-and-passed click");
+   Shot("work/feedback-preview-history-accepted.png",840,620);
+   Click(window.accept);Expect(Status()=="已修复·待实走"&&Label(window.accept)=="实走通过"&&window.withdraw.IsEnabled,"undo walked-and-passed click");
+   Select(pending);Expect(Status()=="待处理"&&!window.accept.IsEnabled&&window.withdraw.IsEnabled,"a pending ticket can only be withdrawn");
+   Click(window.withdraw);Expect(Status()==FeedbackStore.Withdrawn&&Label(window.withdraw)=="取消撤回"&&window.withdraw.IsEnabled&&!window.accept.IsEnabled,"withdraw click");
+   Click(window.withdraw);Expect(Status()=="待处理"&&Label(window.withdraw)=="撤回","undo withdraw click");
+   Select(withdrawnId);Expect(Status()==FeedbackStore.Withdrawn&&Label(window.withdraw)=="取消撤回"&&window.withdraw.IsEnabled&&!window.accept.IsEnabled,"a stored withdrawn ticket offers its undo");
+   Click(window.withdraw);Expect(Status()=="待处理","undo of a stored withdraw");
+  }finally{try{Directory.Delete(temp,true);}catch{}}
+ }
+ static string ContextText(JsonElement sample){try{if(sample.ValueKind!=JsonValueKind.Object)return "暂未取得游戏快照，也可以提交。";var map=sample.TryGetProperty("map",out var m)?m.GetString():"未知区域";var at=sample.TryGetProperty("at",out var t)?t.GetDateTimeOffset().LocalDateTime.ToString("HH:mm:ss"):"未知";var (pt,_)=FeedbackStore.ExtractPlaythrough(sample);var ng=pt is int n and >=1?$" · 第{n}周目":"";return $"快照：{at} · {map}{ng}（另会保存提交时的状态）";}catch{return "快照状态未知；不会解释为目标未完成。";}}
+}
+
+static class FeedbackComposite {
+ public static bool Draw(System.Drawing.Bitmap bmp,OfflineRoute route){try{
+  var pts=route.points.Where(p=>p!=null&&p.Length>=3).ToArray();if(pts.Length<2)return false;
+  int w=bmp.Width,h=bmp.Height;int size=Math.Min(w,h)/3;int head=size/8;int x0=w-size-24,y0=h-size-24;
+  float minX=pts.Min(p=>p[0]),maxX=pts.Max(p=>p[0]),minZ=pts.Min(p=>p[2]),maxZ=pts.Max(p=>p[2]);float span=Math.Max(1f,Math.Max(maxX-minX,maxZ-minZ));float pad=size*0.1f,sc=(size-2*pad)/span;
+  System.Drawing.PointF P(float[] p)=>new(x0+pad+(p[0]-minX)*sc,y0+size-pad-(p[2]-minZ)*sc);
+  using var g=System.Drawing.Graphics.FromImage(bmp);g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+  using(var bg=new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(210,0,0,0)))g.FillRectangle(bg,x0,y0-head,size,size+head);
+  using(var pen=new System.Drawing.Pen(System.Drawing.Color.FromArgb(255,90,200,255),Math.Max(2,size/120)))g.DrawLines(pen,pts.Select(P).ToArray());
+  var s=P(pts[0]);var e=P(pts[^1]);using(var b=new System.Drawing.SolidBrush(System.Drawing.Color.Lime))g.FillEllipse(b,s.X-6,s.Y-6,12,12);using(var b=new System.Drawing.SolidBrush(System.Drawing.Color.OrangeRed))g.FillEllipse(b,e.X-6,e.Y-6,12,12);
+  using var font=new System.Drawing.Font("Microsoft YaHei",Math.Max(10,size/30f));g.DrawString("合成叠加：游戏未出帧，非游戏内渲染（俯视投影，"+route.goalId+"）",font,System.Drawing.Brushes.Yellow,new System.Drawing.RectangleF(x0+4,y0-head+2,size-8,head));
+  return true;}catch{return false;}}
+}

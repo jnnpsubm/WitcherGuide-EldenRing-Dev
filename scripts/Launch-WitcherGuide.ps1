@@ -1,0 +1,265 @@
+﻿<#
+.SYNOPSIS
+    女巫的指引（WitcherGuide）— 绿色便携离线启动器（Steam 2.7.2.0 / 启动时不开启反作弊系统 EAC）。
+.DESCRIPTION
+    1. 使用本向导请务必通过本向导创建的快捷方式（女巫的指引 / WitcherGuide.exe 或本脚本）启动游戏，启动时不开启反作弊系统（EAC）；
+    2. 自动定位本机 Steam《艾尔登法环》安装目录并校验 eldenring.exe SHA256（Steam 2.7.2.0）；
+    3. 读取 user-config.json（如缺失则自动生成默认核心配置与 runtime/witcherguide.me3，不含任何其他 Mod）；
+    4. 支持 -DryRun 离线自检，不拉起任何进程、不触碰已运行的游戏或 HUD。
+#>
+[CmdletBinding()]
+param(
+    [string]$GameDir = '',
+    [switch]$DryRun,
+    [switch]$SkipVersionCheck
+)
+
+$ErrorActionPreference = 'Stop'
+$ScriptRoot = $PSScriptRoot
+. (Join-Path $ScriptRoot 'GuideRuntime.ps1')
+
+# Support running both from the workspace release folder (using .\dist) and from an extracted standalone dist\ folder.
+$PayloadRoot = if (Test-Path -LiteralPath (Join-Path $ScriptRoot 'app\hud-bin')) {
+    $ScriptRoot
+} elseif (Test-Path -LiteralPath (Join-Path $ScriptRoot 'dist\app\hud-bin')) {
+    Join-Path $ScriptRoot 'dist'
+} else {
+    Join-Path $ScriptRoot 'dist'
+}
+
+$ManifestPath = Join-Path $ScriptRoot 'manifest\features-and-mods.json'
+$ConfigPath   = Join-Path $ScriptRoot 'user-config.json'
+$ProfilePath  = Join-Path $ScriptRoot 'runtime\witcherguide.me3'
+
+$RawPreCfg = if (Test-Path -LiteralPath $ConfigPath) { Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+$Lang = Get-GuideLanguage $RawPreCfg
+
+if (-not (Test-Path -LiteralPath $ManifestPath)) {
+    throw (Select-GuideText $Lang "缺少清单文件: $ManifestPath" "Missing manifest file: $ManifestPath")
+}
+$Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+
+function Find-EldenRingGameDir {
+    param([string]$ExplicitDir)
+    if ($ExplicitDir -and (Test-Path -LiteralPath (Join-Path $ExplicitDir 'eldenring.exe'))) {
+        return (Resolve-Path -LiteralPath $ExplicitDir).Path
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    try {
+        $steamPath = (Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'SteamPath' -ErrorAction SilentlyContinue).SteamPath
+        if ($steamPath) {
+            $steamNorm = $steamPath -replace '/', '\'
+            $candidates.Add((Join-Path $steamNorm 'steamapps\common\ELDEN RING\Game'))
+            $vdf = Join-Path $steamNorm 'steamapps\libraryfolders.vdf'
+            if (Test-Path -LiteralPath $vdf) {
+                $vdfText = Get-Content -LiteralPath $vdf -Raw -Encoding UTF8
+                foreach ($m in [regex]::Matches($vdfText, '"path"\s+"([^"]+)"')) {
+                    $lib = $m.Groups[1].Value -replace '\\\\', '\'
+                    $candidates.Add((Join-Path $lib 'steamapps\common\ELDEN RING\Game'))
+                }
+            }
+        }
+    } catch {}
+
+    foreach ($drv in @('C', 'D', 'E', 'F', 'G', 'H')) {
+        $candidates.Add("${drv}:\Program Files (x86)\Steam\steamapps\common\ELDEN RING\Game")
+        $candidates.Add("${drv}:\SteamLibrary\steamapps\common\ELDEN RING\Game")
+        $candidates.Add("${drv}:\Steam\steamapps\common\ELDEN RING\Game")
+    }
+    foreach ($c in ($candidates | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath (Join-Path $c 'eldenring.exe')) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    return $null
+}
+
+# Regenerate file references for the current portable folder while retaining the user's saved choices.
+$cfgScript = Join-Path $ScriptRoot 'Configure-WitcherGuide.ps1'
+if (Test-Path -LiteralPath $ConfigPath) {
+    & $cfgScript -ProfileOnly
+} else {
+    & $cfgScript -HeadlessVerify | Out-Null
+}
+$UserConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$Lang = Get-GuideLanguage $UserConfig
+$Selection = Get-GuideSelection $Manifest $UserConfig.enabled
+$GuidePlan = Get-GuideRuntimePlan $Selection
+function Is-Enabled([string]$id) {
+    return [bool]$Selection[$id]
+}
+
+# 2. Locate Steam Elden Ring & verify 2.7.2.0 SHA256
+$DetectedGameDir = Find-EldenRingGameDir -ExplicitDir $GameDir
+if (-not $DetectedGameDir) {
+    throw (Select-GuideText $Lang "未自动找到《艾尔登法环》安装目录。请通过 -GameDir '...\ELDEN RING\Game' 手动指定。" "Could not auto-locate ELDEN RING installation directory. Please pass -GameDir '...\ELDEN RING\Game'.")
+}
+$ExePath = Join-Path $DetectedGameDir 'eldenring.exe'
+$sha = [Security.Cryptography.SHA256]::Create()
+$stream = [IO.File]::OpenRead($ExePath)
+try { $ActualHash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+finally { $stream.Dispose(); $sha.Dispose() }
+$MatchedBuild = $Manifest.supportedSteamBuilds | Where-Object { $_.sha256.ToUpperInvariant() -eq $ActualHash } | Select-Object -First 1
+$HashMatched = ($null -ne $MatchedBuild)
+$MatchedVersion = if ($HashMatched) { $MatchedBuild.version } else { 'unknown' }
+
+$prodDisplay = Select-GuideText $Lang $Manifest.productName $(if ($Manifest.productNameEn) { $Manifest.productNameEn } else { $Manifest.productName })
+Write-Host (Select-GuideText $Lang "产品: $prodDisplay" "Product: $prodDisplay")
+Write-Host (Select-GuideText $Lang "游戏目录: $DetectedGameDir" "Game Directory: $DetectedGameDir")
+Write-Host (Select-GuideText $Lang "版本校验: $MatchedVersion SHA256匹配=$HashMatched ($($ActualHash.Substring(0,16))...)" "Build Check: $MatchedVersion SHA256Match=$HashMatched ($($ActualHash.Substring(0,16))...)")
+if (-not $HashMatched -and -not $SkipVersionCheck) {
+    $supported = ($Manifest.supportedSteamBuilds | ForEach-Object { $_.version }) -join ', '
+    throw (Select-GuideText $Lang "eldenring.exe SHA256 与已验证版本 ($supported) 不一致。若确认要强行尝试，请加 -SkipVersionCheck。" "eldenring.exe SHA256 does not match verified versions ($supported). Pass -SkipVersionCheck to override.")
+}
+
+# 3. Build launch plan from checked features
+$Me3Exe = Join-Path $PayloadRoot 'mods\me3-0.13.0\bin\me3.exe'
+$HudExe = Join-Path $PayloadRoot 'app\hud-bin\GuideTestHud.exe'
+$HotkeysExe = Join-Path $PayloadRoot 'app\save-hotkeys\EldenSaveHotkeys.exe'
+
+$EnabledList = @($Selection.Keys | Where-Object { $Selection[$_] } | Sort-Object)
+$Plan = [ordered]@{
+    language        = $Lang
+    offlineOnly     = $true
+    eacBypassed     = $true
+    gameDir         = $DetectedGameDir
+    payloadRoot     = $PayloadRoot
+    steamBuildMatch = $HashMatched
+    me3Exe          = $Me3Exe
+    me3Present      = (Test-Path -LiteralPath $Me3Exe)
+    me3Profile      = $ProfilePath
+    hudExe          = $HudExe
+    hudEnabled      = $GuidePlan.runHud
+    guideFeatures   = $GuidePlan
+    desktopRuntimePresent = (Test-Path -LiteralPath (Join-Path $PayloadRoot 'app\dotnet\dotnet.exe'))
+    hudPresent      = (Test-Path -LiteralPath $HudExe)
+    hotkeysEnabled  = (Is-Enabled 'save_hotkeys')
+    hotkeysPresent  = (Test-Path -LiteralPath $HotkeysExe)
+    enabledCount    = $EnabledList.Count
+    enabledIds      = $EnabledList
+}
+
+if ($DryRun) {
+    Write-Host ($Plan | ConvertTo-Json -Depth 4)
+    Write-Host "LAUNCH_DRY_RUN_OK"
+    exit 0
+}
+
+# 4. Guard against duplicate game instances & EAC (never kill running user processes)
+foreach ($eacName in @('start_protected_game', 'EasyAntiCheat', 'EasyAntiCheat_EOS')) {
+    if (Get-Process -Name $eacName -ErrorAction SilentlyContinue) {
+        throw (Select-GuideText $Lang "检测到反作弊进程 $eacName 正在运行：本向导仅限单机离线使用，已阻止启动。" "Easy Anti-Cheat process ($eacName) is active: WitcherGuide is strictly offline-only. Launch blocked.")
+    }
+}
+if (-not ((Get-Content -LiteralPath $ProfilePath -Raw -Encoding UTF8) -match 'start_online\s*=\s*false')) {
+    throw (Select-GuideText $Lang "安全校验失败：me3 配置文件缺少 start_online = false，已阻止启动。" "Safety check failed: me3 profile missing start_online = false. Launch blocked.")
+}
+$runningGame = Get-Process -Name 'eldenring' -ErrorAction SilentlyContinue
+if ($runningGame) {
+    throw (Select-GuideText $Lang "检测到 eldenring.exe 正在运行 (PID=$($runningGame.Id -join ','))。请先正常退出游戏再启动。" "eldenring.exe is already running (PID=$($runningGame.Id -join ',')). Please exit the game first.")
+}
+if (-not (Test-Path -LiteralPath $Me3Exe)) {
+    throw (Select-GuideText $Lang "未找到便携版 me3.exe ($Me3Exe)。请先运行 tools\extract_release.py 完成打包抽离。" "Portable me3.exe not found ($Me3Exe). Please run tools\extract_release.py first.")
+}
+$privateRuntime = Join-Path $PayloadRoot 'app\dotnet'
+if (Test-Path -LiteralPath (Join-Path $privateRuntime 'dotnet.exe')) {
+    $env:DOTNET_ROOT_X64 = $privateRuntime
+    $env:DOTNET_ROOT = $privateRuntime
+    $env:DOTNET_MULTILEVEL_LOOKUP = '0'
+}
+
+# 5. Launch checked companion helpers & log diagnostics to runtime\logs\launcher.log
+$LogsDir = Join-Path $ScriptRoot 'runtime\logs'
+$LauncherLog = Join-Path $LogsDir 'launcher.log'
+function Write-LauncherLog([string]$Message) {
+    try {
+        if (-not (Test-Path -LiteralPath $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null }
+        if ((Test-Path -LiteralPath $LauncherLog) -and ((Get-Item -LiteralPath $LauncherLog).Length -ge 2097152)) {
+            for ($i = 3; $i -ge 1; $i--) {
+                $src = if ($i -eq 1) { $LauncherLog } else { "$LauncherLog.$($i - 1)" }
+                $dst = "$LauncherLog.$i"
+                if (Test-Path -LiteralPath $src) { Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        $clean = [regex]::Replace($Message, '\x1B\[[0-9;]*[A-Za-z]', '')
+        if ($env:USERPROFILE -and $env:USERPROFILE.Length -ge 4) {
+            $clean = [regex]::Replace($clean, [regex]::Escape($env:USERPROFILE), '<USER_DIR>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            $clean = [regex]::Replace($clean, [regex]::Escape(($env:USERPROFILE -replace '\\', '/')), '<USER_DIR>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
+        $clean = [regex]::Replace($clean, '\b76561(?:19|20)\d{10}\b', '<REDACTED_STEAM_ID>')
+        $clean = [regex]::Replace($clean, '(?i)[A-Za-z]:(?:\\+|/)Users(?:\\+|/)(?:[^\\/''"\r\n,;]+?(?=(?:\\+|/))|[^\\/''"\s,;]+)', '<USER_DIR>')
+        $clean = [regex]::Replace($clean, '(?i)\b[A-Za-z0-9_.-]+\.(?:sl2|co2)\b', '<REDACTED_SAVE>')
+        $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')] [ps1] $clean`r`n"
+        [IO.File]::AppendAllText($LauncherLog, $line, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+Write-LauncherLog "LAUNCH START ver=$MatchedVersion shaMatched=$HashMatched gameDir=$DetectedGameDir"
+if ($GuidePlan.runHud -and (Test-Path -LiteralPath $HudExe)) {
+    if (-not (Get-Process -Name 'GuideTestHud' -ErrorAction SilentlyContinue)) {
+        Write-GuideRuntimeSettings (Join-Path $PayloadRoot 'app') $GuidePlan
+        $env:WITCHERGUIDE_CONFIG = $ConfigPath
+        $env:WITCHERGUIDE_AUTO_BAKE_NAV = '1'
+        $env:ELDEN_RING_GAME_DIR = $DetectedGameDir
+        $hp = Start-Process -FilePath $HudExe -WorkingDirectory (Split-Path -Parent $HudExe) -PassThru
+        Write-LauncherLog "Started GuideTestHud.exe pid=$($hp.Id)"
+        Write-Host (Select-GuideText $Lang "已启动向导 HUD: $HudExe" "Started Guide HUD: $HudExe")
+    }
+}
+if ((Is-Enabled 'save_hotkeys') -and (Test-Path -LiteralPath $HotkeysExe)) {
+    if (-not (Get-Process -Name 'EldenSaveHotkeys' -ErrorAction SilentlyContinue)) {
+        $env:WITCHERGUIDE_CONFIG = $ConfigPath
+        $hkp = Start-Process -FilePath $HotkeysExe -WorkingDirectory (Split-Path -Parent $HotkeysExe) -PassThru
+        Write-LauncherLog "Started EldenSaveHotkeys.exe pid=$($hkp.Id)"
+        Write-Host (Select-GuideText $Lang "已启动快捷存档热键: $HotkeysExe" "Started Save Hotkeys: $HotkeysExe")
+    }
+}
+
+# 6. Pre-validate profile & launch Elden Ring offline via ME3 with OS file-backed logs (never breaks pipes on exit)
+Write-Host (Select-GuideText $Lang "正在通过 ME3 离线启动《艾尔登法环》（已自动禁用 EAC）..." "Launching ELDEN RING offline via ME3 (EAC disabled)...")
+$checkPsi = [Diagnostics.ProcessStartInfo]::new($Me3Exe, ('profile show --file "' + $ProfilePath + '"'))
+$checkPsi.WorkingDirectory = $DetectedGameDir
+$checkPsi.UseShellExecute = $false
+$checkPsi.CreateNoWindow = $true
+$checkPsi.RedirectStandardOutput = $true
+$checkPsi.RedirectStandardError = $true
+$checkProc = [Diagnostics.Process]::Start($checkPsi)
+$cErrTask = $checkProc.StandardError.ReadToEndAsync()
+$cOut = $checkProc.StandardOutput.ReadToEnd()
+$checkProc.WaitForExit(5000) | Out-Null
+$cErr = if ($cErrTask.Wait(2000)) { $cErrTask.Result } else { '' }
+if ($checkProc.HasExited -and $checkProc.ExitCode -ne 0) {
+    Write-LauncherLog "ERROR me3 profile show failed code=$($checkProc.ExitCode) stderr=$cErr stdout=$cOut"
+    throw (Select-GuideText $Lang "ME3 配置文件校验失败 (exit=$($checkProc.ExitCode))，详情见 $LauncherLog" "ME3 profile validation failed (exit=$($checkProc.ExitCode)), see $LauncherLog")
+}
+
+if (-not (Test-Path -LiteralPath $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null }
+$me3OutLog = Join-Path $LogsDir 'me3-stdout.log'
+$me3ErrLog = Join-Path $LogsDir 'me3-stderr.log'
+$me3Proc = Start-Process -FilePath $Me3Exe -ArgumentList @('launch', '--profile', $ProfilePath) -WorkingDirectory $DetectedGameDir -RedirectStandardOutput $me3OutLog -RedirectStandardError $me3ErrLog -NoNewWindow -PassThru
+Write-LauncherLog "Started me3.exe pid=$($me3Proc.Id) stdoutLog=$me3OutLog stderrLog=$me3ErrLog"
+function Read-SharedLogTail([string]$Path) {
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return '' }
+        $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $sr = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8)
+            return $sr.ReadToEnd()
+        } finally { $fs.Dispose() }
+    } catch { return '' }
+}
+if ($me3Proc.WaitForExit(3000)) {
+    $mOut = Read-SharedLogTail $me3OutLog
+    $mErr = Read-SharedLogTail $me3ErrLog
+    if ($me3Proc.ExitCode -ne 0) {
+        Write-LauncherLog "ERROR me3 launch exited early code=$($me3Proc.ExitCode) stderr=$mErr stdout=$mOut"
+        throw (Select-GuideText $Lang "ME3 启动失败 (exit=$($me3Proc.ExitCode))，详情见 $LauncherLog" "ME3 launch failed (exit=$($me3Proc.ExitCode)), see $LauncherLog")
+    }
+    Write-LauncherLog "me3 exited 0 within 3s stdout=$mOut stderr=$mErr"
+} else {
+    $mOut = Read-SharedLogTail $me3OutLog
+    $mErr = Read-SharedLogTail $me3ErrLog
+    Write-LauncherLog "me3 running after 3s pid=$($me3Proc.Id) initialStdout=$mOut initialStderr=$mErr"
+}
+Write-LauncherLog "LAUNCH_OK"
+Write-Host "LAUNCH_OK"

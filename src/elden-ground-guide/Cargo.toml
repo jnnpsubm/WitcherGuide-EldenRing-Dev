@@ -1,0 +1,36 @@
+[package]
+name = "elden-ground-guide"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "3c8c1d7633a99309fb004c9f894ea10b7967d0e0" }
+fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "3c8c1d7633a99309fb004c9f894ea10b7967d0e0" }
+glam = "0.33"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[profile.release]
+opt-level = 2
+debug = 1
+panic = "unwind"
