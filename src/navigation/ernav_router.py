@@ -2402,11 +2402,16 @@ def _effective_dungeon_schema() -> str:
     return _DUNGEON_NPZ_SCHEMA if _is_dev_strict() else "ernav-dgraph-v15-prod-r212"
 
 
+_DSUB_DUNGEON_MAPS = frozenset({"m12_02_00_00"})
+
+
 def _per_map_geo_digest(map_id: str, conns) -> bytes:
     """Machine-independent geometry digest (baked block metadata + doors + reviewed surfaces in non-strict mode)."""
     strict = _is_dev_strict()
     schema_tag = _effective_dungeon_schema()
     h = hashlib.sha256(f"pure-format3-v9|{schema_tag}|".encode("utf-8") if strict else f"prod-r177|{schema_tag}|".encode("utf-8"))
+    if map_id in _DSUB_DUNGEON_MAPS:
+        h.update(b"dsub8-r214|")
     nb_m = _cave_block_root_for(map_id)
     if nb_m is not None:
         bdir_m = nb_m / "blocks" / map_id
@@ -2726,6 +2731,17 @@ def _save_dungeon_npz(cache_path, mesh):
             arrays["rev_rz0"] = np.asarray(blk._rev_rz0, dtype=np.float64)
             arrays["rev_rz1"] = np.asarray(blk._rev_rz1, dtype=np.float64)
             arrays["rev_bounds"] = np.array([blk._rev_xmin, blk._rev_xmax, blk._rev_zmin, blk._rev_zmax], dtype=np.float64)
+        dsub_meta = getattr(blk, "_dsub_meta", None)
+        if dsub_meta is not None:
+            ds_n_static, ds_extra_total, ds_extra_start, ds_nx, ds_nz, ds_orx0, ds_orz0, ds_dx, ds_dz = dsub_meta
+            arrays["dsub_ints"] = np.array([int(ds_n_static), int(ds_extra_total)], dtype=np.int64)
+            arrays["dsub_extra_start"] = np.asarray(ds_extra_start, dtype=np.int32)
+            arrays["dsub_nx"] = np.asarray(ds_nx, dtype=np.int16)
+            arrays["dsub_nz"] = np.asarray(ds_nz, dtype=np.int16)
+            arrays["dsub_orx0"] = np.asarray(ds_orx0, dtype=np.float32)
+            arrays["dsub_orz0"] = np.asarray(ds_orz0, dtype=np.float32)
+            arrays["dsub_dx"] = np.asarray(ds_dx, dtype=np.float32)
+            arrays["dsub_dz"] = np.asarray(ds_dz, dtype=np.float32)
         geo_hex = hashlib.sha256(_per_map_geo_digest(mesh.mid, _load_connections_once())).hexdigest()[:16]
         arrays["geo_sig"] = np.array([geo_hex], dtype="<U16")
         tmp = cache_path.with_name(f".{cache_path.stem}.{os.getpid()}.tmp.npz")
@@ -2813,6 +2829,20 @@ def _load_dungeon_npz(cache_path, map_id, map_links, map_doors, nb, abd, *, exac
         else:
             blk._rev_tris = None
             blk._rev_grid = None
+        if "dsub_ints" in z.files:
+            ds_ints = z["dsub_ints"]
+            blk._dsub_meta = (
+                int(ds_ints[0]),
+                int(ds_ints[1]),
+                z["dsub_extra_start"].astype(np.int32, copy=False),
+                z["dsub_nx"].astype(np.int32, copy=False),
+                z["dsub_nz"].astype(np.int32, copy=False),
+                z["dsub_orx0"].astype(np.float64, copy=False),
+                z["dsub_orz0"].astype(np.float64, copy=False),
+                z["dsub_dx"].astype(np.float64, copy=False),
+                z["dsub_dz"].astype(np.float64, copy=False),
+            )
+            _attach_dungeon_subdiv_resolver(blk)
 
         mesh = object.__new__(abd.DungeonGraph)
         mesh.mid = map_id
@@ -2967,6 +2997,340 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
     return mesh
 
 
+def _attach_dungeon_subdiv_resolver(blk):
+    """Wrap Block.resolve_many & Block.poly_at to map original static cellmap poly IDs onto subdivided sub-polys."""
+    meta = getattr(blk, "_dsub_meta", None)
+    if meta is None or getattr(blk, "_dsub_wrapped", False):
+        return
+    n_static, extra_total, extra_start, nx, nz, orig_rx0_s, orig_rz0_s, dx_orig, dz_orig = meta
+    new_static = int(n_static) + int(extra_total)
+    orig_n = int(blk.n) - int(extra_total)
+
+    def _map_ids(orig_p, px, pz):
+        # blk._rev_n0 stays immutably at new_static (thread-safe & re-entrant):
+        # static cellmap IDs are in [0, n_static) and review triangle IDs are already >= new_static.
+        p = np.asarray(orig_p, dtype=np.int64)
+        out = p.copy()
+        valid = (p >= 0) & (p < n_static)
+        if not np.any(valid):
+            return out
+        pv = p[valid]
+        sm = extra_start[pv] >= 0
+        if np.any(sm):
+            ps = pv[sm]
+            idx_v = np.flatnonzero(valid)[sm]
+            ix = np.clip(
+                np.floor((np.asarray(px[idx_v], dtype=np.float64) - orig_rx0_s[ps]) / np.maximum(dx_orig[ps], 1e-6)).astype(np.int32),
+                0,
+                nx[ps] - 1,
+            )
+            iz = np.clip(
+                np.floor((np.asarray(pz[idx_v], dtype=np.float64) - orig_rz0_s[ps]) / np.maximum(dz_orig[ps], 1e-6)).astype(np.int32),
+                0,
+                nz[ps] - 1,
+            )
+            loc = iz * nx[ps] + ix
+            out[idx_v] = np.where(loc == 0, ps, extra_start[ps] + (loc - 1))
+        return out
+
+    orig_rm = blk.resolve_many
+
+    def _wrapped_rm(pts, *args, **kwargs):
+        pa = np.asarray(pts, dtype=np.float64)
+        r = orig_rm(pa, *args, **kwargs)
+        return _map_ids(r, pa[:, 0], pa[:, 2]) if len(r) else r
+
+    blk.resolve_many = _wrapped_rm
+    if hasattr(blk, "poly_at"):
+        orig_pa = blk.poly_at
+
+        def _wrapped_pa(x, y, z):
+            p0 = int(orig_pa(x, y, z))
+            if p0 < 0:
+                return p0
+            return int(_map_ids(np.array([p0], dtype=np.int64), np.array([float(x)]), np.array([float(z)]))[0])
+
+        blk.poly_at = _wrapped_pa
+    blk._dsub_wrapped = True
+
+
+def _subdivide_dungeon_mesh(mesh, max_side: float = 8.0) -> bool:
+    """R214 (Tickets 20261206-174152-ff5aad3f / 20261206-173837-d56b95a5): In-memory append-only subdivision
+    of overly elongated dungeon rectangles (e.g. 0.25m x 128m Siofra River water needle strips) so transverse
+    d_port_w crossings cannot drift 85m along a single strip at zero cost. Preserves original [0..n_static-1]
+    indices for cellmap.poly lookups and shifts review triangles cleanly above new_static."""
+    blk = getattr(mesh, "block", None)
+    if blk is None or getattr(blk, "_dsub_meta", None) is not None or int(getattr(blk, "n", 0)) <= 0:
+        return False
+    orig_n = int(blk.n)
+    n_static = int(getattr(blk, "_rev_n0", orig_n))
+    n_rev = orig_n - n_static
+    orig_rx0 = np.asarray(blk.rx0, dtype=np.float64)
+    orig_rx1 = np.asarray(blk.rx1, dtype=np.float64)
+    orig_rz0 = np.asarray(blk.rz0, dtype=np.float64)
+    orig_rz1 = np.asarray(blk.rz1, dtype=np.float64)
+    w = orig_rx1[:n_static] - orig_rx0[:n_static]
+    h = orig_rz1[:n_static] - orig_rz0[:n_static]
+    long_s = np.maximum(w, h)
+    short_s = np.maximum(0.05, np.minimum(w, h))
+    # Strictly match _DSUB_DUNGEON_MAPS hashed in _per_map_geo_digest so cold builds and cached .npz are 100% identical.
+    if getattr(mesh, "mid", "") not in _DSUB_DUNGEON_MAPS:
+        return False
+    need = long_s > float(max_side)
+    nx = np.where(need, np.maximum(1, np.ceil(w / float(max_side) - 1e-6).astype(np.int32)), 1)
+    nz = np.where(need, np.maximum(1, np.ceil(h / float(max_side) - 1e-6).astype(np.int32)), 1)
+    cnt = nx * nz
+    split_ids = np.flatnonzero(cnt > 1).astype(np.int32)
+    if len(split_ids) == 0:
+        return False
+    extra_cnt = (cnt - 1).astype(np.int32)
+    extra_total = int(extra_cnt[split_ids].sum())
+    new_static = n_static + extra_total
+    new_n = new_static + n_rev
+    extra_start = np.full(n_static, -1, dtype=np.int32)
+    extra_offsets = np.empty(len(split_ids), dtype=np.int32)
+    extra_offsets[0] = n_static
+    if len(split_ids) > 1:
+        np.cumsum(extra_cnt[split_ids[:-1]], out=extra_offsets[1:])
+        extra_offsets[1:] += n_static
+    extra_start[split_ids] = extra_offsets
+    dx_orig = w / nx
+    dz_orig = h / nz
+
+    new_rx0 = np.empty(new_n, dtype=np.float64)
+    new_rx1 = np.empty(new_n, dtype=np.float64)
+    new_rz0 = np.empty(new_n, dtype=np.float64)
+    new_rz1 = np.empty(new_n, dtype=np.float64)
+    new_cy = np.empty(new_n, dtype=np.float64)
+    old_clr = np.asarray(getattr(blk, "clr", np.zeros(n_static, dtype=np.int8)))
+    new_clr = np.zeros(new_static, dtype=old_clr.dtype)
+    new_clr[: min(len(old_clr), n_static)] = old_clr[: min(len(old_clr), n_static)]
+    old_rc = np.asarray(blk.region_cells)
+    new_rc = np.zeros(new_n, dtype=old_rc.dtype)
+
+    new_rx0[:n_static] = orig_rx0[:n_static]
+    new_rx1[:n_static] = np.where(nx > 1, orig_rx0[:n_static] + dx_orig, orig_rx1[:n_static])
+    new_rz0[:n_static] = orig_rz0[:n_static]
+    new_rz1[:n_static] = np.where(nz > 1, orig_rz0[:n_static] + dz_orig, orig_rz1[:n_static])
+    new_cy[:n_static] = blk.cy[:n_static]
+    new_rc[:n_static] = old_rc[:n_static]
+
+    extra_parent = np.repeat(split_ids, extra_cnt[split_ids])
+    extra_loc = (np.arange(extra_total, dtype=np.int32) - np.repeat(extra_offsets - n_static, extra_cnt[split_ids])) + 1
+    nx_e = nx[extra_parent]
+    nz_e = nz[extra_parent]
+    ix_e = extra_loc % nx_e
+    iz_e = extra_loc // nx_e
+    dx_e = dx_orig[extra_parent]
+    dz_e = dz_orig[extra_parent]
+    erx0 = orig_rx0[extra_parent] + ix_e * dx_e
+    erx1 = np.where(ix_e == nx_e - 1, orig_rx1[extra_parent], erx0 + dx_e)
+    erz0 = orig_rz0[extra_parent] + iz_e * dz_e
+    erz1 = np.where(iz_e == nz_e - 1, orig_rz1[extra_parent], erz0 + dz_e)
+    new_rx0[n_static:new_static] = erx0
+    new_rx1[n_static:new_static] = erx1
+    new_rz0[n_static:new_static] = erz0
+    new_rz1[n_static:new_static] = erz1
+    new_cy[n_static:new_static] = blk.cy[extra_parent]
+    new_clr[n_static:new_static] = new_clr[extra_parent]
+    new_rc[n_static:new_static] = old_rc[extra_parent]
+
+    if n_rev > 0:
+        new_rx0[new_static:] = orig_rx0[n_static:]
+        new_rx1[new_static:] = orig_rx1[n_static:]
+        new_rz0[new_static:] = orig_rz0[n_static:]
+        new_rz1[new_static:] = orig_rz1[n_static:]
+        new_cy[new_static:] = blk.cy[n_static:]
+        new_rc[new_static:] = old_rc[n_static:]
+
+    new_cx = 0.5 * (new_rx0 + new_rx1)
+    new_cz = 0.5 * (new_rz0 + new_rz1)
+
+    def _sub_id_static(p_arr, loc_arr):
+        return np.where(loc_arr == 0, p_arr, extra_start[p_arr] + (loc_arr - 1))
+
+    cnt_all = np.ones(orig_n, dtype=np.int32)
+    cnt_all[:n_static] = cnt
+    nx_all = np.ones(orig_n, dtype=np.int32)
+    nx_all[:n_static] = nx
+    nz_all = np.ones(orig_n, dtype=np.int32)
+    nz_all[:n_static] = nz
+    dx_all = np.maximum(orig_rx1 - orig_rx0, 1e-6)
+    dx_all[:n_static] = dx_orig
+    dz_all = np.maximum(orig_rz1 - orig_rz0, 1e-6)
+    dz_all[:n_static] = dz_orig
+
+    def _base_id(p_arr):
+        return np.where(p_arr >= n_static, p_arr + extra_total, p_arr)
+
+    def _sub_id_any(p_arr, loc_arr):
+        return np.where(
+            p_arr >= n_static,
+            p_arr + extra_total,
+            np.where(loc_arr == 0, p_arr, extra_start[np.minimum(p_arr, n_static - 1)] + (loc_arr - 1)),
+        )
+
+    nwalk = len(mesh.src) - int(mesh.ledges_used)
+    walk_u = mesh.src[:nwalk]
+    walk_v = mesh.dst[:nwalk]
+    adj_u_parts, adj_v_parts = [], []
+    tot_sp = int(cnt[split_ids].sum())
+    sp_parent = np.repeat(split_ids, cnt[split_ids])
+    sp_start = np.empty(len(split_ids), dtype=np.int32)
+    sp_start[0] = 0
+    if len(split_ids) > 1:
+        np.cumsum(cnt[split_ids[:-1]], out=sp_start[1:])
+    sp_loc = np.arange(tot_sp, dtype=np.int32) - np.repeat(sp_start, cnt[split_ids])
+    sp_nx = nx[sp_parent]
+    sp_nz = nz[sp_parent]
+    sp_ix = sp_loc % sp_nx
+    sp_iz = sp_loc // sp_nx
+    sp_id = _sub_id_static(sp_parent, sp_loc)
+    mx = np.flatnonzero(sp_ix < sp_nx - 1)
+    if len(mx):
+        u1, v1 = sp_id[mx], _sub_id_static(sp_parent[mx], sp_loc[mx] + 1)
+        adj_u_parts.extend([u1, v1])
+        adj_v_parts.extend([v1, u1])
+    mz = np.flatnonzero(sp_iz < sp_nz - 1)
+    if len(mz):
+        u1, v1 = sp_id[mz], _sub_id_static(sp_parent[mz], sp_loc[mz] + sp_nx[mz])
+        adj_u_parts.extend([u1, v1])
+        adj_v_parts.extend([v1, u1])
+
+    plain = (cnt_all[walk_u] == 1) & (cnt_all[walk_v] == 1)
+    if np.any(plain):
+        adj_u_parts.append(_base_id(walk_u[plain]))
+        adj_v_parts.append(_base_id(walk_v[plain]))
+    if not np.all(plain):
+        ut, vt = walk_u[~plain], walk_v[~plain]
+        ox0 = np.maximum(orig_rx0[ut], orig_rx0[vt])
+        ox1 = np.minimum(orig_rx1[ut], orig_rx1[vt])
+        oz0 = np.maximum(orig_rz0[ut], orig_rz0[vt])
+        oz1 = np.minimum(orig_rz1[ut], orig_rz1[vt])
+        ox_lo = np.where(ox0 <= ox1, ox0, 0.5 * (ox0 + ox1))
+        ox_hi = np.where(ox0 <= ox1, ox1, ox_lo)
+        oz_lo = np.where(oz0 <= oz1, oz0, 0.5 * (oz0 + oz1))
+        oz_hi = np.where(oz0 <= oz1, oz1, oz_lo)
+
+        def _ax(lo_v, hi_v, r0_a, d_a, n_a):
+            inv_d = 1.0 / np.maximum(d_a, 1e-6)
+            i0 = np.clip(np.floor((lo_v - r0_a + 1e-3) * inv_d).astype(np.int32), 0, n_a - 1)
+            i1 = np.clip(np.ceil((hi_v - r0_a - 1e-3) * inv_d).astype(np.int32) - 1, 0, n_a - 1)
+            return np.minimum(i0, i1), np.maximum(i0, i1)
+
+        ix0_u, ix1_u = _ax(ox_lo, ox_hi, orig_rx0[ut], dx_all[ut], nx_all[ut])
+        iz0_u, iz1_u = _ax(oz_lo, oz_hi, orig_rz0[ut], dz_all[ut], nz_all[ut])
+        ix0_v, ix1_v = _ax(ox_lo, ox_hi, orig_rx0[vt], dx_all[vt], nx_all[vt])
+        iz0_v, iz1_v = _ax(oz_lo, oz_hi, orig_rz0[vt], dz_all[vt], nz_all[vt])
+        one2one = (ix0_u == ix1_u) & (iz0_u == iz1_u) & (ix0_v == ix1_v) & (iz0_v == iz1_v)
+        if np.any(one2one):
+            adj_u_parts.append(_sub_id_any(ut[one2one], iz0_u[one2one] * nx_all[ut[one2one]] + ix0_u[one2one]))
+            adj_v_parts.append(_sub_id_any(vt[one2one], iz0_v[one2one] * nx_all[vt[one2one]] + ix0_v[one2one]))
+        mp = np.flatnonzero(~one2one)
+        if len(mp):
+            mu, mv = [], []
+            es_l = extra_start.tolist()
+            nx_l = nx_all.tolist()
+            rx0_l = new_rx0.tolist()
+            rx1_l = new_rx1.tolist()
+            rz0_l = new_rz0.tolist()
+            rz1_l = new_rz1.tolist()
+            cx_l = new_cx.tolist()
+            cz_l = new_cz.tolist()
+            for kp in mp.tolist():
+                uu, vv = int(ut[kp]), int(vt[kp])
+                nxu, nxv = nx_l[uu], nx_l[vv]
+                us = (
+                    [uu + extra_total]
+                    if uu >= n_static
+                    else [
+                        uu if (jz * nxu + jx) == 0 else es_l[uu] + (jz * nxu + jx - 1)
+                        for jz in range(int(iz0_u[kp]), int(iz1_u[kp]) + 1)
+                        for jx in range(int(ix0_u[kp]), int(ix1_u[kp]) + 1)
+                    ]
+                )
+                vs = (
+                    [vv + extra_total]
+                    if vv >= n_static
+                    else [
+                        vv if (jz * nxv + jx) == 0 else es_l[vv] + (jz * nxv + jx - 1)
+                        for jz in range(int(iz0_v[kp]), int(iz1_v[kp]) + 1)
+                        for jx in range(int(ix0_v[kp]), int(ix1_v[kp]) + 1)
+                    ]
+                )
+                em = False
+                for su in us:
+                    ux0, ux1, uz0, uz1 = rx0_l[su], rx1_l[su], rz0_l[su], rz1_l[su]
+                    for sv in vs:
+                        if ux0 <= rx1_l[sv] + 0.02 and rx0_l[sv] <= ux1 + 0.02 and uz0 <= rz1_l[sv] + 0.02 and rz0_l[sv] <= uz1 + 0.02:
+                            mu.append(su)
+                            mv.append(sv)
+                            em = True
+                if not em and us and vs:
+                    best = min(((cx_l[su] - cx_l[sv]) ** 2 + (cz_l[su] - cz_l[sv]) ** 2, su, sv) for su in us for sv in vs)
+                    mu.append(best[1])
+                    mv.append(best[2])
+            if mu:
+                adj_u_parts.append(np.asarray(mu, dtype=np.int32))
+                adj_v_parts.append(np.asarray(mv, dtype=np.int32))
+
+    def _map_ids_any(orig_p, px, pz):
+        p = np.asarray(orig_p, dtype=np.int64)
+        out = p.copy()
+        rev_m = (p >= n_static) & (p < orig_n)
+        if np.any(rev_m):
+            out[rev_m] = p[rev_m] + extra_total
+        valid = (p >= 0) & (p < n_static)
+        if not np.any(valid):
+            return out
+        pv = p[valid]
+        sm = extra_start[pv] >= 0
+        if np.any(sm):
+            ps = pv[sm]
+            idx_v = np.flatnonzero(valid)[sm]
+            ix = np.clip(
+                np.floor((np.asarray(px[idx_v], dtype=np.float64) - orig_rx0[ps]) / np.maximum(dx_orig[ps], 1e-6)).astype(np.int32),
+                0,
+                nx[ps] - 1,
+            )
+            iz = np.clip(
+                np.floor((np.asarray(pz[idx_v], dtype=np.float64) - orig_rz0[ps]) / np.maximum(dz_orig[ps], 1e-6)).astype(np.int32),
+                0,
+                nz[ps] - 1,
+            )
+            loc = iz * nx[ps] + ix
+            out[idx_v] = np.where(loc == 0, ps, extra_start[ps] + (loc - 1))
+        return out
+
+    if int(mesh.ledges_used) > 0:
+        la_w = mesh.ledge_anchors[:, 0, :] + mesh.offset
+        lb_w = mesh.ledge_anchors[:, 1, :] + mesh.offset
+        l_src = _map_ids_any(mesh.src[nwalk:], la_w[:, 0], la_w[:, 2]).astype(np.int32)
+        l_dst = _map_ids_any(mesh.dst[nwalk:], lb_w[:, 0], lb_w[:, 2]).astype(np.int32)
+    else:
+        l_src = np.empty(0, dtype=np.int32)
+        l_dst = np.empty(0, dtype=np.int32)
+
+    blk.n = new_n
+    blk._rev_n0 = new_static
+    blk.cx = new_cx
+    blk.cy = new_cy
+    blk.cz = new_cz
+    blk.rx0 = new_rx0
+    blk.rx1 = new_rx1
+    blk.rz0 = new_rz0
+    blk.rz1 = new_rz1
+    blk.clr = new_clr
+    blk.region_cells = new_rc
+    blk._dsub_meta = (n_static, extra_total, extra_start, nx, nz, orig_rx0[:n_static], orig_rz0[:n_static], dx_orig, dz_orig)
+    _attach_dungeon_subdiv_resolver(blk)
+    mesh.centres = np.column_stack((new_cx, new_cy, new_cz)) - mesh.offset
+    mesh.src = np.concatenate(adj_u_parts + [l_src]).astype(np.int32)
+    mesh.dst = np.concatenate(adj_v_parts + [l_dst]).astype(np.int32)
+    mesh.pairs = _resnap_dungeon_links(mesh, mesh.links, mesh.doors)
+    return True
+
+
 def _get_dungeon_mesh(map_id):
     conns = _load_connections_once()
     if conns is None:
@@ -3019,6 +3383,7 @@ def _get_dungeon_mesh(map_id):
                     route_geometry=True,
                 )
                 mesh.block.is_block3 = False
+            _subdivide_dungeon_mesh(mesh, max_side=8.0)
             if expected_cpath is not None:
                 mesh._cache_path = expected_cpath
                 _save_dungeon_npz(expected_cpath, mesh)
@@ -5418,6 +5783,78 @@ def plan_ernav_overworld(
             N_base = N_poly + N_rev
             if N_base == 0:
                 return None, len(sub_bids)
+            # R214 (Ticket 20261206-193459-d925f3b9): Systemic open overworld door pass-through bridge.
+            # Closed portcullises/gates (e.g. Fort Gael door:1047381540 in m60_23_19_01) are baked solid into
+            # overworld tiles; when runtime reports state=='open', probe walkable floor on both sides along
+            # the door normal and inject a bidirectional walk pass-through bridge so open gates are walked through.
+            if use_curated_fusion:
+                _ow_blk_by_txz = {(int(round(b.ox / 256.0)), int(round(b.oz / 256.0))): b for b, _ in loaded}
+                _seen_open_dids: set[str] = set()
+                for _dop in (req_for_doors.get("doors") or ()):
+                    if str(_dop.get("state") or "").lower() != "open" or _dop.get("staticBarrier"):
+                        continue
+                    _did_op = str(_dop.get("id") or "")
+                    if not _did_op or _did_op in _seen_open_dids:
+                        continue
+                    _dm_op = _dop.get("map")
+                    _dp_op = _dop.get("position")
+                    if not _dm_op or not (isinstance(_dp_op, list) and len(_dp_op) == 3):
+                        continue
+                    try:
+                        _dw_op, _dpos_w = _normalize_world(_dm_op, _dp_op)
+                    except Exception:
+                        continue
+                    if _dw_op != expected_world:
+                        continue
+                    if not (cor_d_xmin <= _dpos_w[0] <= cor_d_xmax and cor_d_zmin <= _dpos_w[2] <= cor_d_zmax):
+                        continue
+                    _seen_open_dids.add(_did_op)
+                    _yaw_op = math.radians(float(_dop.get("yaw") or 0.0))
+                    _nx_op, _nz_op = math.sin(_yaw_op), math.cos(_yaw_op)
+                    _sides_er: list[list[float] | None] = [None, None]
+                    _base_hd = max(0.4, float(_dop.get("halfDepth") or 0.4))
+                    for _si_op, _sgn_op in enumerate((-1.0, 1.0)):
+                        for _dist_op in (_base_hd + 1.0, _base_hd + 1.6, _base_hd + 2.3, _base_hd + 3.1, _base_hd + 4.0):
+                            _px_e = float(_dpos_w[0]) + 128.0 + _sgn_op * _dist_op * _nx_op
+                            _pz_e = float(_dpos_w[2]) + 128.0 + _sgn_op * _dist_op * _nz_op
+                            _blk_e = _ow_blk_by_txz.get((int(_px_e // 256.0), int(_pz_e // 256.0)))
+                            if _blk_e is None:
+                                continue
+                            _fy_e = _blk_e.floor_at(_px_e, float(_dpos_w[1]), _pz_e, up=2.2, down=2.2)
+                            if _fy_e is None or abs(float(_fy_e) - float(_dpos_w[1])) > 2.2:
+                                continue
+                            if bool(_ow_points_hit_solid_wall(
+                                _blk_e,
+                                np.array([_px_e], dtype=np.float64),
+                                np.array([float(_fy_e)], dtype=np.float64),
+                                np.array([_pz_e], dtype=np.float64),
+                            )[0]):
+                                continue
+                            _sides_er[_si_op] = [_px_e, float(_fy_e), _pz_e]
+                            break
+                    if _sides_er[0] is not None and _sides_er[1] is not None and abs(_sides_er[0][1] - _sides_er[1][1]) <= 2.4:
+                        _p0_e, _p1_e = _sides_er[0], _sides_er[1]
+                        _p0_w = [_p0_e[0] - 128.0, _p0_e[1], _p0_e[2] - 128.0]
+                        _p1_w = [_p1_e[0] - 128.0, _p1_e[1], _p1_e[2] - 128.0]
+                        for _dt_op, _pw_op, _pe_op in (("fwd", [_p0_w, _p1_w], [_p0_e, _p1_e]), ("rev", [_p1_w, _p0_w], [_p1_e, _p0_e])):
+                            cur_links.append({
+                                "id": f"open_door_bridge:{_did_op}:{_dt_op}",
+                                "pts_w": _pw_op,
+                                "pts_er": _pe_op,
+                                "seg_kinds": ["walk"],
+                                "seg_ids": [],
+                                "has_pts": False,
+                                "is_curated": False,
+                                "prioritized": False,
+                                "difficultyPenalty": 0.0,
+                                "effort": 0.0,
+                                "travel_factor": 1.0,
+                                "interaction": None,
+                                "instruction": None,
+                                "difficulty": None,
+                                "scriptedFall": False,
+                                "nativeEdgeId": None,
+                            })
             M_cur = len(cur_links)
             N = N_base + 2 * M_cur
 
@@ -6410,6 +6847,46 @@ def plan_ernav_overworld(
                 if not clear_goals:
                     ow_goal_door_blocked = True
                 goals_set = clear_goals
+            # R214r2 (Ticket 20261206-185458-c261df4a): Filter goal polygons separated from target by a solid wall
+            # (e.g. exterior/cavity polys <=1.85m across a thin stone ruin wall) whenever wall-free goal polys exist.
+            _wall_occluded_goals: set[int] = set()
+            if len(goals_set) > 1 and not req.get("_snapEntranceCollar"):
+                _blk_txz_g = {(int(round(b.ox / 256.0)), int(round(b.oz / 256.0))): b for b, _ in loaded}
+                _wall_clear_goals = set()
+                _tx_tgt, _ty_tgt, _tz_tgt = float(b_er[0]), float(b_er[1]), float(b_er[2])
+                for gn_w in goals_set:
+                    if gn_w >= N_poly:
+                        _wall_clear_goals.add(gn_w)
+                        continue
+                    xg0, zg0, xg1, zg1 = rect[gn_w]
+                    clx_e = min(max(_tx_tgt, float(xg0)), float(xg1))
+                    clz_e = min(max(_tz_tgt, float(zg0)), float(zg1))
+                    cly_e = float(cy[gn_w])
+                    sh_gw = math.hypot(_tx_tgt - clx_e, _tz_tgt - clz_e)
+                    if sh_gw < 0.30:
+                        _wall_clear_goals.add(gn_w)
+                        continue
+                    ns_gw = max(2, int(math.ceil(sh_gw / 0.25)))
+                    ts_gw = np.linspace(0.0, 1.0, ns_gw + 1)[1:-1]
+                    xs_gw = clx_e + (_tx_tgt - clx_e) * ts_gw
+                    ys_gw = cly_e + (_ty_tgt - cly_e) * ts_gw
+                    zs_gw = clz_e + (_tz_tgt - clz_e) * ts_gw
+                    blocked_gw = False
+                    for ti_gw in range(len(ts_gw)):
+                        blk_gw = _blk_txz_g.get((int(xs_gw[ti_gw] // 256.0), int(zs_gw[ti_gw] // 256.0)))
+                        if blk_gw is not None and bool(_ow_points_hit_solid_wall(
+                            blk_gw,
+                            np.array([xs_gw[ti_gw]], dtype=np.float64),
+                            np.array([ys_gw[ti_gw]], dtype=np.float64),
+                            np.array([zs_gw[ti_gw]], dtype=np.float64),
+                            floor_tol=0.95, wall_lo=1.2, wall_hi=16.0,
+                        )[0]):
+                            blocked_gw = True
+                            break
+                    if not blocked_gw:
+                        _wall_clear_goals.add(gn_w)
+                if _wall_clear_goals:
+                    _wall_occluded_goals = goals_set - _wall_clear_goals
             goals = sorted(goals_set)
             if M_cur > 0:
                 for k in range(M_cur):
@@ -7897,7 +8374,9 @@ def plan_ernav_overworld(
                                 buried_start_snap = True
                                 break
 
-                gbest = min(goals, key=lambda n: float(dist[n]) + _goal_snap_pen(int(n)))
+                _reach_clear_g = [n for n in goals if np.isfinite(dist[n]) and n not in _wall_occluded_goals]
+                _g_cand = _reach_clear_g if _reach_clear_g else goals
+                gbest = min(_g_cand, key=lambda n: float(dist[n]) + _goal_snap_pen(int(n)))
                 if not np.isfinite(dist[gbest]) and not req.get("liveTarget") and N_poly > 0 and not ow_goal_door_blocked:
                     dx_gb = np.maximum(0.0, np.maximum(rect[:N_poly, 0] - float(b_er[0]), float(b_er[0]) - rect[:N_poly, 2]))
                     dz_gb = np.maximum(0.0, np.maximum(rect[:N_poly, 1] - float(b_er[2]), float(b_er[2]) - rect[:N_poly, 3]))
@@ -8118,11 +8597,62 @@ def plan_ernav_overworld(
                 seg_src = {}
                 run = [(np.array([sa[0], sa[2]]), np.array([sa[0], sa[2]]), sa[1])]
 
+                def _ow_chord_hits_solid_wall(ax_w: float, ay_w: float, az_w: float, bx_w: float, by_w: float, bz_w: float) -> bool:
+                    """R214 (Tickets 20261206-185458-c261df4a / 20261206-001943-fa7521a4): 0.25m dense solid-wall check
+                    for overworld funnel/string-pull chords, catching sub-0.75m low-wall corner clips."""
+                    sh_w = math.hypot(bx_w - ax_w, bz_w - az_w)
+                    if sh_w < 0.08:
+                        return False
+                    ns_w = min(256, max(2, int(math.ceil(sh_w / 0.25))))
+                    ts_w = np.linspace(0.0, 1.0, ns_w + 1)[1:-1]
+                    if len(ts_w) == 0:
+                        return False
+                    xs_w = ax_w + (bx_w - ax_w) * ts_w
+                    ys_w = ay_w + (by_w - ay_w) * ts_w
+                    zs_w = az_w + (bz_w - az_w) * ts_w
+                    tx0, tz0 = int(ax_w // 256.0), int(az_w // 256.0)
+                    tx1, tz1 = int(bx_w // 256.0), int(bz_w // 256.0)
+                    if tx0 == tx1 and tz0 == tz1:
+                        blk_w = loaded_by_txz.get((tx0, tz0))
+                        if blk_w is None:
+                            return False
+                        hw = _ow_points_hit_solid_wall(blk_w, xs_w, ys_w, zs_w, floor_tol=0.95, wall_lo=1.2, wall_hi=16.0)
+                        if not np.any(hw):
+                            return False
+                        if N_rev > 0:
+                            for hi_idx in np.flatnonzero(hw):
+                                if _sample_ow_floor(float(xs_w[hi_idx]), float(ys_w[hi_idx]), float(zs_w[hi_idx]), up=0.95, down=0.95) is None:
+                                    return True
+                            return False
+                        return True
+                    tx_a = np.floor(xs_w / 256.0).astype(np.int32)
+                    tz_a = np.floor(zs_w / 256.0).astype(np.int32)
+                    for ux in np.unique(tx_a):
+                        for uz in np.unique(tz_a):
+                            m_t = (tx_a == ux) & (tz_a == uz)
+                            if not np.any(m_t):
+                                continue
+                            blk_w = loaded_by_txz.get((int(ux), int(uz)))
+                            if blk_w is None:
+                                continue
+                            hw = _ow_points_hit_solid_wall(blk_w, xs_w[m_t], ys_w[m_t], zs_w[m_t], floor_tol=0.95, wall_lo=1.2, wall_hi=16.0)
+                            if np.any(hw):
+                                if N_rev > 0:
+                                    idx_t = np.flatnonzero(m_t)[hw]
+                                    for hi_idx in idx_t:
+                                        if _sample_ow_floor(float(xs_w[hi_idx]), float(ys_w[hi_idx]), float(zs_w[hi_idx]), up=0.95, down=0.95) is None:
+                                            return True
+                                else:
+                                    return True
+                    return False
+
                 def _trace_ow_chord(ax_c: float, ay_c: float, az_c: float, bx_c: float, by_c: float, bz_c: float, is_final: bool):
                     sh_c = math.hypot(bx_c - ax_c, bz_c - az_c)
                     if sh_c <= 0.75:
                         if is_final:
                             return True, [], by_c
+                        if _ow_chord_hits_solid_wall(ax_c, ay_c, az_c, bx_c, by_c, bz_c):
+                            return False, [], by_c
                         fe_c = _sample_ow_floor(bx_c, by_c, bz_c, up=0.85, down=0.85)
                         ye_c = float(fe_c) if (fe_c is not None and abs(float(fe_c) - by_c) <= 0.60) else by_c
                         return True, [], ye_c
@@ -8156,11 +8686,20 @@ def plan_ernav_overworld(
                     fe_c = _sample_ow_floor(bx_c, yt_c, bz_c, up=1.0, down=1.0)
                     if fe_c is None or abs(float(fe_c) - yt_c) > 0.95:
                         if is_final and abs(by_c - yt_c) <= 1.35:
-                            return True, subs_c, by_c
+                            if not _ow_chord_hits_solid_wall(ax_c, ay_c, az_c, bx_c, by_c, bz_c):
+                                return True, subs_c, by_c
                         return False, [], by_c
                     if not is_final and abs(float(fe_c) - by_c) > 1.35:
                         return False, [], by_c
                     ye_c = by_c if (is_final and abs(by_c - float(fe_c)) <= 1.35) else float(fe_c)
+                    # Dense 0.25m solid-wall check across each sub-segment so thin pillars/ruin walls cannot be straddled
+                    px_chk, py_chk, pz_chk = ax_c, ay_c, az_c
+                    for sx_c, sy_c, sz_c in subs_c:
+                        if _ow_chord_hits_solid_wall(px_chk, py_chk, pz_chk, sx_c, sy_c, sz_c):
+                            return False, [], by_c
+                        px_chk, py_chk, pz_chk = sx_c, sy_c, sz_c
+                    if _ow_chord_hits_solid_wall(px_chk, py_chk, pz_chk, bx_c, ye_c, bz_c):
+                        return False, [], by_c
                     return True, subs_c, ye_c
 
                 def _flush(end2, endy, *, preserve_exact_end=False):

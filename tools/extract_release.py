@@ -146,7 +146,7 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def packager_sha():
     h=hashlib.sha256()
-    for rel in ("tools/extract_release.py","tools/portable_payload.py","tools/portable_hud.py","tools/PortableFeatures.cs",
+    for rel in ("tools/extract_release.py","tools/portable_payload.py","tools/portable_hud.py","tools/launch_detached_hud.py","tools/PortableFeatures.cs",
                 "tools/PortableFeedback.cs","tools/PortableHudPosition.cs","tools/PortableI18n.cs","tools/build_en_i18n.py","tools/PortableSaveSelection.cs",
                 "Configure-WitcherGuide.ps1","Launch-WitcherGuide.ps1","GuideRuntime.ps1",
                 "Clear-Cache.ps1","README.md","README.zh-CN.md","manifest/features-and-mods.json"):
@@ -246,6 +246,14 @@ def extract(cleanup):
                 sz = f.stat().st_size
                 total_bytes += sz
                 planned.append((f, target_dist / dst_rel / rel, sz))
+
+    detached_helper = RELEASE_ROOT / "tools" / "launch_detached_hud.py"
+    if not detached_helper.is_file():
+        missing.append("tools/launch_detached_hud.py")
+    else:
+        dh_sz = detached_helper.stat().st_size
+        total_bytes += dh_sz
+        planned.append((detached_helper, target_dist / "app/hud-bin/launch_detached_hud.py", dh_sz))
 
     if lite_mode:
         lite_tools = ("local_nav_builder.py", "erlib_lite", "ernav_lite_meta", "erx_lite", "navgrid_lite")

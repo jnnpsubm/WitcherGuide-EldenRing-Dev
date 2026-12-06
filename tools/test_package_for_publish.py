@@ -832,6 +832,127 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
                 f"Apply-Update.bat error path must return 3 (not 255):\nSTDOUT:\n{r_bat_err.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_bat_err.stderr.decode('utf-8', errors='replace')}",
             )
 
+            # Guard 6 (v0.2.6 regression): Standalone temp update dir WITH release-meta.json + WitcherGuide.exe + app/
+            # next to sibling WitcherGuide/ -> running Apply-Update.bat with NO -TargetDir MUST update sibling WitcherGuide/
+            # (NOT self-verify the temp folder!).
+            sib_parent = root / "测试目录 (v0.2.6)"
+            sib_upd = sib_parent / "更新包"
+            sib_wg = sib_parent / "WitcherGuide"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(sib_upd)
+            self.assertTrue((sib_upd / "release-meta.json").is_file())
+            self.assertTrue((sib_upd / "WitcherGuide.exe").is_file())
+            self.assertTrue((sib_upd / "app").is_dir())
+            (sib_wg / "app/nav").mkdir(parents=True)
+            (sib_wg / "runtime").mkdir(parents=True)
+            (sib_wg / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (sib_wg / "app/nav/same.py").write_bytes(same_b)
+            (sib_wg / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (sib_wg / "app/nav/legacy.py").write_bytes(b"obsolete-v020")
+            (sib_wg / "user-config.json").write_text('{"language":"zh","siblingSentinel":true}\n', encoding="utf-8")
+            (sib_wg / "runtime/progress.json").write_text('{"slot":3}\n', encoding="utf-8")
+            (sib_wg / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+
+            sib_cmd = f'cmd.exe /c ""{sib_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"'
+            r_sib = subprocess.run(sib_cmd, capture_output=True)
+            sib_out = r_sib.stdout.decode("utf-8", errors="replace")
+            sib_err = r_sib.stderr.decode("utf-8", errors="replace")
+            self.assertEqual(r_sib.returncode, 0, f"Standalone sibling auto-discovery failed:\nSTDOUT:\n{sib_out}\nSTDERR:\n{sib_err}")
+            self.assertIn("v0.2.0-alpha -> v0.2.5-alpha", sib_out)
+            self.assertEqual((sib_wg / "WitcherGuide.exe").read_bytes(), b"MZ-WG-V025")
+            self.assertEqual((sib_wg / "app/nav/router.py").read_bytes(), chg_b)
+            self.assertEqual((sib_wg / "app/nav/helper.py").read_bytes(), add_b)
+            self.assertEqual((sib_wg / "app/nav/same.py").read_bytes(), same_b)
+            self.assertFalse((sib_wg / "app/nav/legacy.py").exists())
+            self.assertIn('"siblingSentinel":true', (sib_wg / "user-config.json").read_text(encoding="utf-8"))
+            self.assertEqual((sib_wg / "runtime/progress.json").read_text(encoding="utf-8").strip(), '{"slot":3}')
+
+            # Guard 7 (v0.2.6 regression): Standalone temp update dir with NO sibling WitcherGuide/ in -NonInteractive
+            # MUST exit with code 3 (refusing fake self-success!).
+            orphan_parent = root / "isolated-temp-only"
+            orphan_upd = orphan_parent / "Update-Only"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(orphan_upd)
+            orphan_cmd = f'cmd.exe /c ""{orphan_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"'
+            r_orphan = subprocess.run(orphan_cmd, input=b"\r\n", capture_output=True)
+            self.assertEqual(
+                r_orphan.returncode,
+                3,
+                f"Standalone update dir with no target must exit 3 (not fake 0):\nSTDOUT:\n{r_orphan.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_orphan.stderr.decode('utf-8', errors='replace')}",
+            )
+
+            # Guard 8 (v0.2.6 regression): Direct in-place extract over existing WitcherGuide/ install ->
+            # Apply-Update.bat with NO -TargetDir MUST detect in-place, clean legacy.py, verify SHA-256, and exit 0.
+            inplace_wg = root / "InPlace-WitcherGuide"
+            (inplace_wg / "app/nav").mkdir(parents=True)
+            (inplace_wg / "runtime").mkdir(parents=True)
+            (inplace_wg / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (inplace_wg / "app/nav/same.py").write_bytes(same_b)
+            (inplace_wg / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (inplace_wg / "app/nav/legacy.py").write_bytes(b"obsolete-v020")
+            (inplace_wg / "user-config.json").write_text('{"language":"zh","inPlaceSentinel":true}\n', encoding="utf-8")
+            (inplace_wg / "runtime/progress.json").write_text('{"slot":4}\n', encoding="utf-8")
+            (inplace_wg / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(inplace_wg)
+            inplace_cmd = f'cmd.exe /c ""{inplace_wg / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"'
+            r_inplace = subprocess.run(inplace_cmd, capture_output=True)
+            inplace_out = r_inplace.stdout.decode("utf-8", errors="replace")
+            inplace_err = r_inplace.stderr.decode("utf-8", errors="replace")
+            self.assertEqual(r_inplace.returncode, 0, f"In-place extract Apply-Update.bat failed:\nSTDOUT:\n{inplace_out}\nSTDERR:\n{inplace_err}")
+            self.assertEqual((inplace_wg / "WitcherGuide.exe").read_bytes(), b"MZ-WG-V025")
+            self.assertEqual((inplace_wg / "app/nav/router.py").read_bytes(), chg_b)
+            self.assertEqual((inplace_wg / "app/nav/helper.py").read_bytes(), add_b)
+            self.assertEqual((inplace_wg / "app/nav/same.py").read_bytes(), same_b)
+            self.assertFalse((inplace_wg / "app/nav/legacy.py").exists())
+            self.assertIn('"inPlaceSentinel":true', (inplace_wg / "user-config.json").read_text(encoding="utf-8"))
+            self.assertEqual((inplace_wg / "runtime/progress.json").read_text(encoding="utf-8").strip(), '{"slot":4}')
+
+    def test_detached_hud_helper_is_wired_and_passes_privacy_and_allowlist_checks(self):
+        import portable_payload as pp
+
+        helper_src = TOOLS_DIR / "launch_detached_hud.py"
+        self.assertTrue(helper_src.is_file(), f"Missing {helper_src}")
+        extract_src = (TOOLS_DIR / "extract_release.py").read_text(encoding="utf-8")
+        self.assertIn("tools/launch_detached_hud.py", extract_src)
+        self.assertIn("app/hud-bin/launch_detached_hud.py", extract_src)
+
+        with tempfile.TemporaryDirectory(prefix="wg-pfp-dhud-") as td:
+            root = Path(td)
+            dist = root / "dist"
+            pub = root / "publish"
+            (dist / "app/hud-bin").mkdir(parents=True)
+            pub.mkdir()
+            exe = dist / "WitcherGuide.exe"
+            exe.write_bytes(b"MZ-DUMMY")
+            helper_dst = dist / "app/hud-bin/launch_detached_hud.py"
+            helper_bytes = helper_src.read_bytes()
+            helper_dst.write_bytes(helper_bytes)
+
+            hashes = {
+                "WitcherGuide.exe": _sha256_bytes(exe.read_bytes()),
+                "app/hud-bin/launch_detached_hud.py": _sha256_bytes(helper_bytes),
+            }
+            scanned = pp.scan(dist, hashes=hashes)
+            self.assertEqual(scanned, 2)
+
+            meta = {"sha256": hashes}
+            manifest = {
+                "categories": [{"id": "guide_core"}],
+                "items": [{"id": "guide_hud", "category": "guide_core", "required": True}],
+            }
+            (dist / "release-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+            try:
+                pfp._find_7z_exe()
+            except FileNotFoundError:
+                return
+            out_7z = pfp.resolve_portable_7z_path(pub, "v0.2.6-alpha", None)
+            with mock.patch.object(pfp, "check_dist", return_value=(meta, manifest)):
+                n_files, _ = pfp.build_portable_7z(dist, out_7z, level=1, threads=2)
+            self.assertEqual(n_files, 4)
+            self.assertTrue(out_7z.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

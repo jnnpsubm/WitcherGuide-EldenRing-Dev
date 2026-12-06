@@ -356,6 +356,7 @@ static ORIG_CREATE_SC: AtomicUsize = AtomicUsize::new(0);
 
 static IAT_PATCHED: AtomicBool = AtomicBool::new(false);
 static IAT_SKIPPED_INTERPOSER: AtomicBool = AtomicBool::new(false);
+static IAT_SKIPPED_DEFAULT: AtomicBool = AtomicBool::new(false);
 static EARLY_BOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static HOOK_MODE_CODE: AtomicUsize = AtomicUsize::new(0); // 0=none, 1=iat_early, 2=post_boot_fallback
 
@@ -884,6 +885,8 @@ pub fn telemetry() -> Dx12Telemetry {
                 "iat_armed".into()
             } else if IAT_SKIPPED_INTERPOSER.load(Ordering::Relaxed) {
                 "iat_skipped_interposer".into()
+            } else if IAT_SKIPPED_DEFAULT.load(Ordering::Relaxed) {
+                "iat_skipped_default".into()
             } else {
                 "none".into()
             }
@@ -2707,9 +2710,11 @@ fn has_early_dx12_interposer() -> bool {
     false
 }
 
-/// Safe synchronous Route-B early hook called from DllMain (no loader-lock calls, no dummy DX12 device/window).
-/// Patches only 3 PE IAT pointers in eldenring.exe (<30 us) so Elden Ring's own DX12 boot populates all vtables.
-/// Automatically defers to post_boot_fallback if ERSS-FG / Streamline / ReShade is present in the process.
+/// Safe synchronous Route-B early hook entry called from DllMain (no loader-lock calls, no dummy DX12 device/window).
+/// Defaults to skipping early IAT patching so `install_async` attaches via `post_boot_fallback` once the game is ready,
+/// preventing startup black-screen crashes with NVIDIA App / SteelSeries GG / ReShade / ERSS-FG / Streamline overlays.
+/// Opt-in early IAT patching only runs if `enable-iat-early.txt` exists AND neither `no-iat-early.txt` nor an early
+/// DX12 interposer is present in the process.
 pub fn install_iat_early(root: &PathBuf) {
     let _ = ROOT_DIR.set(root.clone());
     let _ = START_INSTANT.set(Instant::now());
@@ -2718,6 +2723,10 @@ pub fn install_iat_early(root: &PathBuf) {
     }
     if root.join("no-iat-early.txt").exists() || has_early_dx12_interposer() {
         IAT_SKIPPED_INTERPOSER.store(true, Ordering::Release);
+        return;
+    }
+    if !root.join("enable-iat-early.txt").exists() {
+        IAT_SKIPPED_DEFAULT.store(true, Ordering::Release);
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2757,8 +2766,8 @@ pub fn install_async(root: PathBuf, already_booted: bool, game_ready: fn() -> bo
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            // Wait up to 5s after game_ready() for Route B Present to become live before falling back
-            // (or 2s when early IAT was intentionally skipped due to an ERSS/ReShade interposer).
+            // Wait up to 5s after game_ready() if opt-in early IAT was armed,
+            // or 2s under the default post_boot_fallback path before attaching vtable hooks.
             let wait_ticks = if IAT_PATCHED.load(Ordering::Acquire) { 25 } else { 10 };
             for _ in 0..wait_ticks {
                 if kill_switch_active()
@@ -2952,19 +2961,24 @@ mod tests {
     }
 
     #[test]
-    fn early_iat_respects_no_iat_early_and_interposer_probe_is_safe() {
+    fn early_iat_defaults_to_post_boot_fallback_and_honors_opt_in_and_override() {
         // In a clean test process without Streamline / ERSS-FG / ReShade, probing must be safe and return false.
         assert!(!has_early_dx12_interposer());
 
-        let prev_skipped = IAT_SKIPPED_INTERPOSER.load(Ordering::Relaxed);
+        let prev_skipped_interposer = IAT_SKIPPED_INTERPOSER.load(Ordering::Relaxed);
+        let prev_skipped_default = IAT_SKIPPED_DEFAULT.load(Ordering::Relaxed);
         let prev_patched = IAT_PATCHED.load(Ordering::Relaxed);
         let prev_mode = HOOK_MODE_CODE.load(Ordering::Relaxed);
-        IAT_SKIPPED_INTERPOSER.store(false, Ordering::SeqCst);
-        IAT_PATCHED.store(false, Ordering::SeqCst);
-        HOOK_MODE_CODE.store(0, Ordering::SeqCst);
+
+        let reset_state = || {
+            IAT_SKIPPED_INTERPOSER.store(false, Ordering::SeqCst);
+            IAT_SKIPPED_DEFAULT.store(false, Ordering::SeqCst);
+            IAT_PATCHED.store(false, Ordering::SeqCst);
+            HOOK_MODE_CODE.store(0, Ordering::SeqCst);
+        };
 
         let unique = format!(
-            "wg_no_iat_early_test_{}_{}",
+            "wg_iat_policy_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2973,22 +2987,68 @@ mod tests {
         );
         let tmp_dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        std::fs::write(tmp_dir.join("no-iat-early.txt"), b"1").expect("write no-iat-early.txt");
 
+        // 1) Default (empty dir, no marker files): MUST NOT patch IAT in DllMain; defers to post_boot_fallback.
+        reset_state();
         install_iat_early(&tmp_dir);
+        assert!(
+            !IAT_PATCHED.load(Ordering::Acquire),
+            "default install_iat_early must NOT patch IAT without enable-iat-early.txt"
+        );
+        assert!(
+            IAT_SKIPPED_DEFAULT.load(Ordering::Acquire),
+            "default install_iat_early must record IAT_SKIPPED_DEFAULT"
+        );
+        assert!(
+            !IAT_SKIPPED_INTERPOSER.load(Ordering::Acquire),
+            "default skip must not set IAT_SKIPPED_INTERPOSER"
+        );
+        assert_eq!(telemetry().hook_mode, "iat_skipped_default");
 
+        // 2) Both enable-iat-early.txt AND no-iat-early.txt: no-iat-early.txt MUST win (does not patch).
+        std::fs::write(tmp_dir.join("enable-iat-early.txt"), b"1").expect("write enable-iat-early.txt");
+        std::fs::write(tmp_dir.join("no-iat-early.txt"), b"1").expect("write no-iat-early.txt");
+        reset_state();
+        install_iat_early(&tmp_dir);
         assert!(
             IAT_SKIPPED_INTERPOSER.load(Ordering::Acquire),
-            "no-iat-early.txt must set IAT_SKIPPED_INTERPOSER and skip early IAT patching"
+            "no-iat-early.txt must override enable-iat-early.txt and set IAT_SKIPPED_INTERPOSER"
+        );
+        assert!(
+            !IAT_SKIPPED_DEFAULT.load(Ordering::Acquire),
+            "no-iat-early.txt path must not set IAT_SKIPPED_DEFAULT"
         );
         assert!(
             !IAT_PATCHED.load(Ordering::Acquire),
-            "no-iat-early.txt must prevent early IAT patching"
+            "no-iat-early.txt must prevent early IAT patching even when enable-iat-early.txt exists"
         );
         assert_eq!(telemetry().hook_mode, "iat_skipped_interposer");
 
+        // 3) Opt-in enable-iat-early.txt alone (no no-iat-early.txt, no interposer): opt-in path runs cleanly.
+        std::fs::remove_file(tmp_dir.join("no-iat-early.txt")).expect("remove no-iat-early.txt");
+        reset_state();
+        install_iat_early(&tmp_dir);
+        assert!(
+            !IAT_SKIPPED_DEFAULT.load(Ordering::Acquire),
+            "enable-iat-early.txt must bypass default skip"
+        );
+        assert!(
+            !IAT_SKIPPED_INTERPOSER.load(Ordering::Acquire),
+            "clean process with enable-iat-early.txt must not set IAT_SKIPPED_INTERPOSER"
+        );
+        assert!(
+            IAT_PATCHED.load(Ordering::Acquire),
+            "enable-iat-early.txt opt-in must arm early IAT patching on test binary"
+        );
+        assert_eq!(telemetry().hook_mode, "iat_armed");
+
+        // 4) Once post_boot_fallback installs hooks (HOOK_MODE_CODE = 2), telemetry reports post_boot_fallback.
+        HOOK_MODE_CODE.store(2, Ordering::SeqCst);
+        assert_eq!(telemetry().hook_mode, "post_boot_fallback");
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        IAT_SKIPPED_INTERPOSER.store(prev_skipped, Ordering::SeqCst);
+        IAT_SKIPPED_INTERPOSER.store(prev_skipped_interposer, Ordering::SeqCst);
+        IAT_SKIPPED_DEFAULT.store(prev_skipped_default, Ordering::SeqCst);
         IAT_PATCHED.store(prev_patched, Ordering::SeqCst);
         HOOK_MODE_CODE.store(prev_mode, Ordering::SeqCst);
     }
