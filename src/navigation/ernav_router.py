@@ -108,7 +108,8 @@ _DUNGEON_NPZ_DIR = (
     if _IS_PORTABLE
     else _REPO_ROOT / "work" / "ernav-dungeon-cache"
 )
-_DUNGEON_NPZ_SCHEMA = "ernav-dgraph-v16-block3-r187d"
+_DUNGEON_NPZ_SCHEMA = "ernav-dgraph-v17-mmap-r212"
+_MAX_CACHED_DUNGEON_BYTES = 1_500_000_000
 
 ERNAV_PRIMARY_TELEMETRY = {
     "manualLinksInjected": 0,
@@ -126,7 +127,7 @@ def get_primary_telemetry():
     return dict(ERNAV_PRIMARY_TELEMETRY)
 _MAX_CACHED_DUNGEONS = 4
 _MAX_CACHED_COMBINED = 1
-_MAX_CACHED_OW_BLOCKS = 40
+_MAX_CACHED_OW_BLOCKS = 96
 _PRIMARY_FAST_MAX_POLYS = 180_000
 _PRIMARY_REGION_MAX_POLYS = 3_000_000
 
@@ -898,6 +899,8 @@ def _load_guide_rules():
                     pass
 
     curated_by_world = {}
+    fv_fast_links_by_world_goal = {}
+    _FV_FAST_SKIP_KINDS = frozenset({"lift", "waygate", "coffin", "warp", "portal", "teleport", "door", "lift_a", "lift_b", "ladder"})
     for l in (_rj("traversal-links.json").get("links") or ()):
         if l.get("status") != "released":
             continue
@@ -911,13 +914,69 @@ def _load_guide_rules():
         try:
             lw, fw = _normalize_world(lm, frm)
             _, tw = _normalize_world(lm, to)
+            gids_l = set(l.get("goalIds") or ())
+            is_fv_l = bool(l.get("fieldVerified"))
             curated_by_world.setdefault(lw, []).append({
                 "id": lid,
                 "from": fw,
                 "to": tw,
-                "goalIds": set(l.get("goalIds") or ()),
-                "fieldVerified": bool(l.get("fieldVerified")),
+                "goalIds": gids_l,
+                "fieldVerified": is_fv_l,
             })
+            l_kind = str(l.get("kind") or "walk_gap")
+            if (
+                is_fv_l
+                and gids_l
+                and not l.get("disabled")
+                and not l.get("transport")
+                and l_kind not in _FV_FAST_SKIP_KINDS
+            ):
+                raw_pts = l.get("points")
+                pts_norm = []
+                if isinstance(raw_pts, list) and len(raw_pts) >= 2:
+                    for rp in raw_pts:
+                        if isinstance(rp, list) and len(rp) == 3:
+                            _, pw = _normalize_world(lm, rp)
+                            if not pts_norm or math.dist(pts_norm[-1], pw) > 0.01:
+                                pts_norm.append(pw)
+                if len(pts_norm) < 2:
+                    pts_norm = [fw, tw]
+                else:
+                    if math.dist(pts_norm[0], fw) > 0.05:
+                        pts_norm.insert(0, fw)
+                    if math.dist(pts_norm[-1], tw) > 0.05:
+                        pts_norm.append(tw)
+                max_sd = 0.0
+                for pa_f, pb_f in zip(pts_norm, pts_norm[1:]):
+                    d_f = float(pa_f[1]) - float(pb_f[1])
+                    if d_f > max_sd:
+                        max_sd = d_f
+                req_flags = set()
+                if l.get("requiredOpenFlag"):
+                    req_flags.add(str(l["requiredOpenFlag"]))
+                for rf in (l.get("requiredOpenFlags") or ()):
+                    if rf:
+                        req_flags.add(str(rf))
+                for rf in (l.get("requiresFlags") or ()):
+                    if rf:
+                        req_flags.add(str(rf))
+                fv_rec = {
+                    "id": lid,
+                    "map": lm,
+                    "world": lw,
+                    "kind": l_kind,
+                    "from": fw,
+                    "to": tw,
+                    "pts_w": pts_norm,
+                    "max_seg_drop": max_sd,
+                    "instruction": str(l.get("instruction") or "").strip(),
+                    "interaction": l.get("interaction"),
+                    "difficulty": l.get("difficulty"),
+                    "requiresFlags": req_flags,
+                    "requiresTorrent": bool(l.get("requiresTorrent") or l_kind in ("mount_jump", "torrent_jump", "torrent_drop", "spiritspring")),
+                }
+                for gid_f in gids_l:
+                    fv_fast_links_by_world_goal.setdefault((lw, str(gid_f)), []).append(fv_rec)
         except Exception:
             continue
 
@@ -1049,6 +1108,7 @@ def _load_guide_rules():
         "ow_patch_tiles": ow_patch_tiles,
         "ow_patch_boxes": ow_patch_boxes,
         "curated_by_world": curated_by_world,
+        "fv_fast_links_by_world_goal": fv_fast_links_by_world_goal,
         "frozen_fv_by_world": frozen_fv_by_world,
     }
     _GUIDE_RULES_SIG = sig
@@ -1303,42 +1363,71 @@ def _fast_diagonal_corner_arcs(block):
     has_rev = (block._rev_grid is not None) and (block._rev_tris is not None)
     cy = block.cy
 
+    rev_bucket_keys = None
+    if has_rev and block._rev_grid:
+        rev_bucket_keys = np.sort(np.fromiter(
+            (((int(gx) + bias) << 32) | (int(gz) + bias) for gx, gz in block._rev_grid.keys()),
+            dtype=np.int64,
+            count=len(block._rev_grid),
+        ))
+
     def _batch_floor(p_arr, gx_arr, gz_arr, sx, sz):
         cx = gx_arr + (0 if sx > 0 else -1)
         cz = gz_arr + (0 if sz > 0 else -1)
         y_q = cy[p_arr]
-        res = np.full(len(p_arr), np.nan, dtype=np.float64)
+        n_q = len(p_arr)
+        res = np.full(n_q, np.nan, dtype=np.float64)
         in_b = (cx >= 0) & (cz >= 0) & (cx < bw) & (cz < bh)
-        if in_b.any():
-            c = np.where(in_b, cz * bw + cx, 0)
+        ib_idx = np.flatnonzero(in_b)
+        if len(ib_idx):
+            c = cz[ib_idx] * bw + cx[ib_idx]
             f0 = first[c]
-            cnt = np.where(in_b, first[c + 1] - f0, 0)
+            cnt = first[c + 1] - f0
             max_d = int(cnt.max())
-            best_d = np.full(len(p_arr), 1e9, dtype=np.float64)
+            best_d = np.full(len(ib_idx), 1e9, dtype=np.float64)
+            res_ib = np.full(len(ib_idx), np.nan, dtype=np.float64)
+            y_ib = y_q[ib_idx]
+            active = np.flatnonzero(cnt > 0)
             for d_i in range(max_d):
-                m = in_b & (cnt > d_i)
-                if not m.any():
+                if not len(active):
                     break
-                fl = floors[np.where(m, f0 + d_i, 0)].astype(np.float64)
-                df = fl - y_q
-                ok = m & (df >= -1.5) & (df <= 1.5) & (np.abs(df) < best_d)
-                best_d = np.where(ok, np.abs(df), best_d)
-                res = np.where(ok, fl, res)
-        if has_rev:
-            wx_q = ox + gx_arr * cs + sx * half
-            wz_q = oz + gz_arr * cs + sz * half
-            miss = np.flatnonzero(
-                (~np.isfinite(res))
-                & (wx_q >= block._rev_xmin)
-                & (wx_q <= block._rev_xmax)
-                & (wz_q >= block._rev_zmin)
-                & (wz_q <= block._rev_zmax)
-            )
-            for mi in miss:
-                p_i = int(p_arr[mi])
-                fv = block.floor_at(float(wx_q[mi]), float(cy[p_i]), float(wz_q[mi]), up=1.5, down=1.5)
-                if fv is not None:
-                    res[mi] = float(fv)
+                if d_i > 0:
+                    active = active[cnt[active] > d_i]
+                    if not len(active):
+                        break
+                fl = floors[f0[active] + d_i].astype(np.float64, copy=False)
+                df = fl - y_ib[active]
+                adf = np.abs(df)
+                ok = (df >= -1.5) & (df <= 1.5) & (adf < best_d[active])
+                if np.any(ok):
+                    hit = active[ok]
+                    best_d[hit] = adf[ok]
+                    res_ib[hit] = fl[ok]
+            res[ib_idx] = res_ib
+        if rev_bucket_keys is not None and len(rev_bucket_keys):
+            miss0 = np.flatnonzero(~np.isfinite(res))
+            if len(miss0):
+                wx_m = ox + gx_arr[miss0] * cs + sx * half
+                wz_m = oz + gz_arr[miss0] * cs + sz * half
+                in_rbox = (
+                    (wx_m >= block._rev_xmin) & (wx_m <= block._rev_xmax)
+                    & (wz_m >= block._rev_zmin) & (wz_m <= block._rev_zmax)
+                )
+                if np.any(in_rbox):
+                    m1 = miss0[in_rbox]
+                    wx1 = wx_m[in_rbox]
+                    wz1 = wz_m[in_rbox]
+                    rgx = np.floor(wx1 * 0.5).astype(np.int64)
+                    rgz = np.floor(wz1 * 0.5).astype(np.int64)
+                    rk = ((rgx + bias) << 32) | (rgz + bias)
+                    pos = np.searchsorted(rev_bucket_keys, rk)
+                    in_grid = (pos < len(rev_bucket_keys)) & (rev_bucket_keys[np.minimum(pos, len(rev_bucket_keys) - 1)] == rk)
+                    for idx_k in np.flatnonzero(in_grid):
+                        mi = int(m1[idx_k])
+                        p_i = int(p_arr[mi])
+                        fv = block.floor_at(float(wx1[idx_k]), float(cy[p_i]), float(wz1[idx_k]), up=1.5, down=1.5)
+                        if fv is not None:
+                            res[mi] = float(fv)
         return res
 
     out = []
@@ -1373,26 +1462,42 @@ def _fast_diagonal_corner_arcs(block):
         fb_full = np.full(len(kb_s), np.nan, dtype=np.float64)
         fb_full[b_touched] = fb_vals
 
-        for idx_a in range(len(pa)):
-            if (idx_a & 4095) == 0:
-                _planner_checkpoint()
-            p = int(pa[idx_a])
-            fp = float(fa[idx_a])
-            cy_p = float(cy[p])
-            s_i, e_i = int(i0[idx_a]), int(i1[idx_a])
-            for bi in range(s_i, e_i):
-                q = int(ord_b[bi])
-                if p == q or abs(cy_p - float(cy[q])) > 2.0:
-                    continue
-                fq = float(fb_full[bi])
-                if np.isfinite(fq) and abs(fp - fq) <= 0.55:
-                    out.append((p, q))
-                    out.append((q, p))
+        # Chunked vectorized pairing (bit-identical edge set, ~40x faster on mega-dungeons)
+        chunk_sz = 200_000
+        n_pa = len(pa)
+        for c0 in range(0, n_pa, chunk_sz):
+            _planner_checkpoint()
+            c1 = min(n_pa, c0 + chunk_sz)
+            pa_c = pa[c0:c1]
+            fa_c = fa[c0:c1]
+            i0_c = i0[c0:c1]
+            i1_c = i1[c0:c1]
+            cnt_c = i1_c - i0_c
+            tot_c = int(cnt_c.sum())
+            if tot_c <= 0:
+                continue
+            p_rep = np.repeat(pa_c, cnt_c)
+            fp_rep = np.repeat(fa_c, cnt_c)
+            starts = np.cumsum(cnt_c) - cnt_c
+            bi_arr = np.arange(tot_c, dtype=np.int64) - np.repeat(starts, cnt_c) + np.repeat(i0_c, cnt_c)
+            q_arr = ord_b[bi_arr]
+            fq_arr = fb_full[bi_arr]
+            ok_p = (
+                (p_rep != q_arr)
+                & (np.abs(cy[p_rep] - cy[q_arr]) <= 2.0)
+                & np.isfinite(fq_arr)
+                & (np.abs(fp_rep - fq_arr) <= 0.55)
+            )
+            if np.any(ok_p):
+                p_ok = p_rep[ok_p].astype(np.int32, copy=False)
+                q_ok = q_arr[ok_p].astype(np.int32, copy=False)
+                out.append(np.column_stack((p_ok, q_ok)))
+                out.append(np.column_stack((q_ok, p_ok)))
 
     _pair_dir(k_ne, ix1, iz1, -1, -1, k_sw, +1, +1)
     _pair_dir(k_nw, ix0, iz1, +1, -1, k_se, -1, +1)
     _planner_checkpoint()
-    return np.asarray(out, dtype=np.int32).reshape(-1, 2) if out else np.empty((0, 2), dtype=np.int32)
+    return np.vstack(out) if out else np.empty((0, 2), dtype=np.int32)
 
 
 def _attach_m21_01_dark_chamber_bridge(block, guides_dir, offset, base_arcs):
@@ -1607,6 +1712,7 @@ def _ensure_ernav_imports():
     from ernav import dungeon_corridor as dc
     if not _ACCEL_INSTALLED:
         abd._diagonal_corner_arcs = _fast_diagonal_corner_arcs
+        abd.bk._CELLMAP_CACHE_RESOLVER = _ensure_cached_cellmap_bin
         _orig_closest_tri = abd.bk._closest_pt_tri_3d
 
         def _fast_resolve_many(self_b, pts, r=0.75, up=1.0, down=0.6, prefer_big=True):
@@ -1617,35 +1723,104 @@ def _ensure_ernav_imports():
                 return best
             bcost = np.full(n_pts, np.inf)
             n_static = self_b._rev_n0
-            cx0 = np.floor((pts[:, 0] - self_b.ox) / self_b.cs).astype(np.int64)
-            cz0 = np.floor((pts[:, 2] - self_b.oz) / self_b.cs).astype(np.int64)
+            cx0_all = np.floor((pts[:, 0] - self_b.ox) / self_b.cs).astype(np.int64)
+            cz0_all = np.floor((pts[:, 2] - self_b.oz) / self_b.cs).astype(np.int64)
             rc = int(math.ceil(r / self_b.cs))
-            for dz in range(-rc, rc + 1):
-                for dx in range(-rc, rc + 1):
-                    cx = cx0 + dx
-                    cz = cz0 + dz
-                    ok = (cx >= 0) & (cz >= 0) & (cx < self_b.bw) & (cz < self_b.bh)
-                    if not ok.any():
-                        continue
-                    c = np.where(ok, cz * self_b.bw + cx, 0)
-                    f0 = self_b.first[c]
-                    cnt = np.where(ok, self_b.first[c + 1] - f0, 0)
-                    h = (dx * dx + dz * dz) * self_b.cs * self_b.cs
-                    for k in range(int(cnt.max()) if len(cnt) else 0):
+            # Check (dx=0, dz=0) first, then ascending h: once bcost <= h, no farther cell can ever beat it.
+            offsets = sorted(
+                ((dx, dz, (dx * dx + dz * dz) * self_b.cs * self_b.cs) for dz in range(-rc, rc + 1) for dx in range(-rc, rc + 1)),
+                key=lambda it: it[2],
+            )
+            first_b = self_b.first
+            floors_b = self_b.cells["floor"]
+            polys_b = self_b.cells["poly"]
+            rc_b = self_b.region_cells
+            bw_b, bh_b = self_b.bw, self_b.bh
+            chunk_n = 131_072
+            for p0 in range(0, n_pts, chunk_n):
+                _planner_checkpoint()
+                p1 = min(n_pts, p0 + chunk_n)
+                y_c = pts[p0:p1, 1]
+                cx0_c = cx0_all[p0:p1]
+                cz0_c = cz0_all[p0:p1]
+                bc_c = bcost[p0:p1]
+                bs_c = best[p0:p1]
+                for dx, dz, h in offsets:
+                    if h > 0.0:
+                        act = np.flatnonzero(bc_c > h)
+                        if not len(act):
+                            break
+                        cx = cx0_c[act] + dx
+                        cz = cz0_c[act] + dz
+                        ok_in = (cx >= 0) & (cz >= 0) & (cx < bw_b) & (cz < bh_b)
+                        if not ok_in.any():
+                            continue
+                        act = act[ok_in]
+                        cx = cx[ok_in]
+                        cz = cz[ok_in]
+                        y_sub = y_c[act]
+                        bc_sub = bc_c[act]
+                        bs_sub = bs_c[act]
+                    else:
+                        cx = cx0_c + dx
+                        cz = cz0_c + dz
+                        ok_in = (cx >= 0) & (cz >= 0) & (cx < bw_b) & (cz < bh_b)
+                        if not ok_in.any():
+                            continue
+                        act = np.flatnonzero(ok_in)
+                        cx = cx[act]
+                        cz = cz[act]
+                        y_sub = y_c[act]
+                        bc_sub = bc_c[act]
+                        bs_sub = bs_c[act]
+                    c = cz * bw_b + cx
+                    f0 = first_b[c]
+                    cnt = first_b[c + 1] - f0
+                    max_k = int(cnt.max()) if len(cnt) else 0
+                    for k in range(max_k):
                         m = cnt > k
-                        idx = f0 + k
-                        fl = self_b.cells["floor"][np.where(m, idx, 0)].astype(np.float64)
-                        dy = pts[:, 1] - fl
+                        if not m.any():
+                            break
+                        mi = np.flatnonzero(m)
+                        idx = f0[mi] + k
+                        fl = floors_b[idx].astype(np.float64)
+                        dy = y_sub[mi] - fl
+                        in_y = (dy >= -down) & (dy <= up)
+                        if not in_y.any():
+                            continue
+                        mi = mi[in_y]
+                        idx = idx[in_y]
+                        dy = dy[in_y]
                         cost = h + np.where(dy < 0, 4 * dy * dy, np.where(dy <= 1, 0.3 * dy * dy, 0.3 + 2 * (dy - 1) ** 2))
-                        m &= (dy >= -down) & (dy <= up) & (cost < bcost)
-                        poly = self_b.cells["poly"][np.where(m, idx, 0)]
-                        m &= poly >= 0
+                        lt = cost < bc_sub[mi]
+                        if not lt.any():
+                            continue
+                        mi = mi[lt]
+                        idx = idx[lt]
+                        cost = cost[lt]
+                        poly = polys_b[idx]
+                        pos_p = poly >= 0
+                        if not pos_p.any():
+                            continue
+                        mi = mi[pos_p]
+                        poly = poly[pos_p]
+                        cost = cost[pos_p]
                         if prefer_big and n_static:
-                            small = self_b.region_cells[np.clip(poly, 0, n_static - 1)] < 8
-                            cost = cost + np.where(small, 3.0, 0.0)
-                            m &= cost < bcost
-                        bcost = np.where(m, cost, bcost)
-                        best = np.where(m, poly, best)
+                            small = rc_b[np.clip(poly, 0, n_static - 1)] < 8
+                            if small.any():
+                                cost = cost + np.where(small, 3.0, 0.0)
+                                lt2 = cost < bc_sub[mi]
+                                if not lt2.any():
+                                    continue
+                                mi = mi[lt2]
+                                poly = poly[lt2]
+                                cost = cost[lt2]
+                        bc_sub[mi] = cost
+                        bs_sub[mi] = poly
+                    bc_c[act] = bc_sub
+                    bs_c[act] = bs_sub
+                bcost[p0:p1] = bc_c
+                best[p0:p1] = bs_c
             if self_b._rev_grid is not None and self_b._rev_tris is not None and len(self_b._rev_tris) > 0:
                 in_bb = np.flatnonzero(
                     (pts[:, 0] >= self_b._rev_xmin - r) & (pts[:, 0] <= self_b._rev_xmax + r)
@@ -1711,7 +1886,8 @@ def _ensure_ernav_imports():
                     if not dp:
                         continue
                     rad = float(d.get("halfWidth", 1.5)) + float(d.get("halfDepth", 0.25)) + 1.8
-                    if abs(ly - float(dp[1])) <= float(d.get("height", 3.0)) + 1.5 and float(np.hypot(lx - float(dp[0]), lz - float(dp[2]))) <= rad:
+                    v_span = max(float(d.get("height", 3.0)), abs(float(d.get("minYOffset", -0.5))))
+                    if abs(ly - float(dp[1])) <= v_span + 1.5 and float(np.hypot(lx - float(dp[0]), lz - float(dp[2]))) <= rad:
                         return True
                 return False
 
@@ -2223,7 +2399,7 @@ def _load_connections_once():
 
 
 def _effective_dungeon_schema() -> str:
-    return _DUNGEON_NPZ_SCHEMA if _is_dev_strict() else "ernav-dgraph-v14-prod-r187d"
+    return _DUNGEON_NPZ_SCHEMA if _is_dev_strict() else "ernav-dgraph-v15-prod-r212"
 
 
 def _per_map_geo_digest(map_id: str, conns) -> bytes:
@@ -2245,9 +2421,10 @@ def _per_map_geo_digest(map_id: str, conns) -> bytes:
         _, doors = conns
         for d in doors.get(map_id, ()):
             pos = d.get("position") or (0.0, 0.0, 0.0)
+            _my_s = f":{d.get('minYOffset')}" if d.get("minYOffset") is not None else ""
             h.update(
                 f"D:{d.get('id')}:{round(float(pos[0]),3)},{round(float(pos[1]),3)},{round(float(pos[2]),3)}:"
-                f"{d.get('yaw')}:{d.get('halfWidth')}:{d.get('height')}|".encode("utf-8")
+                f"{d.get('yaw')}:{d.get('halfWidth')}:{d.get('height')}{_my_s}|".encode("utf-8")
             )
     if not strict and map_id not in _PROD_BLOCK3_DUNGEONS:
         srs_p = _GUIDES_DIR / "source-reviewed-surfaces.json"
@@ -2287,6 +2464,7 @@ def _per_map_links_digest(map_id: str, map_links) -> str:
 
 
 def _dungeon_npz_path(map_id, nb=None):
+    """Static geometry cache key — decoupled from traversal-links.json so link tweaks never rebuild mega-dungeons."""
     if nb is None:
         nb = _cave_block_root_for(map_id)
     if nb is None or not map_id:
@@ -2295,10 +2473,8 @@ def _dungeon_npz_path(map_id, nb=None):
     if not bdir.is_dir():
         return None
     conns = _load_connections_once()
-    links_for_map = conns[0].get(map_id, ()) if conns is not None else ()
     h = hashlib.sha256(_effective_dungeon_schema().encode("utf-8"))
     h.update(_per_map_geo_digest(map_id, conns))
-    h.update(_per_map_links_digest(map_id, links_for_map).encode("utf-8"))
     for p in (
         bdir / "meta.json",
         bdir / "block.json.gz",
@@ -2315,6 +2491,113 @@ def _dungeon_npz_path(map_id, nb=None):
         except OSError:
             pass
     return _DUNGEON_NPZ_DIR / f"{map_id}-{h.hexdigest()[:16]}.npz"
+
+
+def _dungeon_pairs_sidecar_path(cache_path, map_id, map_links):
+    if cache_path is None:
+        return None
+    ldig = _per_map_links_digest(map_id, map_links)
+    return cache_path.with_name(f"{cache_path.stem}.links-{ldig}.npz")
+
+
+def _ensure_cached_cellmap_bin(bdir, map_id):
+    """Ensure an uncompressed cellmap.bin exists (using cache dir for .gz) for zero-RAM mmap loading (dungeons only)."""
+    import gzip as _gzip
+    # Never dump permanent .cellmap.bin files for overworld tiles (tXX_YY): CompactOwBlock caches floor/ceil in its own .npz.
+    if str(map_id or "").startswith("t"):
+        return None
+    bdir_p = pathlib.Path(bdir)
+    cm = bdir_p / "cellmap.bin"
+    if cm.is_file():
+        return cm
+    cm_gz = bdir_p / "cellmap.bin.gz"
+    if not cm_gz.is_file():
+        return None
+    st_gz = cm_gz.stat()
+    cm_sig = hashlib.sha256(f"{st_gz.st_size}:{st_gz.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
+    cached_cm = _DUNGEON_NPZ_DIR / f"{map_id}-{cm_sig}.cellmap.bin"
+    if not cached_cm.is_file():
+        _DUNGEON_NPZ_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_cm = _DUNGEON_NPZ_DIR / f".{map_id}-{cm_sig}.{os.getpid()}.tmp.cellmap"
+        try:
+            with _gzip.open(cm_gz, "rb") as src_f, tmp_cm.open("wb") as dst_f:
+                while True:
+                    _planner_checkpoint()
+                    buf = src_f.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    dst_f.write(buf)
+            os.replace(tmp_cm, cached_cm)
+        except BaseException:
+            try:
+                tmp_cm.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    return cached_cm
+
+
+def _mmap_dungeon_cellmap(bdir, map_id):
+    """Return memory-mapped (first, cells) for cellmap.bin[.gz], lazily unpacking .gz once into cache dir."""
+    raw_path = _ensure_cached_cellmap_bin(bdir, map_id)
+    if raw_path is None:
+        return None, None
+    hdr = np.memmap(raw_path, dtype="<i4", mode="r", shape=(2,))
+    bw_c, bh_c = int(hdr[0]), int(hdr[1])
+    n_first = bw_c * bh_c + 1
+    first_mm = np.memmap(raw_path, dtype="<i4", mode="r", offset=8, shape=(n_first,))
+    rec = np.dtype([("floor", "<f4"), ("ceil", "<f4"), ("poly", "<i4")])
+    byte_off = 8 + 4 * n_first
+    n_cells = max(0, (raw_path.stat().st_size - byte_off) // rec.itemsize)
+    cells_mm = np.memmap(raw_path, dtype=rec, mode="r", offset=byte_off, shape=(n_cells,))
+    return first_mm, cells_mm
+
+
+def _dungeon_mesh_bytes(mesh) -> int:
+    if mesh is None:
+        return 0
+    total = 0
+    for attr in ("centres", "ledge_drop", "ledge_anchors", "src", "dst"):
+        arr = getattr(mesh, attr, None)
+        if isinstance(arr, np.ndarray):
+            total += int(arr.nbytes)
+    blk = getattr(mesh, "block", None)
+    if blk is not None:
+        for attr in ("cx", "cy", "cz", "rx0", "rx1", "rz0", "rz1", "region_cells", "clr", "_rev_tris"):
+            arr = getattr(blk, attr, None)
+            if isinstance(arr, np.ndarray):
+                total += int(arr.nbytes)
+        for attr in ("first", "cells"):
+            arr = getattr(blk, attr, None)
+            if isinstance(arr, np.ndarray) and not isinstance(arr, np.memmap):
+                total += int(arr.nbytes)
+    bcache = getattr(mesh, "_base_edge_cache", None)
+    if isinstance(bcache, dict):
+        for v in bcache.values():
+            if isinstance(v, np.ndarray) and not isinstance(v, np.memmap):
+                total += int(v.nbytes)
+    return total
+
+
+def _evict_dungeon_cache(protect_map: str | None = None, *, max_entries: int | None = None, max_bytes: int | None = None, min_keep: int = 1):
+    cap_n = _MAX_CACHED_DUNGEONS if max_entries is None else max(0, int(max_entries))
+    cap_b = _MAX_CACHED_DUNGEON_BYTES if max_bytes is None else max(0, int(max_bytes))
+    keep_floor = max(0, int(min_keep))
+    while len(_CACHE) > keep_floor:
+        cur_bytes = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+        if len(_CACHE) <= cap_n and cur_bytes <= cap_b:
+            break
+        evict_key = None
+        for k_c in _CACHE.keys():
+            if protect_map and k_c[0] == protect_map:
+                continue
+            evict_key = k_c
+            break
+        if evict_key is None:
+            if keep_floor == 0:
+                break
+            evict_key = next(iter(_CACHE.keys()))
+        del _CACHE[evict_key]
 
 
 def _find_usable_dungeon_npz(map_id, nb=None):
@@ -2377,32 +2660,59 @@ def _resnap_dungeon_links(mesh, map_links, map_doors):
     return [(int(a), int(b)) for a, b in zip(sa, sb)]
 
 
+def _save_dungeon_pairs_sidecar(cache_path, map_id, map_links, pairs):
+    try:
+        sp = _dungeon_pairs_sidecar_path(cache_path, map_id, map_links)
+        if sp is None:
+            return
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        arr = np.asarray(pairs, dtype=np.int64).reshape(-1, 2) if pairs else np.empty((0, 2), dtype=np.int64)
+        tmp = sp.with_name(f".{sp.stem}.{os.getpid()}.tmp.npz")
+        with tmp.open("wb") as fh:
+            np.savez(fh, pairs=arr)
+        os.replace(tmp, sp)
+    except MemoryError:
+        raise
+    except Exception as _ex_sp:
+        if _ex_sp.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+            raise
+        pass
+
+
 def _save_dungeon_npz(cache_path, mesh):
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         blk = mesh.block
         has_rev = int(blk._rev_tris is not None and len(blk._rev_tris) > 0)
+        # Compact uint8 palette for ledge_kind (1.6MB vs 161MB <U24 on m12_02), vectorized via np.unique
+        lk_raw = mesh.ledge_kind
+        if len(lk_raw):
+            lk_u = np.asarray(lk_raw, dtype="<U24")
+            vocab_arr, inv_lk = np.unique(lk_u, return_inverse=True)
+            lk_codes = inv_lk.astype(np.uint8, copy=False)
+        else:
+            vocab_arr = np.asarray(["walk"], dtype="<U24")
+            lk_codes = np.empty(0, dtype=np.uint8)
         arrays = {
             "map_layer": np.array([-999999 if mesh.map_layer is None else int(mesh.map_layer)], dtype=np.int64),
             "offset": np.asarray(mesh.offset, dtype=np.float64),
-            "centres": np.asarray(mesh.centres, dtype=np.float64),
             "ledges_used": np.array([int(mesh.ledges_used)], dtype=np.int64),
-            "ledge_drop": np.asarray(mesh.ledge_drop, dtype=np.float64),
-            "ledge_kind": np.asarray([str(x) for x in mesh.ledge_kind], dtype="<U24"),
-            "ledge_anchors": np.asarray(getattr(mesh, "ledge_anchors", np.empty((0, 2, 3), dtype=np.float64)), dtype=np.float64),
+            "ledge_drop": np.asarray(mesh.ledge_drop, dtype=np.float32),
+            "ledge_kind_vocab": vocab_arr,
+            "ledge_kind_codes": lk_codes,
+            "ledge_anchors": np.asarray(getattr(mesh, "ledge_anchors", np.empty((0, 2, 3), dtype=np.float32)), dtype=np.float32),
             "src": np.asarray(mesh.src, dtype=np.int32),
             "dst": np.asarray(mesh.dst, dtype=np.int32),
-            "pairs": np.asarray(mesh.pairs, dtype=np.int64).reshape(-1, 2) if mesh.pairs else np.empty((0, 2), dtype=np.int64),
             "b_meta": np.array([float(blk.ox), float(blk.oz), float(blk.cs)], dtype=np.float64),
             "b_ints": np.array([int(blk.bw), int(blk.bh), int(blk.n), int(getattr(blk, "_rev_n0", blk.n)), has_rev], dtype=np.int64),
-            "b_cx": np.asarray(blk.cx, dtype=np.float64),
-            "b_cy": np.asarray(blk.cy, dtype=np.float64),
-            "b_cz": np.asarray(blk.cz, dtype=np.float64),
-            "b_rx0": np.asarray(blk.rx0, dtype=np.float64),
-            "b_rx1": np.asarray(blk.rx1, dtype=np.float64),
-            "b_rz0": np.asarray(blk.rz0, dtype=np.float64),
-            "b_rz1": np.asarray(blk.rz1, dtype=np.float64),
-            "b_region_cells": np.asarray(blk.region_cells),
+            "b_cx": np.asarray(blk.cx, dtype=np.float32),
+            "b_cy": np.asarray(blk.cy, dtype=np.float32),
+            "b_cz": np.asarray(blk.cz, dtype=np.float32),
+            "b_rx0": np.asarray(blk.rx0, dtype=np.float32),
+            "b_rx1": np.asarray(blk.rx1, dtype=np.float32),
+            "b_rz0": np.asarray(blk.rz0, dtype=np.float32),
+            "b_rz1": np.asarray(blk.rz1, dtype=np.float32),
+            "b_region_cells": np.asarray(blk.region_cells, dtype=np.int32),
             "b_clr": np.asarray(getattr(blk, "clr", np.zeros(int(blk.n), dtype=np.int8)), dtype=np.int8),
             "is_block3": np.array([int(bool(getattr(blk, "is_block3", False)))], dtype=np.int8),
         }
@@ -2422,24 +2732,29 @@ def _save_dungeon_npz(cache_path, mesh):
         with tmp.open("wb") as fh:
             np.savez(fh, **arrays)
         os.replace(tmp, cache_path)
-    except Exception:
+        _save_dungeon_pairs_sidecar(cache_path, mesh.mid, getattr(mesh, "links", ()), getattr(mesh, "pairs", ()))
+    except MemoryError:
+        raise
+    except Exception as _ex_sv:
+        if _ex_sv.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+            raise
         pass
 
 
 def _load_dungeon_npz(cache_path, map_id, map_links, map_doors, nb, abd, *, exact_match=True):
-    import gzip as _gzip
     import slim_formats as _sf
+    _planner_checkpoint()
     bdir = nb / "blocks" / map_id
-    cm = bdir / "cellmap.bin"
     ec_p = bdir / "cellmap.ecmp"
     eb_p = bdir / "block.eblk"
-    raw = None if (ec_p.is_file() and eb_p.is_file()) else (cm.read_bytes() if cm.is_file() else _gzip.open(bdir / "cellmap.bin.gz", "rb").read())
+    use_ecmp = ec_p.is_file() and eb_p.is_file()
+    first_mm, cells_mm = (None, None) if use_ecmp else _mmap_dungeon_cellmap(bdir, map_id)
+    _planner_checkpoint()
     with np.load(cache_path, allow_pickle=False) as z:
         if "geo_sig" in z.files:
             exp_geo = hashlib.sha256(_per_map_geo_digest(map_id, _load_connections_once())).hexdigest()[:16]
             if str(z["geo_sig"][0]) != exp_geo:
                 return None
-        pairs_arr = z["pairs"]
         blk = object.__new__(abd.bk.Block)
         blk.id = map_id
         blk.B = {}
@@ -2447,26 +2762,30 @@ def _load_dungeon_npz(cache_path, map_id, map_links, map_doors, nb, abd, *, exac
         b_ints = z["b_ints"]
         blk.ox, blk.oz, blk.cs = float(b_meta[0]), float(b_meta[1]), float(b_meta[2])
         blk.bw, blk.bh, blk.n, blk._rev_n0, has_rev = (int(v) for v in b_ints)
-        if raw is None:
+        if use_ecmp:
             dec_b = _sf.decode_block_eblk(eb_p.read_bytes())
             _, _, blk.first, blk.cells = _sf.decode_cellmap_ecmp(
                 ec_p.read_bytes(), dec_b["rx"], dec_b["rz"], dec_b["rw"], dec_b["rh"], dec_b["cy"], need_poly=True
             )
         else:
-            hdr = np.frombuffer(raw, dtype="<i4", count=2)
-            bw_c, bh_c = int(hdr[0]), int(hdr[1])
-            blk.first = np.frombuffer(raw, dtype="<i4", count=bw_c * bh_c + 1, offset=8)
-            rec = np.dtype([("floor", "<f4"), ("ceil", "<f4"), ("poly", "<i4")])
-            blk.cells = np.frombuffer(raw, dtype=rec, offset=8 + 4 * (bw_c * bh_c + 1))
-        if len(blk.cells) and int(blk.cells["poly"].max()) >= int(blk.n):
-            return None
-        blk.cx = z["b_cx"]
-        blk.cy = z["b_cy"]
-        blk.cz = z["b_cz"]
-        blk.rx0 = z["b_rx0"]
-        blk.rx1 = z["b_rx1"]
-        blk.rz0 = z["b_rz0"]
-        blk.rz1 = z["b_rz1"]
+            if first_mm is None or cells_mm is None:
+                return None
+            blk.first = first_mm
+            blk.cells = cells_mm
+        if len(blk.cells):
+            n_cm = len(blk.cells)
+            # Spot-check poly id bounds without scanning 89M memmap cells on every warm startup
+            sample_ids = (0, n_cm // 4, n_cm // 2, (3 * n_cm) // 4, n_cm - 1)
+            if max(int(blk.cells["poly"][si]) for si in sample_ids) >= int(blk.n):
+                return None
+        _planner_checkpoint()
+        blk.cx = z["b_cx"].astype(np.float64, copy=False)
+        blk.cy = z["b_cy"].astype(np.float64, copy=False)
+        blk.cz = z["b_cz"].astype(np.float64, copy=False)
+        blk.rx0 = z["b_rx0"].astype(np.float64, copy=False)
+        blk.rx1 = z["b_rx1"].astype(np.float64, copy=False)
+        blk.rz0 = z["b_rz0"].astype(np.float64, copy=False)
+        blk.rz1 = z["b_rz1"].astype(np.float64, copy=False)
         blk.region_cells = z["b_region_cells"]
         blk.clr = z["b_clr"] if "b_clr" in z.files else np.zeros(int(blk.n), dtype=np.int8)
         blk.is_block3 = bool(int(z["is_block3"][0])) if "is_block3" in z.files else False
@@ -2501,19 +2820,43 @@ def _load_dungeon_npz(cache_path, map_id, map_links, map_doors, nb, abd, *, exac
         mesh.map_layer = None if ml_val == -999999 else ml_val
         mesh.block = blk
         mesh.offset = z["offset"]
-        mesh.centres = z["centres"]
+        if "centres" in z.files:
+            mesh.centres = z["centres"]
+        else:
+            mesh.centres = np.column_stack((blk.cx, blk.cy, blk.cz)) - mesh.offset
         mesh.doors = map_doors
         mesh.links = map_links
         mesh.ledges_used = int(z["ledges_used"][0])
-        mesh.ledge_drop = z["ledge_drop"]
-        mesh.ledge_kind = z["ledge_kind"].astype(object)
-        mesh.ledge_anchors = z["ledge_anchors"]
+        mesh.ledge_drop = z["ledge_drop"].astype(np.float64, copy=False)
+        if "ledge_kind_codes" in z.files and "ledge_kind_vocab" in z.files:
+            vocab_obj = np.array([str(x) for x in z["ledge_kind_vocab"]], dtype=object)
+            codes_lk = z["ledge_kind_codes"]
+            mesh.ledge_kind = vocab_obj[codes_lk] if len(codes_lk) else np.empty(0, dtype=object)
+        else:
+            mesh.ledge_kind = z["ledge_kind"].astype(object)
+        mesh.ledge_anchors = z["ledge_anchors"].astype(np.float64, copy=False)
         mesh.src = z["src"]
         mesh.dst = z["dst"]
-        if exact_match and len(pairs_arr) == len(map_links):
-            mesh.pairs = [(int(a), int(b)) for a, b in pairs_arr]
+        pairs_loaded = None
+        sp = _dungeon_pairs_sidecar_path(cache_path, map_id, map_links)
+        if sp is not None and sp.is_file():
+            try:
+                with np.load(sp, allow_pickle=False) as zp:
+                    pa_s = zp["pairs"]
+                    if len(pa_s) == len(map_links):
+                        pairs_loaded = [(int(a), int(b)) for a, b in pa_s]
+            except Exception:
+                pairs_loaded = None
+        if pairs_loaded is None and exact_match and "pairs" in z.files:
+            pa_z = z["pairs"]
+            if len(pa_z) == len(map_links):
+                pairs_loaded = [(int(a), int(b)) for a, b in pa_z]
+        if pairs_loaded is not None:
+            mesh.pairs = pairs_loaded
         else:
             mesh.pairs = _resnap_dungeon_links(mesh, map_links, map_doors)
+            _save_dungeon_pairs_sidecar(cache_path, map_id, map_links, mesh.pairs)
+        mesh._cache_path = cache_path
         return mesh
 
 
@@ -2523,6 +2866,7 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
     baked_layer = (abd.read_json(nb / "blocks" / map_id / "meta.json").get("mapStudioLayers") or {}).get(map_id)
     mesh.map_layer = baked_layer
     mesh.block = block = abd.bk.Block(map_id, root=nb)
+    _planner_checkpoint()
     block.is_block3 = bool((block.B.get("schema") == "ernav-block-3"))
     block._rev_n0 = block.n
     block._rev_tris = None
@@ -2534,6 +2878,7 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
     raw_adj = np.asarray(block.B.get("adjacency") or (), dtype=np.int32).reshape(-1, 2)
     both_adj = np.vstack((raw_adj, raw_adj[:, ::-1])) if len(raw_adj) else np.empty((0, 2), dtype=np.int32)
     diag_adj = abd._diagonal_corner_arcs(block)
+    _planner_checkpoint()
     walk_adj = np.vstack((both_adj, diag_adj)) if len(diag_adj) else both_adj
     is_torrent_dungeon = map_id in ("m12_02_00_00", "m12_03_00_00", "m12_05_00_00")
     max_ju = 3.10 if is_torrent_dungeon else 1.80
@@ -2551,8 +2896,10 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
     ]
     a = np.asarray([lg[1] for lg in ledges], dtype=np.int32)
     to = block.resolve_many(np.asarray([lg[5:8] for lg in ledges]), r=0.55, up=0.9, down=0.9, prefer_big=False) if ledges else a
+    _planner_checkpoint()
     valid = (to >= 0) & (a != to)
     dw_a, dw_b, dw_anc, dw_drop, dw_kinds = abd._native_doorway_bridges(map_id, block, mesh.offset, walk_adj, all_doors=map_doors)
+    _planner_checkpoint()
     # Connect native MSB Spirit-Spring cylinders inside Torrent-ridable underground maps (e.g. m12_02_00_00 Siofra River)
     if is_torrent_dungeon and (_GUIDES_DIR / "spiritspring-sources.json").is_file():
         try:
@@ -2646,7 +2993,11 @@ def _get_dungeon_mesh(map_id):
             mesh = _load_dungeon_npz(usable_path, map_id, map_links, map_doors, nb, abd, exact_match=is_exact)
             if mesh is not None and not is_exact and expected_cpath is not None and not expected_cpath.is_file():
                 _save_dungeon_npz(expected_cpath, mesh)
-        except Exception:
+        except MemoryError:
+            raise
+        except Exception as _ex_npz:
+            if _ex_npz.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                raise
             mesh = None
     if mesh is None:
         _prev_stage = ""
@@ -2669,14 +3020,95 @@ def _get_dungeon_mesh(map_id):
                 )
                 mesh.block.is_block3 = False
             if expected_cpath is not None:
+                mesh._cache_path = expected_cpath
                 _save_dungeon_npz(expected_cpath, mesh)
         finally:
             if _pj is not None:
                 _pj.set_stage(_prev_stage)
     _CACHE[ck_d] = mesh
-    while len(_CACHE) > _MAX_CACHED_DUNGEONS:
-        _CACHE.popitem(last=False)
+    _evict_dungeon_cache(protect_map=map_id)
     return mesh
+
+
+def prefetch_map(map_id: str, *, current_map: str | None = None) -> dict:
+    """Low-priority, checkpoint-preemptible background warmup for an upcoming map with strict LRU memory cap."""
+    t0 = time.monotonic()
+    mid = str(map_id or "").strip()
+    if not mid:
+        return {"map": mid, "status": "skipped", "reason": "empty_map"}
+    _planner_checkpoint()
+    if mid.startswith(("m60_", "m61_")):
+        tw = "m61" if mid.startswith("m61_") else "m60"
+        st = _load_overworld_static(tw)
+        if st is None:
+            return {"map": mid, "status": "skipped", "reason": "ow_unavailable"}
+        parts = mid[1:].split("_")
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            _, tx_i, tz_i, lv_i = map(int, parts)
+            lv_i = (lv_i & 15) if lv_i >= 16 else lv_i
+            if lv_i == 0:
+                bid = f"t{tx_i}_{tz_i}"
+                cache_ow = _OW_M61_BLOCK_CACHE if tw == "m61" else _OW_BLOCK_CACHE
+                id_to_bi = st.get("id_to_bi", {})
+                already = bid in cache_ow
+                warmed = []
+                # R213 (Ticket 20261206-163305-6ff27eb5): warm target tile plus its immediate 3x3 ring
+                # (center-first, checkpoint-preemptible) so multi-tile castle seams (e.g. Caria Manor
+                # t34_49/t35_49/t34_50/t35_50/t34_51) never miss immediately on pad=1 queries.
+                for dx_pf in (0, -1, 1):
+                    for dz_pf in (0, -1, 1):
+                        nbid = f"t{tx_i + dx_pf}_{tz_i + dz_pf}"
+                        if nbid not in id_to_bi:
+                            continue
+                        _planner_checkpoint()
+                        was_cached = nbid in cache_ow
+                        _get_ow_block(nbid, st)
+                        if not was_cached and nbid in cache_ow:
+                            warmed.append(nbid)
+                return {
+                    "map": mid,
+                    "tile": bid,
+                    "warmedTiles": warmed,
+                    "cachedOwBlocks": len(cache_ow),
+                    "status": "already_cached" if (already and not warmed) else "prefetched",
+                    "elapsedSeconds": round(time.monotonic() - t0, 3),
+                }
+        return {"map": mid, "status": "prefetched", "elapsedSeconds": round(time.monotonic() - t0, 3)}
+    strict_d = _is_dev_strict()
+    ck_d = (mid, strict_d)
+    if ck_d in _CACHE:
+        _CACHE.move_to_end(ck_d)
+        return {
+            "map": mid,
+            "status": "already_cached",
+            "cachedDungeons": len(_CACHE),
+            "cachedBytes": sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()),
+            "elapsedSeconds": round(time.monotonic() - t0, 3),
+        }
+    if mid not in available_maps():
+        return {"map": mid, "status": "skipped", "reason": "map_unavailable"}
+    # Evict old unprotected entries before loading a new mega-dungeon to prevent peak-RAM spikes
+    _evict_dungeon_cache(protect_map=current_map, max_entries=max(0, _MAX_CACHED_DUNGEONS - 1), max_bytes=_MAX_CACHED_DUNGEON_BYTES // 2, min_keep=0)
+    _planner_checkpoint()
+    mesh = _get_dungeon_mesh(mid)
+    if mesh is not None:
+        _planner_checkpoint()
+        try:
+            import ernav_stages as _est_pf
+            _est_pf._get_mesh_base_cache(mesh)
+        except MemoryError:
+            raise
+        except Exception as _ex:
+            if _ex.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                raise
+    _evict_dungeon_cache(protect_map=current_map)
+    return {
+        "map": mid,
+        "status": "prefetched" if mesh is not None else "skipped",
+        "cachedDungeons": len(_CACHE),
+        "cachedBytes": sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()),
+        "elapsedSeconds": round(time.monotonic() - t0, 3),
+    }
 
 
 class _CombinedDungeonBlock:
@@ -3129,7 +3561,7 @@ def _crosses_any_closed_door(points, req, world, *, actions=(), extra_worlds=())
             if d.get("state") == "open" or d.get("arenaFaces") is not None:
                 continue
             dp = d["position"]
-            rad_d = float(d.get("halfWidth", 2.0)) + float(d.get("height", 4.0)) + float(d.get("halfDepth", 0.25)) + 0.5
+            rad_d = float(d.get("halfWidth", 2.0)) + max(float(d.get("height", 4.0)), abs(float(d.get("minYOffset", -0.5)))) + float(d.get("halfDepth", 0.25)) + 0.5
             near_door_boxes.append((
                 dp[0] - rad_d, dp[0] + rad_d,
                 dp[1] - rad_d, dp[1] + rad_d,
@@ -4328,6 +4760,86 @@ def _ow_points_have_floor(blk, sx, sy, sz, tol=0.85):
     return ok
 
 
+def _ow_upward_jump_ceiling_ok(blk, ax, ay, az, bx, by, bz, headroom):
+    """Vectorized ceiling-headroom gate for upward overworld jumps (Ticket 20261206-142318-499fe588).
+    Rejects upward jumps whose takeoff span (ax, ay, az) sits under a solid ceiling lower than
+    (by + headroom) unless the horizontal midpoint at takeoff elevation is clearly open sky
+    (ceil >= by + headroom, e.g., jumping horizontally out from under a doorway lintel).
+    """
+    n = len(ax)
+    if n == 0 or blk.bw <= 0 or blk.bh <= 0 or getattr(blk, "_ceil_omitted", False):
+        return np.ones(n, dtype=bool)
+    cc = getattr(blk, "cells_ceil", None)
+    if cc is None:
+        cells = getattr(blk, "cells", None)
+        if cells is not None and getattr(cells, "dtype", None) is not None and cells.dtype.names and "ceil" in cells.dtype.names:
+            cc = cells["ceil"]
+    if cc is None:
+        return np.ones(n, dtype=bool)
+    cf = blk.cells_floor if hasattr(blk, "cells_floor") else blk.cells["floor"]
+
+    def _span_ceil(px, py, pz, y_tol):
+        m = len(px)
+        found = np.zeros(m, dtype=bool)
+        ceil_out = np.full(m, np.inf, dtype=np.float64)
+        best_dy = np.full(m, np.inf, dtype=np.float64)
+        cx_i = np.floor((px - blk.ox) / blk.cs).astype(np.int32)
+        cz_i = np.floor((pz - blk.oz) / blk.cs).astype(np.int32)
+        inb = (cx_i >= 0) & (cx_i < blk.bw) & (cz_i >= 0) & (cz_i < blk.bh)
+        idx = np.flatnonzero(inb)
+        if not len(idx):
+            return found, ceil_out, inb
+        c = cz_i[idx] * blk.bw + cx_i[idx]
+        k0 = blk.first[c]
+        cnt = blk.first[c + 1] - k0
+        max_layers = int(cnt.max()) if len(cnt) else 0
+        py_i = py[idx]
+        f_sub = np.zeros(len(idx), dtype=bool)
+        c_sub = np.full(len(idx), np.inf, dtype=np.float64)
+        d_sub = np.full(len(idx), np.inf, dtype=np.float64)
+        for step in range(max_layers):
+            rem = cnt > step
+            if not np.any(rem):
+                break
+            ir = np.flatnonzero(rem)
+            ks = k0[ir] + step
+            dy = np.abs(cf[ks] - py_i[ir])
+            better = (dy <= y_tol) & (dy < d_sub[ir])
+            if np.any(better):
+                ib = ir[better]
+                kb = ks[better]
+                f_sub[ib] = True
+                d_sub[ib] = dy[better]
+                c_sub[ib] = cc[kb]
+        found[idx] = f_sub
+        ceil_out[idx] = c_sub
+        return found, ceil_out, inb
+
+    ax64 = np.asarray(ax, dtype=np.float64)
+    ay64 = np.asarray(ay, dtype=np.float64)
+    az64 = np.asarray(az, dtype=np.float64)
+    bx64 = np.asarray(bx, dtype=np.float64)
+    by64 = np.asarray(by, dtype=np.float64)
+    bz64 = np.asarray(bz, dtype=np.float64)
+    hr = np.asarray(headroom, dtype=np.float64)
+    need_ceil = by64 + hr
+
+    found_a, ceil_a, _ = _span_ceil(ax64, ay64, az64, 0.85)
+    low_a = found_a & np.isfinite(ceil_a) & (ceil_a > ay64 + 0.25) & (ceil_a < 1e6) & (ceil_a < need_ceil)
+    ok = np.ones(n, dtype=bool)
+    sus = np.flatnonzero(low_a)
+    if not len(sus):
+        return ok
+    mx = 0.5 * (ax64[sus] + bx64[sus])
+    mz = 0.5 * (az64[sus] + bz64[sus])
+    found_m, ceil_m, inb_m = _span_ceil(mx, ay64[sus], mz, 1.25)
+    # Allow only when midpoint is inside this block and has a clear span at takeoff height with open headroom >= need_ceil.
+    # If midpoint has low ceiling or no floor span (inside ceiling/wall slab), block the jump.
+    mid_clear = inb_m & found_m & (ceil_m >= need_ceil[sus])
+    ok[sus[~mid_clear]] = False
+    return ok
+
+
 def _get_blk_rect(blk):
     r = blk.B.get("_rect")
     if r is None:
@@ -4652,7 +5164,13 @@ def plan_ernav_overworld(
         def _plan_with_half_width(half_w: int):
             nonlocal lo_x, hi_x, lo_z, hi_z
             _planner_checkpoint()
-            if tile_span > 4:
+            if half_w == 0 and tile_span <= 1:
+                margin_m = 48.0
+                lo_x = int(math.floor((min(a_er[0], b_er[0]) - margin_m) / 256.0))
+                hi_x = int(math.floor((max(a_er[0], b_er[0]) + margin_m) / 256.0))
+                lo_z = int(math.floor((min(a_er[2], b_er[2]) - margin_m) / 256.0))
+                hi_z = int(math.floor((max(a_er[2], b_er[2]) + margin_m) / 256.0))
+            elif tile_span > 4:
                 lo_x, hi_x = min(tx0, tx1) - half_w, max(tx0, tx1) + half_w
                 lo_z, hi_z = min(tz0, tz1) - half_w, max(tz0, tz1) + half_w
             else:
@@ -5976,6 +6494,7 @@ def plan_ernav_overworld(
             mounted_both_codes = [i for i, t in enumerate(types) if t == "torrent_jump"]
             mounted_from_codes = [i for i, t in enumerate(types) if t in ("torrent_drop", "torrent_spring_drop") or br.RS_KIND.get(t) in ("mount_jump", "spring")]
             no_ride_upward_codes = [i for i, t in enumerate(types) if t in ("jump_up", "jump_gap", "native_jump", "field_jump", "y_jump", "y_step_jump")]
+            upward_ceil_codes = [i for i, t in enumerate(types) if t in ("torrent_jump", "jump_up", "jump_gap", "native_jump")]
             policy = req.get("policy") or {}
             max_drop = policy.get("maxAutomaticDrop")
             has_max_drop = isinstance(max_drop, (int, float)) and math.isfinite(max_drop)
@@ -6021,6 +6540,9 @@ def plan_ernav_overworld(
             dr_ty_mask = np.zeros(n_ty_lut, dtype=bool)
             if non_walk_non_spring_codes:
                 dr_ty_mask[non_walk_non_spring_codes] = True
+            uc_ty_mask = np.zeros(n_ty_lut, dtype=bool)
+            if upward_ceil_codes:
+                uc_ty_mask[upward_ceil_codes] = True
 
             all_b3 = bool(loaded) and all(_is_block3(blk) for blk, _ in loaded)
             if shards is not None:
@@ -6071,6 +6593,17 @@ def plan_ernav_overworld(
                         ordinary = is_cand_s & ordinary_drop_type[ty_s]
                         keep_s &= ~ordinary | _ordinary_drop_allowed(sh["dz"][m_s], clr[tn_s])
                     _filter_torrent_jumps(keep_s, mb_ty_mask[ty_s], sh, np.flatnonzero(m_s), tn_s, clr, st["torrent_jump_limits"], is_candidate=(st_s == cand_ow_code) if cand_ow_code >= 0 else None)
+                    if upward_ceil_codes:
+                        uc_rows_s = np.flatnonzero(keep_s & uc_ty_mask[ty_s] & (sh["dz"][m_s] > 0.35))
+                        if len(uc_rows_s):
+                            uc_idx_s = np.flatnonzero(m_s)[uc_rows_s]
+                            uc_hr_s = np.where(mb_ty_mask[ty_s[uc_rows_s]], 0.55, 0.35)
+                            keep_s[uc_rows_s] &= _ow_upward_jump_ceiling_ok(
+                                blk_src_s,
+                                sh["ax"][uc_idx_s], sh["ay"][uc_idx_s], sh["az"][uc_idx_s],
+                                sh["bx"][uc_idx_s], sh["by"][uc_idx_s], sh["bz"][uc_idx_s],
+                                uc_hr_s,
+                            )
                     if disallowed_ty_mask is not None:
                         keep_s &= ~disallowed_ty_mask[ty_s]
                     if mounted_both_codes:
@@ -6175,6 +6708,19 @@ def plan_ernav_overworld(
                     ordinary = is_cand_l & ordinary_drop_type[ty]
                     keep &= ~ordinary | _ordinary_drop_allowed(L["dz"][sub_idx], clr[tn])
                 _filter_torrent_jumps(keep, mb_ty_mask[ty], L, sub_idx, tn, clr, st["torrent_jump_limits"], is_candidate=(st_arr == cand_ow_code) if cand_ow_code >= 0 else None)
+                if upward_ceil_codes:
+                    uc_rows_l = np.flatnonzero(keep & uc_ty_mask[ty] & (L["dz"][sub_idx] > 0.35))
+                    if len(uc_rows_l):
+                        for ti_uc in np.unique(fb_loc_l[uc_rows_l]):
+                            sub_u = uc_rows_l[fb_loc_l[uc_rows_l] == ti_uc]
+                            idx_u = sub_idx[sub_u]
+                            hr_u = np.where(mb_ty_mask[ty[sub_u]], 0.55, 0.35)
+                            keep[sub_u] &= _ow_upward_jump_ceiling_ok(
+                                loaded[int(ti_uc)][0],
+                                L["ax"][idx_u], L["ay"][idx_u], L["az"][idx_u],
+                                L["bx"][idx_u], L["by"][idx_u], L["bz"][idx_u],
+                                hr_u,
+                            )
                 if disallowed_ty_mask is not None:
                     keep &= ~disallowed_ty_mask[ty]
                 keep &= cok[cond_arr]
@@ -6343,7 +6889,12 @@ def plan_ernav_overworld(
                         (_ax_mod < 1.5) | (_ax_mod > 254.5) | (_az_mod < 1.5) | (_az_mod > 254.5)
                         | (_bx_mod < 1.5) | (_bx_mod > 254.5) | (_bz_mod < 1.5) | (_bz_mod > 254.5)
                     )
-                    nw_short = nw_cand0[(~has_via_nw) & (~_near_tile_seam) & (dh_nw0 >= 0.20) & (dh_nw0 < 2.2) & (np.abs(by_k[nw_cand0] - ay_k[nw_cand0]) <= 0.9)]
+                    dy_nw0 = np.abs(by_k[nw_cand0] - ay_k[nw_cand0])
+                    # R212 (Ticket 20261206-142318-499fe588): preserve genuine sloped cellar/ruin staircases
+                    # (|dy| >= 0.30m and slope >= 0.35) whose steps descend under an upper floor slab (ceil ~4m above),
+                    # while continuing to reject flat (|dy| < 0.30m or shallow) masonry wall/abutment clips (Ticket d7c9714f).
+                    _is_sloped_stair = (dy_nw0 >= 0.30) & (dy_nw0 >= 0.35 * dh_nw0)
+                    nw_short = nw_cand0[(~has_via_nw) & (~_near_tile_seam) & (~_is_sloped_stair) & (dh_nw0 >= 0.20) & (dh_nw0 < 2.2) & (dy_nw0 <= 0.9)]
                 else:
                     nw_cand = np.empty(0, dtype=np.int64)
                     nw_short = np.empty(0, dtype=np.int64)
@@ -8077,7 +8628,21 @@ def plan_ernav_overworld(
                 return None, len(sub_bids)
             return None, len(sub_bids)
 
-        out_res, n_tiles_used = _plan_with_half_width(2)
+        out_res = None
+        n_tiles_used = 0
+        straight_d = math.dist(start_w, target_w)
+        # R213 (Ticket 20261206-163305-6ff27eb5): fast tight-bbox pass (1-4 tiles) for short local
+        # overworld queries before loading the full 3x3 (9-tile) corridor; falls back if disconnected
+        # or if the local route looks detoured around a tile edge.
+        if tile_span <= 1 and straight_d <= 160.0 and not req.get("_collarProbe"):
+            fast_res, fast_tiles = _plan_with_half_width(0)
+            if fast_res is not None and fast_res.get("state") == "ready" and len(fast_res.get("points") or ()) >= 2:
+                fpts = fast_res["points"]
+                flen = sum(math.dist(fpts[i], fpts[i + 1]) for i in range(len(fpts) - 1))
+                if flen <= max(180.0, 3.0 * straight_d + 45.0):
+                    out_res, n_tiles_used = fast_res, fast_tiles
+        if out_res is None:
+            out_res, n_tiles_used = _plan_with_half_width(2)
         if (
             out_res is None
             and _LAST_FAIL_STATE != "endpoint_off_navmesh"
@@ -8189,6 +8754,139 @@ def _is_raw_pickup_off_native_mesh(tmap: str, target_loc) -> bool:
         return True
     except Exception:
         return True
+
+
+def _try_field_verified_fast_path(req, map_id, world, tmap, tw, start_w, target_w, engine_tag, reg_title, rules):
+    """<50ms fast-path for released, goal-bound fieldVerified links (Ticket 20261206-141213-04eafb55).
+    Avoids blocking on mega-dungeon cold load when start/target sit directly on a field-verified corridor,
+    while attaching a background _prefetchHint so off-corridor fallback is already warm if the player deviates.
+    """
+    gid = str(req.get("goalId") or "").strip()
+    if not gid or req.get("targetKind") == "exit" or req.get("blocked"):
+        return None
+    if world != tw and not _same_dungeon_frame(world, tw):
+        return None
+    fv_idx = rules.get("fv_fast_links_by_world_goal") or {}
+    cands = list(fv_idx.get((world, gid)) or ())
+    if tw != world:
+        cands.extend(fv_idx.get((tw, gid)) or ())
+    if not cands:
+        return None
+    t0 = time.monotonic()
+    open_flags = {str(f) for f in (req.get("openEntranceFlags") or ())}
+    no_torrent = _is_torrent_unavailable(req)
+    policy = req.get("policy") or {}
+    max_drop = policy.get("maxAutomaticDrop")
+    drop_cap = min(15.05, float(max_drop) + 0.05) if isinstance(max_drop, (int, float)) and math.isfinite(max_drop) else 15.05
+    allowed_tr = set(policy["allowedTransitions"]) if isinstance(policy.get("allowedTransitions"), list) else None
+    bounds = req.get("bounds")
+    if bounds is not None and (not _pt_in_bounds(start_w, bounds) or not _pt_in_bounds(target_w, bounds)):
+        return None
+    blocked_tr = req.get("blockedTransitions") or ()
+
+    def _is_blocked_tr(c):
+        for bt in blocked_tr:
+            if not isinstance(bt, dict):
+                continue
+            if bt.get("id") == c["id"] or bt.get("source") == c["id"]:
+                return True
+            bf, bt_p = bt.get("from"), bt.get("to")
+            if isinstance(bf, list) and len(bf) == 3 and isinstance(bt_p, list) and len(bt_p) == 3:
+                if math.dist(bf, c["from"]) <= 0.6 and math.dist(bt_p, c["to"]) <= 0.6:
+                    return True
+        return False
+
+    best = None
+    for c in cands:
+        if c["requiresFlags"] and not c["requiresFlags"].issubset(open_flags):
+            continue
+        if c["requiresTorrent"] and no_torrent:
+            continue
+        if c["max_seg_drop"] > drop_cap:
+            continue
+        if allowed_tr is not None and c["kind"] not in ("walk", "walk_gap", "field_walk") and c["kind"] not in allowed_tr:
+            continue
+        if _is_blocked_tr(c):
+            continue
+        d_start = math.dist(start_w, c["from"])
+        if d_start > 3.0 or abs(float(start_w[1]) - float(c["from"][1])) > 1.8:
+            continue
+        d_target = math.dist(target_w, c["to"])
+        if d_target > 6.0 or abs(float(target_w[1]) - float(c["to"][1])) > 1.5:
+            continue
+        if math.dist(start_w, target_w) < 2.5 and d_start > 1.5:
+            continue
+        pts = []
+        if d_start > 0.15:
+            pts.append([float(v) for v in start_w])
+        for p in c["pts_w"]:
+            if not pts or math.dist(pts[-1], p) > 0.01:
+                pts.append([float(v) for v in p])
+        if math.dist(pts[-1], target_w) > 0.05:
+            pts.append([float(v) for v in target_w])
+        if len(pts) < 2:
+            continue
+        poly_max_drop = max(max(0.0, float(pa[1]) - float(pb[1])) for pa, pb in zip(pts, pts[1:]))
+        if poly_max_drop > drop_cap:
+            continue
+        score = d_start + 0.5 * d_target
+        if best is None or score < best[0]:
+            best = (score, c, pts, d_target, poly_max_drop)
+
+    if best is None:
+        return None
+    _, c, pts, d_target, poly_max_drop = best
+    poly_len = sum(math.dist(pa, pb) for pa, pb in zip(pts, pts[1:]))
+    action = {
+        "id": c["id"],
+        "kind": c["kind"],
+        "from": [float(v) for v in c["from"]],
+        "to": [float(v) for v in c["to"]],
+        "source": c["id"],
+        "ruleId": "",
+        "nonRule": True,
+        "fieldVerified": True,
+    }
+    if c.get("instruction"):
+        action["instruction"] = c["instruction"]
+    if c.get("interaction"):
+        action["interaction"] = c["interaction"]
+    if c.get("difficulty"):
+        action["difficulty"] = c["difficulty"]
+    extra_worlds = (tw,) if (tw != world and _same_dungeon_frame(world, tw)) else ()
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    metrics = {
+        "graphCostMeters": round(poly_len, 3),
+        "polylineMeters": round(poly_len, 3),
+        "endError": 0.0,
+        "closedDoors": [],
+        "geometryWarnings": 0,
+        "fastPath": "field_verified",
+        "maxSegmentDrop": round(poly_max_drop, 3),
+    }
+    out = _finalize_ernav_route(
+        req,
+        world,
+        [float(v) for v in target_w],
+        pts,
+        [action],
+        engine_tag=engine_tag,
+        elapsed_ms=elapsed_ms,
+        metrics=metrics,
+        ernav_region=reg_title,
+        check_doors=True,
+        extra_worlds=extra_worlds,
+    )
+    if out is None:
+        return None
+    _record_route_geometry(out, "supplemented")
+    out["fastPath"] = "field_verified"
+    out["fastPathLinkId"] = c["id"]
+    if c.get("instruction"):
+        out["operation"] = c["instruction"]
+    if not world.startswith(("m60_", "m61_")) and (world, _is_dev_strict()) not in _CACHE:
+        out["_prefetchHint"] = {"map": world, "currentMap": world}
+    return out
 
 
 def plan_ernav_primary(req, *, mode="primary"):
@@ -8325,6 +9023,11 @@ def plan_ernav_primary(req, *, mode="primary"):
                                 "ernavAuthoritative": True,
                                 "ernav": dict(ernav_meta),
                             }
+
+    if mode == "primary":
+        fv_fast = _try_field_verified_fast_path(req, map_id, world, tmap, tw, start_w, target_w, tag, reg_title, rules)
+        if fv_fast is not None:
+            return fv_fast
 
     def _core_plan(sub_req, *, preview_open_door_ids=None, preview_door_flags=None, preview_moving_link_ids=None):
         global _LAST_FAIL_STATE
@@ -8673,10 +9376,29 @@ def compute_dungeon_clearance_edge_cost(
                                 ok0 = (block.cells["poly"][k0] >= 0) & (np.abs(block.cells["floor"][k0] - cy_arr[t_i]) <= 1.05)
                                 ok1 = (block.cells["poly"][k1] >= 0) & (np.abs(block.cells["floor"][k1] - cy_arr[t_i]) <= 1.05)
                                 flanks[t_i[~(ok0 | ok1)]] += 1
-                            for m_pos in np.flatnonzero(~single & ~two):
-                                idx_k = int(in_i[ne_pos[m_pos]])
-                                if not _cell_has_walkable_poly(block, int(gx[idx_k]), int(gz[idx_k]), float(cy_arr[idx_k]), 1.05):
-                                    flanks[idx_k] += 1
+                            multi_pos = np.flatnonzero(~single & ~two)
+                            if len(multi_pos):
+                                m_i = in_i[ne_pos[multi_pos]]
+                                f0_m = f0_ne[multi_pos]
+                                cnt_m = f1_ne[multi_pos] - f0_m
+                                max_dm = int(cnt_m.max())
+                                found_m = np.zeros(len(m_i), dtype=bool)
+                                cy_m = cy_arr[m_i]
+                                poly_c = block.cells["poly"]
+                                flr_c = block.cells["floor"]
+                                act_m = np.arange(len(m_i), dtype=np.int64)
+                                for d_m in range(max_dm):
+                                    if not len(act_m):
+                                        break
+                                    if d_m > 0:
+                                        act_m = act_m[(cnt_m[act_m] > d_m) & (~found_m[act_m])]
+                                        if not len(act_m):
+                                            break
+                                    km = f0_m[act_m] + d_m
+                                    hit_m = (poly_c[km] >= 0) & (np.abs(flr_c[km] - cy_m[act_m]) <= 1.05)
+                                    if np.any(hit_m):
+                                        found_m[act_m[hit_m]] = True
+                                flanks[m_i[~found_m]] += 1
             hit_c = flanks >= 1
             if np.any(hit_c):
                 out[corner_idx[hit_c]] += 48.0 * flanks[hit_c]

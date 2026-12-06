@@ -575,8 +575,8 @@ def _normalize_rel_path(rel: str) -> str:
     return norm
 
 
-def load_baseline_manifest(spec: str | Path, publish_dir: Path) -> tuple[str, dict[str, str]]:
-    """Load a baseline release-meta.json sha256 inventory from a version tag, .json, .7z, .zip, or directory."""
+def _load_baseline_doc(spec: str | Path, publish_dir: Path) -> tuple[str, dict]:
+    """Load a baseline release-meta.json document from a version tag, .json, .7z, .zip, or directory."""
     raw = str(spec).strip()
     if not raw:
         raise ValueError("Empty --update-from baseline specification")
@@ -591,6 +591,7 @@ def load_baseline_manifest(spec: str | Path, publish_dir: Path) -> tuple[str, di
             publish_dir / f"WitcherGuide-{ver}.7z",
             publish_dir / "manifests" / f"release-meta-{ver}.json",
             publish_dir / f"release-meta-{ver}.json",
+            RELEASE_ROOT / "manifest" / "baselines" / f"{ver}-release-meta.json",
             publish_dir / f"WitcherGuide-EldenRing-PureGuide-{ver}.zip",
         ]
         found = next((c for c in candidates if c.is_file()), None)
@@ -640,7 +641,13 @@ def load_baseline_manifest(spec: str | Path, publish_dir: Path) -> tuple[str, di
     raw_sha = doc.get("sha256")
     if not isinstance(raw_sha, dict) or not raw_sha:
         raise ValueError(f"Baseline manifest missing non-empty sha256 map: {p}")
-    norm_sha = {_normalize_rel_path(str(k)): str(v) for k, v in raw_sha.items()}
+    return label, doc
+
+
+def load_baseline_manifest(spec: str | Path, publish_dir: Path) -> tuple[str, dict[str, str]]:
+    """Load a baseline release-meta.json sha256 inventory from a version tag, .json, .7z, .zip, or directory."""
+    label, doc = _load_baseline_doc(spec, publish_dir)
+    norm_sha = {_normalize_rel_path(str(k)): str(v) for k, v in doc["sha256"].items()}
     return label, norm_sha
 
 
@@ -682,7 +689,7 @@ def render_update_cleanup_ps1(version: str, removed_files: list[str]) -> str:
         f"# WitcherGuide Cumulative Update Cleanup ({version})\n"
         "# Removes obsolete files superseded by this update. Never touches runtime/ or user-config.json.\n"
         "$ErrorActionPreference = 'Stop'\n"
-        "$Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path))\n"
+        "$Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path)).TrimEnd('\\', '/')\n"
         f"$RemovedFiles = {arr_body}\n"
         "$Removed = 0\n"
         "foreach ($Rel in $RemovedFiles) {\n"
@@ -709,6 +716,270 @@ def render_update_cleanup_ps1(version: str, removed_files: list[str]) -> str:
     )
 
 
+def render_apply_update_bat() -> str:
+    """Render Option A double-click batch launcher for Apply-Update.ps1 (plain text, zero unsigned exe)."""
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "chcp 65001 >nul\r\n"
+        "powershell -NoProfile -STA -ExecutionPolicy Bypass -File \"%~dp0Apply-Update.ps1\" %*\r\n"
+        "set EXITCODE=%ERRORLEVEL%\r\n"
+        "if not \"%EXITCODE%\"==\"0\" (\r\n"
+        "  echo.\r\n"
+        "  echo [WitcherGuide] Update did not complete (exit code %EXITCODE%). Press any key to close...\r\n"
+        "  pause >nul\r\n"
+        ")\r\n"
+        "exit /b %EXITCODE%\r\n"
+    )
+
+
+def render_apply_update_ps1(version: str) -> str:
+    """Render Option A plaintext Apply-Update.ps1 per docs/qa-public-alpha-policy.md §4.
+
+    Enforces all four mandatory checks:
+      1. Target directory is a valid WitcherGuide portable install and base version is in supported range.
+      2. eldenring.exe and GuideTestHud.exe are closed.
+      3. Preserves runtime/ and user-config.json while applying payload files and removing obsolete files.
+      4. Verifies SHA-256 of every updated file and reports old -> new version.
+    """
+    return (
+        f"# WitcherGuide Cumulative Update Applier ({version}) - Option A Plaintext Script\n"
+        "# Validates install folder & base version, checks running processes, preserves runtime/ & user-config.json,\n"
+        "# cleans obsolete files, and verifies SHA-256 checksums.\n"
+        "param(\n"
+        "    [string]$TargetDir = '',\n"
+        "    [switch]$NonInteractive,\n"
+        "    [string[]]$SimulatedRunningProcesses = $null\n"
+        ")\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$ScriptDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path)).TrimEnd('\\', '/')\n"
+        "$ManifestPath = Join-Path $ScriptDir 'update-manifest.json'\n"
+        "\n"
+        "function Show-Alert([string]$Zh, [string]$En, [switch]$IsError) {\n"
+        "    $Msg = \"$Zh`n`n$En\"\n"
+        "    if ($IsError) { [Console]::Error.WriteLine($Msg) } else { Write-Host $Msg }\n"
+        "    if (-not $NonInteractive) {\n"
+        "        try {\n"
+        "            Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue\n"
+        "            $Icon = if ($IsError) { [System.Windows.MessageBoxImage]::Error } else { [System.Windows.MessageBoxImage]::Information }\n"
+        "            [System.Windows.MessageBox]::Show($Msg, 'WitcherGuide Updater', [System.Windows.MessageBoxButton]::OK, $Icon) | Out-Null\n"
+        "        } catch {}\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "function Assert-SafeRelPath([string]$Rel) {\n"
+        "    if ([string]::IsNullOrWhiteSpace($Rel)) { throw 'Empty relative path in update-manifest.json' }\n"
+        "    $Norm = $Rel.Replace('\\', '/')\n"
+        "    if ($Norm.StartsWith('/') -or $Norm -match '^[A-Za-z]:' -or ($Norm -split '/') -contains '..') {\n"
+        "        throw \"Refusing unsafe path: $Rel\"\n"
+        "    }\n"
+        "    $Low = $Norm.ToLowerInvariant()\n"
+        "    if ($Low -eq 'user-config.json' -or $Low -eq 'runtime' -or $Low.StartsWith('runtime/')) {\n"
+        "        throw \"Refusing protected user/runtime path: $Rel\"\n"
+        "    }\n"
+        "    return $Norm\n"
+        "}\n"
+        "\n"
+        "function Test-WitcherGuideDir([string]$Dir) {\n"
+        "    if ([string]::IsNullOrWhiteSpace($Dir) -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }\n"
+        "    $HasMeta = Test-Path -LiteralPath (Join-Path $Dir 'release-meta.json') -PathType Leaf\n"
+        "    $HasMarker = (Test-Path -LiteralPath (Join-Path $Dir 'WitcherGuide.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $Dir 'app') -PathType Container)\n"
+        "    return ($HasMeta -and $HasMarker)\n"
+        "}\n"
+        "\n"
+        "if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {\n"
+        "    Show-Alert '缺少 update-manifest.json，请先完整解压升级包后再运行 Apply-Update.bat。' 'Missing update-manifest.json. Extract the entire update ZIP before running Apply-Update.bat.' -IsError\n"
+        "    exit 2\n"
+        "}\n"
+        "$Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+        "$TargetVersion = [string]$Manifest.targetVersion\n"
+        "\n"
+        "# 1. Resolve target WitcherGuide portable directory\n"
+        "if ([string]::IsNullOrWhiteSpace($TargetDir)) {\n"
+        "    if (Test-WitcherGuideDir $ScriptDir) {\n"
+        "        $TargetDir = $ScriptDir\n"
+        "    } else {\n"
+        "        $Parent = Split-Path -Parent $ScriptDir\n"
+        "        if (Test-WitcherGuideDir $Parent) {\n"
+        "            $TargetDir = $Parent\n"
+        "        } elseif (Test-WitcherGuideDir (Join-Path $Parent 'WitcherGuide')) {\n"
+        "            $TargetDir = Join-Path $Parent 'WitcherGuide'\n"
+        "        } elseif (-not $NonInteractive) {\n"
+        "            try {\n"
+        "                Add-Type -AssemblyName System.Windows.Forms\n"
+        "                $Dlg = New-Object System.Windows.Forms.FolderBrowserDialog\n"
+        "                $Dlg.Description = '选择现有的 WitcherGuide 便携版目录 / Select your existing WitcherGuide folder'\n"
+        "                if ($Dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+        "                    $TargetDir = $Dlg.SelectedPath\n"
+        "                }\n"
+        "            } catch {}\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "if (-not (Test-WitcherGuideDir $TargetDir)) {\n"
+        "    Show-Alert \"目标目录不是有效的 WitcherGuide 便携版安装目录（缺少 release-meta.json 或核心程序）：$TargetDir\" \"Target folder is not a valid WitcherGuide portable directory (missing release-meta.json or app files): $TargetDir\" -IsError\n"
+        "    exit 3\n"
+        "}\n"
+        "$TargetRoot = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\\', '/')\n"
+        "$InPlace = [string]::Equals($ScriptDir, $TargetRoot, [System.StringComparison]::OrdinalIgnoreCase)\n"
+        "\n"
+        "# 2. Validate base version range in target release-meta.json\n"
+        "$TargetMetaPath = Join-Path $TargetRoot 'release-meta.json'\n"
+        "$TargetMeta = Get-Content -LiteralPath $TargetMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+        "$OldVersionLabel = 'unknown'\n"
+        "$BaseMatched = $false\n"
+        "$CurVerProp = if ($TargetMeta.PSObject.Properties['version']) { [string]$TargetMeta.version } else { '' }\n"
+        "$CurPortProp = if ($TargetMeta.PSObject.Properties['portableContentRelease']) { [string]$TargetMeta.portableContentRelease } else { '' }\n"
+        "$CurGuideProp = if ($TargetMeta.PSObject.Properties['guideRelease']) { [string]$TargetMeta.guideRelease } else { '' }\n"
+        "$CurUpSha = if ($TargetMeta.PSObject.Properties['upstreamContentManifestSha']) { [string]$TargetMeta.upstreamContentManifestSha } else { '' }\n"
+        "$CurPackSha = if ($TargetMeta.PSObject.Properties['packagerSha']) { [string]$TargetMeta.packagerSha } else { '' }\n"
+        "if ($CurVerProp -and $CurVerProp -eq $TargetVersion) { $BaseMatched = $true; $OldVersionLabel = $CurVerProp }\n"
+        "elseif ($Manifest.targetPortableContentRelease -and $CurPortProp -and $CurPortProp -eq [string]$Manifest.targetPortableContentRelease) { $BaseMatched = $true; $OldVersionLabel = $TargetVersion }\n"
+        "if (-not $BaseMatched -and $Manifest.baselineIdentities) {\n"
+        "    foreach ($bi in $Manifest.baselineIdentities) {\n"
+        "        $bLabel = [string]$bi.label\n"
+        "        if ($CurVerProp -and $bLabel -and $CurVerProp -eq $bLabel) { $BaseMatched = $true; $OldVersionLabel = $bLabel; break }\n"
+        "        if ($bi.version -and $CurVerProp -and $CurVerProp -eq [string]$bi.version) { $BaseMatched = $true; $OldVersionLabel = $bLabel; break }\n"
+        "        if ($bi.portableContentRelease -and $CurPortProp -and $CurPortProp -eq [string]$bi.portableContentRelease) { $BaseMatched = $true; $OldVersionLabel = $bLabel; break }\n"
+        "        if ($bi.guideRelease -and $CurGuideProp -and $CurGuideProp -eq [string]$bi.guideRelease -and (-not $bi.packagerSha -or -not $CurPackSha -or $CurPackSha -eq [string]$bi.packagerSha)) { $BaseMatched = $true; $OldVersionLabel = $bLabel; break }\n"
+        "        if ($bi.upstreamContentManifestSha -and $CurUpSha -and $CurUpSha -eq [string]$bi.upstreamContentManifestSha -and (-not $bi.packagerSha -or -not $CurPackSha -or $CurPackSha -eq [string]$bi.packagerSha)) { $BaseMatched = $true; $OldVersionLabel = $bLabel; break }\n"
+        "    }\n"
+        "}\n"
+        "if (-not $BaseMatched -and $Manifest.compatibleBaselines -and $CurVerProp) {\n"
+        "    if ($Manifest.compatibleBaselines -contains $CurVerProp) { $BaseMatched = $true; $OldVersionLabel = $CurVerProp }\n"
+        "}\n"
+        "if (-not $BaseMatched) {\n"
+        "    $Allowed = ($Manifest.compatibleBaselines -join ', ')\n"
+        "    $Detected = if ($CurVerProp) { $CurVerProp } elseif ($CurPortProp) { $CurPortProp } elseif ($CurGuideProp) { $CurGuideProp } else { 'unknown' }\n"
+        "    Show-Alert \"当前目录底包版本（$Detected）不在本升级包支持范围（$Allowed）内，已拒绝覆盖以避免损坏安装。请下载完整包。\" \"Installed base version ($Detected) is outside this update's supported range ($Allowed). Refusing to overwrite. Please download the full archive.\" -IsError\n"
+        "    exit 4\n"
+        "}\n"
+        "\n"
+        "# 3. Check that eldenring.exe, GuideTestHud.exe, WitcherGuide.exe, and MemoryProbe.exe are closed\n"
+        "$BlockedProcs = @('eldenring', 'GuideTestHud', 'WitcherGuide', 'MemoryProbe')\n"
+        "$Running = @()\n"
+        "if ($null -ne $SimulatedRunningProcesses) {\n"
+        "    $Running = @($SimulatedRunningProcesses | Where-Object { $BlockedProcs -contains $_ })\n"
+        "} else {\n"
+        "    foreach ($pn in $BlockedProcs) {\n"
+        "        if (Get-Process -Name $pn -ErrorAction SilentlyContinue) { $Running += $pn }\n"
+        "    }\n"
+        "}\n"
+        "if ($Running.Count -gt 0) {\n"
+        "    $List = ($Running -join ', ')\n"
+        "    Show-Alert \"检测到以下程序仍在运行：$List。请先完全关闭《艾尔登法环》与女巫的指引相关程序后重试。\" \"Cannot update while running: $List. Please close ELDEN RING, WitcherGuide, GuideTestHud, and MemoryProbe first, then try again.\" -IsError\n"
+        "    exit 5\n"
+        "}\n"
+        "\n"
+        "function Get-Sha256Hex([string]$FilePath) {\n"
+        "    $Sha = [System.Security.Cryptography.SHA256]::Create()\n"
+        "    try {\n"
+        "        $Stream = [System.IO.File]::OpenRead($FilePath)\n"
+        "        try { return ([System.BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '').ToLowerInvariant()) }\n"
+        "        finally { $Stream.Dispose() }\n"
+        "    } finally { $Sha.Dispose() }\n"
+        "}\n"
+        "\n"
+        "$FileProps = @($Manifest.files.PSObject.Properties)\n"
+        "# 3b. Pre-verify extracted payload SHA-256 before mutating target install (prevents partial overwrite on corrupted ZIP)\n"
+        "if (-not $InPlace) {\n"
+        "    foreach ($prop in $FileProps) {\n"
+        "        $Rel = Assert-SafeRelPath $prop.Name\n"
+        "        $Expected = ([string]$prop.Value).ToLowerInvariant()\n"
+        "        $Src = [System.IO.Path]::GetFullPath((Join-Path $ScriptDir $Rel))\n"
+        "        if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) {\n"
+        "            Show-Alert \"升级包不完整：缺少文件 $Rel，请重新完整解压升级包。未修改原安装目录。\" \"Incomplete update package: missing $Rel. Re-extract the full ZIP. Existing installation was not modified.\" -IsError\n"
+        "            exit 6\n"
+        "        }\n"
+        "        $SrcActual = Get-Sha256Hex $Src\n"
+        "        if ($SrcActual -ne $Expected) {\n"
+        "            Show-Alert \"升级包文件损坏（SHA256 不匹配）：$Rel，已中止且未修改原安装目录。\" \"Update payload SHA256 mismatch for $Rel. Aborted before modifying existing installation.\" -IsError\n"
+        "            exit 6\n"
+        "        }\n"
+        "    }\n"
+        "    if ($Manifest.releaseMetaSha256) {\n"
+        "        $SrcMetaCheck = Join-Path $ScriptDir 'release-meta.json'\n"
+        "        if (-not (Test-Path -LiteralPath $SrcMetaCheck -PathType Leaf) -or (Get-Sha256Hex $SrcMetaCheck) -ne ([string]$Manifest.releaseMetaSha256).ToLowerInvariant()) {\n"
+        "            Show-Alert '升级包 release-meta.json 缺失或校验失败，已中止且未修改原安装目录。' 'Update payload release-meta.json missing or SHA256 mismatch. Aborted before modifying existing installation.' -IsError\n"
+        "            exit 6\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "# 4. Apply payload files (strictly skipping runtime/ and user-config.json)\n"
+        "$AppliedCount = 0\n"
+        "foreach ($prop in $FileProps) {\n"
+        "    $Rel = Assert-SafeRelPath $prop.Name\n"
+        "    $Dst = [System.IO.Path]::GetFullPath((Join-Path $TargetRoot $Rel))\n"
+        "    if (-not $Dst.StartsWith($TargetRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {\n"
+        "        throw \"Refusing path escaping install root: $Rel\"\n"
+        "    }\n"
+        "    if (-not $InPlace) {\n"
+        "        $Src = [System.IO.Path]::GetFullPath((Join-Path $ScriptDir $Rel))\n"
+        "        if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) {\n"
+        "            throw \"Missing update payload file: $Rel\"\n"
+        "        }\n"
+        "        $ParentDir = Split-Path -Parent $Dst\n"
+        "        if (-not (Test-Path -LiteralPath $ParentDir -PathType Container)) {\n"
+        "            New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null\n"
+        "        }\n"
+        "        Copy-Item -LiteralPath $Src -Destination $Dst -Force\n"
+        "    }\n"
+        "    $AppliedCount++\n"
+        "}\n"
+        "if (-not $InPlace) {\n"
+        "    $SrcMeta = Join-Path $ScriptDir 'release-meta.json'\n"
+        "    if (Test-Path -LiteralPath $SrcMeta -PathType Leaf) {\n"
+        "        Copy-Item -LiteralPath $SrcMeta -Destination $TargetMetaPath -Force\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "# 5. Remove obsolete files declared in update-manifest.json\n"
+        "$RemovedCount = 0\n"
+        "if ($Manifest.removedFiles) {\n"
+        "    foreach ($RawRel in $Manifest.removedFiles) {\n"
+        "        $Rel = Assert-SafeRelPath ([string]$RawRel)\n"
+        "        $Target = [System.IO.Path]::GetFullPath((Join-Path $TargetRoot $Rel))\n"
+        "        if (-not $Target.StartsWith($TargetRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {\n"
+        "            throw \"Refusing path escaping install root: $Rel\"\n"
+        "        }\n"
+        "        if (Test-Path -LiteralPath $Target -PathType Leaf) {\n"
+        "            Remove-Item -LiteralPath $Target -Force\n"
+        "            $RemovedCount++\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "# 6. Verify SHA-256 of every updated file + release-meta.json\n"
+        "$VerifiedCount = 0\n"
+        "foreach ($prop in $FileProps) {\n"
+        "    $Rel = Assert-SafeRelPath $prop.Name\n"
+        "    $Expected = ([string]$prop.Value).ToLowerInvariant()\n"
+        "    $Dst = [System.IO.Path]::GetFullPath((Join-Path $TargetRoot $Rel))\n"
+        "    if (-not (Test-Path -LiteralPath $Dst -PathType Leaf)) {\n"
+        "        Show-Alert \"校验失败：缺少更新后的文件 $Rel\" \"Verification failed: missing updated file $Rel\" -IsError\n"
+        "        exit 6\n"
+        "    }\n"
+        "    $Actual = Get-Sha256Hex $Dst\n"
+        "    if ($Actual -ne $Expected) {\n"
+        "        Show-Alert \"SHA256 校验失败：$Rel（预期 $Expected，实际 $Actual）\" \"SHA256 mismatch for $Rel (expected $Expected, got $Actual)\" -IsError\n"
+        "        exit 6\n"
+        "    }\n"
+        "    $VerifiedCount++\n"
+        "}\n"
+        "if ($Manifest.releaseMetaSha256) {\n"
+        "    $ActualMeta = Get-Sha256Hex $TargetMetaPath\n"
+        "    if ($ActualMeta -ne ([string]$Manifest.releaseMetaSha256).ToLowerInvariant()) {\n"
+        "        Show-Alert 'SHA256 校验失败：release-meta.json 校验不匹配。' 'SHA256 mismatch for release-meta.json.' -IsError\n"
+        "        exit 6\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "Show-Alert \"升级成功！$OldVersionLabel -> $TargetVersion（已更新并校验 $VerifiedCount 个文件，清理 $RemovedCount 个旧文件；已保留 runtime/ 与 user-config.json）。\" \"Update complete! $OldVersionLabel -> $TargetVersion ($VerifiedCount file(s) verified, $RemovedCount obsolete file(s) removed; runtime/ and user-config.json preserved).\"\n"
+        "exit 0\n"
+    )
+
+
 def build_cumulative_update_zip(
     dist_dir: Path,
     out_zip: Path,
@@ -718,7 +989,8 @@ def build_cumulative_update_zip(
 ) -> tuple[int, int, str]:
     """Build single cumulative update ZIP (WitcherGuide-Update-<version>.zip + .sha256) against 1+ baselines.
 
-    Excludes runtime/ and user-config.json, embeds update-manifest.json and Apply-Update-Cleanup.ps1,
+    Option A (docs/qa-public-alpha-policy.md §4): excludes runtime/ and user-config.json, embeds
+    update-manifest.json, plaintext Apply-Update.bat + Apply-Update.ps1 (plus Apply-Update-Cleanup.ps1),
     and verifies every written member's SHA-256 against dist/release-meta.json.
     """
     from portable_payload import raw_game_asset
@@ -726,7 +998,22 @@ def build_cumulative_update_zip(
     ver = validate_release_version(version)
     meta, _ = check_dist(dist_dir)
     index = {_normalize_rel_path(k): str(v) for k, v in meta["sha256"].items()}
-    baselines = [load_baseline_manifest(spec, publish_dir) for spec in baseline_specs]
+    baseline_docs = [_load_baseline_doc(spec, publish_dir) for spec in baseline_specs]
+    baselines = [
+        (label, {_normalize_rel_path(str(k)): str(v) for k, v in doc["sha256"].items()})
+        for label, doc in baseline_docs
+    ]
+    baseline_identities = [
+        {
+            "label": label,
+            "version": doc.get("version") or (label if VERSION_RE.fullmatch(label) else None),
+            "portableContentRelease": doc.get("portableContentRelease"),
+            "guideRelease": doc.get("guideRelease"),
+            "upstreamContentManifestSha": doc.get("upstreamContentManifestSha"),
+            "packagerSha": doc.get("packagerSha"),
+        }
+        for label, doc in baseline_docs
+    ]
     changed_files, removed_files = compute_cumulative_update_diff(index, baselines)
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -776,13 +1063,22 @@ def build_cumulative_update_zip(
                     raise ValueError(f"Payload changed after extraction: {rel}")
                 included_hashes[rel] = expected
 
-            archive.write(dist_dir / "release-meta.json", "release-meta.json", compress_type=zipfile.ZIP_DEFLATED)
+            release_meta_path = dist_dir / "release-meta.json"
+            release_meta_sha = sha256_file(release_meta_path)
+            archive.write(release_meta_path, "release-meta.json", compress_type=zipfile.ZIP_DEFLATED)
+            compatible_labels = [label for label, _ in baselines]
             update_manifest = {
-                "schemaVersion": 1,
+                "schemaVersion": 2,
+                "minBaseVersion": compatible_labels[0],
+                "compatibleBaselines": compatible_labels,
+                "baselines": compatible_labels,
+                "baselineIdentities": baseline_identities,
                 "targetVersion": ver,
+                "targetPortableContentRelease": meta.get("portableContentRelease"),
+                "targetGuideRelease": meta.get("guideRelease"),
                 "guideRelease": meta.get("guideRelease"),
                 "upstreamContentManifestSha": meta.get("upstreamContentManifestSha"),
-                "baselines": [label for label, _ in baselines],
+                "releaseMetaSha256": release_meta_sha,
                 "excludedPaths": ["runtime/", "user-config.json"],
                 "addedOrChangedCount": len(changed_files),
                 "removedCount": len(removed_files),
@@ -795,24 +1091,33 @@ def build_cumulative_update_zip(
                 compress_type=zipfile.ZIP_DEFLATED,
             )
             archive.writestr(
+                "Apply-Update.bat",
+                render_apply_update_bat(),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            archive.writestr(
+                "Apply-Update.ps1",
+                b"\xef\xbb\xbf" + render_apply_update_ps1(ver).encode("utf-8"),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            archive.writestr(
                 "Apply-Update-Cleanup.ps1",
                 render_update_cleanup_ps1(ver, removed_files),
                 compress_type=zipfile.ZIP_DEFLATED,
             )
             readme_txt = (
                 f"WitcherGuide Cumulative Update Package ({ver})\n"
-                f"Supported baselines: {', '.join(label for label, _ in baselines)}\n"
+                f"Supported baselines: {', '.join(compatible_labels)}\n"
                 f"Changed/added files: {len(changed_files)} | Obsolete files to clean: {len(removed_files)}\n\n"
                 "English:\n"
-                "1. Close WitcherGuide and ELDEN RING.\n"
-                "2. Extract this ZIP directly into your existing WitcherGuide folder and overwrite existing files.\n"
-                "   (Your user-config.json and runtime/ folder are NOT overwritten.)\n"
-                "3. If obsolete files are listed, right-click Apply-Update-Cleanup.ps1 -> Run with PowerShell.\n\n"
+                "1. Close WitcherGuide (GuideTestHud.exe) and ELDEN RING.\n"
+                "2. Extract this ZIP into a temporary folder and double-click Apply-Update.bat\n"
+                "   (it checks your WitcherGuide folder & base version, preserves runtime/ and user-config.json,\n"
+                "    removes obsolete files, and verifies SHA-256 checksums).\n\n"
                 "简体中文：\n"
-                "1. 先关闭女巫的指引与《艾尔登法环》。\n"
-                "2. 将本压缩包直接解压覆盖到现有的 WitcherGuide 安装目录。\n"
-                "   （本升级包不会覆盖 user-config.json 与 runtime/ 用户数据目录。）\n"
-                "3. 如有待清理旧文件，右键 Apply-Update-Cleanup.ps1 选择「使用 PowerShell 运行」即可完成清理。\n"
+                "1. 先关闭女巫的指引（GuideTestHud.exe）与《艾尔登法环》。\n"
+                "2. 将本升级包解压到任意临时文件夹，双击运行 Apply-Update.bat，按提示选择现有的 WitcherGuide 目录\n"
+                "   （脚本会自动校验安装目录与底包版本、保留 runtime/ 与 user-config.json、清理旧文件并校验 SHA-256）。\n"
             )
             archive.writestr("UPDATE-README.txt", readme_txt, compress_type=zipfile.ZIP_DEFLATED)
         os.replace(tmp_zip, out_zip)

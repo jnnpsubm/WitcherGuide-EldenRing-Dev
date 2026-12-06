@@ -11,9 +11,9 @@ using System.Text.Json;
 static class RenderGate {
  [DllImport("user32.dll")]static extern bool IsIconic(IntPtr hwnd);
  public static bool Minimized(IntPtr hwnd)=>hwnd!=IntPtr.Zero&&IsIconic(hwnd);
- public static (bool enabled,string reason) Decide(bool userEnabled,bool hideForMenu,bool fresh,bool annotationsFresh,bool minimized,bool hideForCombat,bool hasContent,int targetCount,bool hasRoute){
-  var enabled=userEnabled&&!hideForMenu&&(fresh||annotationsFresh)&&!minimized&&hasContent;
-  var reason=!userEnabled?"user_disabled":hideForMenu?"game_menu_or_cinematic":!fresh&&!annotationsFresh?"reader_snapshot_stale":minimized?"game_minimized":hideForCombat?"boss_encounter":targetCount==0?"no_active_target":!hasRoute?"waiting_for_route":"drawing_ready";
+ public static (bool enabled,string reason) Decide(bool userEnabled,bool hideForMenu,bool fresh,bool annotationsFresh,bool minimized,bool hideForCombat,bool hasContent,int targetCount,bool hasRoute,bool hideForRemoteWorld=false){
+  var enabled=userEnabled&&!hideForMenu&&!hideForRemoteWorld&&(fresh||annotationsFresh)&&!minimized&&hasContent;
+  var reason=!userEnabled?"user_disabled":hideForMenu?"game_menu_or_cinematic":hideForRemoteWorld?"remote_invasion_world":!fresh&&!annotationsFresh?"reader_snapshot_stale":minimized?"game_minimized":hideForCombat?"boss_encounter":targetCount==0?"no_active_target":!hasRoute?"waiting_for_route":"drawing_ready";
   return (enabled,reason);
  }
  static readonly string[] notDrawing={"disabled","no_producer","producer_stale","no_world","no_player","menu_or_loading","combat_hidden","no_renderer","invalid_draw_buffer","invalid_player","invalid_reference_pose","anchor_outside_area"};
@@ -35,6 +35,8 @@ static class RenderGate {
   if(Decide(true,false,true,false,true,false,true,1,true) is var z&&(z.enabled||z.reason!="game_minimized"))throw new Exception("Render gate: minimized must hide");
   if(Decide(false,false,true,false,false,false,true,1,true).reason!="user_disabled")throw new Exception("Render gate: user disabled");
   if(Decide(true,false,true,false,false,true,true,1,true).reason!="boss_encounter")throw new Exception("Render gate: combat reason");
+  if(Decide(true,false,true,false,false,false,true,1,true,hideForRemoteWorld:true) is var rw&&(rw.enabled||rw.reason!="remote_invasion_world"))throw new Exception("Render gate: remote invasion world must hide");
+  if(Decide(true,false,true,false,false,false,true,1,true,hideForRemoteWorld:false) is var lw&&(!lw.enabled||lw.reason!="drawing_ready"))throw new Exception("Render gate: returning from remote world must resume");
   var b=JsonDocument.Parse("{\"frames\":10,\"atMs\":100,\"state\":\"x\",\"pathDotCount\":0,\"routeArrowCount\":0}").RootElement;
   var a=JsonDocument.Parse("{\"frames\":40,\"atMs\":200,\"state\":\"x\",\"pathDotCount\":12,\"routeArrowCount\":1}").RootElement;
   var d=JsonDocument.Parse("{\"frames\":40,\"atMs\":200,\"state\":\"disabled\",\"pathDotCount\":0,\"routeArrowCount\":0}").RootElement;

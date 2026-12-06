@@ -162,5 +162,14 @@ static class NpcSummonSigns {
   var (doneBanner,isDone)=Banner("altus.windmill.530325",new[]{sign},doneShot.RootElement);
   if(!isDone||!doneBanner.StartsWith("✓ 已召唤协战NPC",StringComparison.Ordinal))
    throw new Exception("Summoned state banner mismatch: "+doneBanner);
+  // R213 Ticket 20261206-145609-076e436d: sellen-redwolf requires flag 1034509259 (EMEVD 90005780) and must never appear when unset/false
+  var sellen=new NpcSummonSign("sellen-redwolf",new[]{"liurnia.academy.14000850"},"魔法老师瑟濂","雾门外","m14_00_00_00",new[]{-104.5f,-62.7f,-97.2f},0,0,0,"1034509259","14000850","14002160");
+  var rwTarget=new WorldTarget("liurnia.academy.14000850","m14_00_00_00",new[]{-104.5f,-62.7f,-97.2f},"boss");
+  if(Indicators(new[]{rwTarget},new[]{sellen},new Dictionary<string,bool?>{{"1034509259",false},{"14000850",false},{"14002160",false}}).Length!=0)
+   throw new Exception("Sellen Red Wolf summon sign rendered while 1034509259 is false");
+  if(Indicators(new[]{rwTarget},new[]{sellen},new Dictionary<string,bool?>{{"14000850",false}}).Length!=0)
+   throw new Exception("Sellen Red Wolf summon sign rendered while 1034509259 is unknown");
+  if(Indicators(new[]{rwTarget},new[]{sellen},new Dictionary<string,bool?>{{"1034509259",true},{"14000850",false},{"14002160",false}}).Length!=PillarCount)
+   throw new Exception("Sellen Red Wolf summon sign missing when 1034509259 is true");
  }
 }

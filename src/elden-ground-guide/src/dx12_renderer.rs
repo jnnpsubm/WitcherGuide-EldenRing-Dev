@@ -355,6 +355,7 @@ static ORIG_CREATE_SC_HWND: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_SC: AtomicUsize = AtomicUsize::new(0);
 
 static IAT_PATCHED: AtomicBool = AtomicBool::new(false);
+static IAT_SKIPPED_INTERPOSER: AtomicBool = AtomicBool::new(false);
 static EARLY_BOOT_SEEN: AtomicBool = AtomicBool::new(false);
 static HOOK_MODE_CODE: AtomicUsize = AtomicUsize::new(0); // 0=none, 1=iat_early, 2=post_boot_fallback
 
@@ -878,7 +879,15 @@ pub fn telemetry() -> Dx12Telemetry {
     t.hook_mode = match HOOK_MODE_CODE.load(Ordering::Relaxed) {
         1 => "iat_early".into(),
         2 => "post_boot_fallback".into(),
-        _ => if IAT_PATCHED.load(Ordering::Relaxed) { "iat_armed".into() } else { "none".into() },
+        _ => {
+            if IAT_PATCHED.load(Ordering::Relaxed) {
+                "iat_armed".into()
+            } else if IAT_SKIPPED_INTERPOSER.load(Ordering::Relaxed) {
+                "iat_skipped_interposer".into()
+            } else {
+                "none".into()
+            }
+        }
     };
     t.depth_mode = current_depth_mode().as_str().into();
     t
@@ -2653,12 +2662,62 @@ unsafe fn patch_module_iat(base: *const u8) -> usize {
     patched
 }
 
+/// Detects DX12 boot interposers (NVIDIA Streamline / ERSS2 DLSS-G / ReShade / RenoDX)
+/// already mapped in the process at DllMain time. Patching eldenring.exe's IAT for
+/// D3D12CreateDevice / GetProcAddress while sl.interposer.dll or ReShade is wrapping
+/// boot device creation causes a stack overflow inside sl.interposer.dll <-> D3D12Core.dll.
+/// Skipping early IAT lets install_async safely attach via post_boot_fallback once
+/// WorldChrMan is live (zero boot collision, proven stable with ERSS-FG + RenoDX + JourneyHUD).
+fn has_early_dx12_interposer() -> bool {
+    const SL_INTERPOSER_W: &[u16] = &[
+        b's' as u16, b'l' as u16, b'.' as u16, b'i' as u16, b'n' as u16, b't' as u16,
+        b'e' as u16, b'r' as u16, b'p' as u16, b'o' as u16, b's' as u16, b'e' as u16,
+        b'r' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const ERSS_FG_W: &[u16] = &[
+        b'E' as u16, b'R' as u16, b'S' as u16, b'S' as u16, b'-' as u16, b'F' as u16,
+        b'G' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const RESHADE64_W: &[u16] = &[
+        b'R' as u16, b'e' as u16, b'S' as u16, b'h' as u16, b'a' as u16, b'd' as u16,
+        b'e' as u16, b'6' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+        b'l' as u16, 0,
+    ];
+    for name in [SL_INTERPOSER_W, ERSS_FG_W, RESHADE64_W] {
+        if unsafe { GetModuleHandleW(PCWSTR(name.as_ptr())) }.is_ok() {
+            return true;
+        }
+    }
+    // ReShade / RenoDX is commonly deployed as a dxgi.dll or d3d12.dll proxy exporting ReShadeRegisterAddon.
+    const DXGI_DLL_W: &[u16] = &[
+        b'd' as u16, b'x' as u16, b'g' as u16, b'i' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const D3D12_DLL_W: &[u16] = &[
+        b'd' as u16, b'3' as u16, b'd' as u16, b'1' as u16, b'2' as u16,
+        b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    for proxy in [DXGI_DLL_W, D3D12_DLL_W] {
+        if let Ok(hmod) = unsafe { GetModuleHandleW(PCWSTR(proxy.as_ptr())) } {
+            if unsafe { GetProcAddress(hmod, PCSTR(b"ReShadeRegisterAddon\0".as_ptr())) }.is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Safe synchronous Route-B early hook called from DllMain (no loader-lock calls, no dummy DX12 device/window).
 /// Patches only 3 PE IAT pointers in eldenring.exe (<30 us) so Elden Ring's own DX12 boot populates all vtables.
+/// Automatically defers to post_boot_fallback if ERSS-FG / Streamline / ReShade is present in the process.
 pub fn install_iat_early(root: &PathBuf) {
     let _ = ROOT_DIR.set(root.clone());
     let _ = START_INSTANT.set(Instant::now());
     if root.join("disable-dx12.txt").exists() {
+        return;
+    }
+    if root.join("no-iat-early.txt").exists() || has_early_dx12_interposer() {
+        IAT_SKIPPED_INTERPOSER.store(true, Ordering::Release);
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2698,8 +2757,10 @@ pub fn install_async(root: PathBuf, already_booted: bool, game_ready: fn() -> bo
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            // Wait up to 5s after game_ready() for Route B Present to become live before falling back.
-            for _ in 0..25 {
+            // Wait up to 5s after game_ready() for Route B Present to become live before falling back
+            // (or 2s when early IAT was intentionally skipped due to an ERSS/ReShade interposer).
+            let wait_ticks = if IAT_PATCHED.load(Ordering::Acquire) { 25 } else { 10 };
+            for _ in 0..wait_ticks {
                 if kill_switch_active()
                     || (HOOKS_INSTALLED.load(Ordering::Acquire) && LAST_PRESENT_MS.load(Ordering::Acquire) > 0)
                 {
@@ -2888,6 +2949,48 @@ mod tests {
             assert!(bytes.len() > 256);
             assert_eq!(&bytes[..4], b"DXBC");
         }
+    }
+
+    #[test]
+    fn early_iat_respects_no_iat_early_and_interposer_probe_is_safe() {
+        // In a clean test process without Streamline / ERSS-FG / ReShade, probing must be safe and return false.
+        assert!(!has_early_dx12_interposer());
+
+        let prev_skipped = IAT_SKIPPED_INTERPOSER.load(Ordering::Relaxed);
+        let prev_patched = IAT_PATCHED.load(Ordering::Relaxed);
+        let prev_mode = HOOK_MODE_CODE.load(Ordering::Relaxed);
+        IAT_SKIPPED_INTERPOSER.store(false, Ordering::SeqCst);
+        IAT_PATCHED.store(false, Ordering::SeqCst);
+        HOOK_MODE_CODE.store(0, Ordering::SeqCst);
+
+        let unique = format!(
+            "wg_no_iat_early_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        std::fs::write(tmp_dir.join("no-iat-early.txt"), b"1").expect("write no-iat-early.txt");
+
+        install_iat_early(&tmp_dir);
+
+        assert!(
+            IAT_SKIPPED_INTERPOSER.load(Ordering::Acquire),
+            "no-iat-early.txt must set IAT_SKIPPED_INTERPOSER and skip early IAT patching"
+        );
+        assert!(
+            !IAT_PATCHED.load(Ordering::Acquire),
+            "no-iat-early.txt must prevent early IAT patching"
+        );
+        assert_eq!(telemetry().hook_mode, "iat_skipped_interposer");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        IAT_SKIPPED_INTERPOSER.store(prev_skipped, Ordering::SeqCst);
+        IAT_PATCHED.store(prev_patched, Ordering::SeqCst);
+        HOOK_MODE_CODE.store(prev_mode, Ordering::SeqCst);
     }
 
     #[test]

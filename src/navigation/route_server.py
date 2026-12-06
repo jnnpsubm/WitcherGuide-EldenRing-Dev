@@ -954,6 +954,7 @@ def plan_once(req, native_gap_recovery=None):
   # Claude 2026-10-23: a ride's per-segment actions carry ids '<ride>:<k>', so match the ride id with the suffix removed as well
   operation=next((cyclic_operations.get(a['id']) or cyclic_operations.get(str(a['id']).rsplit(':',1)[0]) for a in r.get('actions',[]) if a.get('id') and (a['id'] in cyclic_operations or str(a['id']).rsplit(':',1)[0] in cyclic_operations)),None)
  if not operation:operation=next((a['instruction'] for a in r.get('actions',[]) if a.get('regionalLink') and a.get('instruction')),None)
+ if not operation:operation=_damage_expected_operation(r)
  if not operation:operation=next((a.get('instruction') for a in r.get('actions',[]) if a.get('requiredMovingPassage') and a.get('instruction')),None)
  if not operation and any(a.get('difficulty')=='narrow_wall' for a in r.get('actions',[])):operation='当前采用较难的窄墙备选通路，请留意脚下并确认落脚位置。'
  if not operation and any(a.get('interaction')=='traverse_fog' for a in r.get('actions',[])):operation='前方是头目雾门：准备好后手动穿过雾门，再按当前目标挑战头目；箭头不会代替开门操作。'
@@ -1266,6 +1267,36 @@ def _lift_unlock_target_override(req):
  return dict(req,target=lever),None,op
 
 
+_DAMAGE_WARNING_CUES=('掉血','掉一截血','掉少量血','掉三到五成血','掉约','摔落伤害','跌落伤害','长尾猫护符','补满血','保持血量','fall damage')
+def _damage_link_instructions():
+ reg=ROOT.parent/'guides/traversal-links.json'
+ if not reg.exists():return {}
+ data=_json_cached(reg,'utf8')
+ out={}
+ for l in data.get('links') or ():
+  lid=str(l.get('id') or '').strip()
+  inst=str(l.get('instruction') or '').strip()
+  if not lid or not inst:continue
+  if l.get('damageExpected') is True or any(cue in inst for cue in _DAMAGE_WARNING_CUES):
+   out[lid]=inst
+ return out
+def _damage_expected_operation(result):
+ """QA P1-4: promote any damageExpected / fall-damage-warning traversal-link instruction to top-level operation regardless of regionalLink."""
+ if not isinstance(result,dict):return None
+ actions=result.get('actions') or ()
+ if not actions:return None
+ dmg_map=None
+ for a in actions:
+  if not isinstance(a,dict):continue
+  inst=str(a.get('instruction') or '').strip()
+  if inst and (a.get('damageExpected') is True or any(cue in inst for cue in _DAMAGE_WARNING_CUES)):
+   return inst
+  if dmg_map is None:dmg_map=_damage_link_instructions()
+  for cand in (str(a.get('id') or ''),str(a.get('source') or ''),str(a.get('id') or '').rsplit(':',1)[0]):
+   if cand and cand in dmg_map:
+    if not inst:a['instruction']=dmg_map[cand]
+    return dmg_map[cand]
+ return None
 def plan(req):
  arrival=_arrival_interaction_stage(req)
  if arrival is not None:return arrival
@@ -1309,6 +1340,9 @@ def plan(req):
      pts_r=list(pts_r)+[list(_lift_plate_pt)]
      result=dict(result,points=pts_r,target=list(_lift_plate_pt))
   result=dict(result,operation=_lift_op_hint)
+ if result.get('state')=='ready' and not result.get('operation'):
+  _dmg_op=_damage_expected_operation(result)
+  if _dmg_op:result=dict(result,operation=_dmg_op)
  if result.get('state')=='ready' and result.get('geometrySource') in ('baked','supplemented'):
   # A staged or cross-world route may have inherited the tail's metadata.
   from ernav_router import _wire_points_hash
@@ -1509,11 +1543,39 @@ def _prewarm_offline_nav():
  finally:
   _pj.set_stage('')
 
+def _prefetch_offline_nav(req):
+ import planner_jobs as _pj
+ t0=time.monotonic()
+ _pj.set_stage('prefetching')
+ try:
+  from ernav_router import prefetch_map
+  maps=[]
+  if isinstance(req.get('maps'),list):
+   maps=[str(m).strip() for m in req['maps'] if str(m or '').strip()]
+  elif req.get('map'):
+   maps=[str(req['map']).strip()]
+  cur_map=str(req.get('currentMap') or '').strip() or None
+  results=[]
+  for mid in maps[:4]:
+   _pj.checkpoint()
+   results.append(prefetch_map(mid,current_map=cur_map))
+  return {
+   'state':'prefetched',
+   'maps':[r.get('map') for r in results],
+   'results':results,
+   'elapsedSeconds':round(time.monotonic()-t0,3),
+   'workerRetained':True,
+  }
+ finally:
+  _pj.set_stage('')
+
 def _plan_with_manifest_guard(req):
  if isinstance(req,dict) and (req.get('op') in ('health','/health') or req.get('path')=='/health' or req.get('health') is True):
   return health_info()
  if isinstance(req,dict) and (req.get('op')=='prewarm' or req.get('prewarm') is True):
   return _prewarm_offline_nav()
+ if isinstance(req,dict) and (req.get('op')=='prefetch' or req.get('prefetch') is True):
+  return _prefetch_offline_nav(req)
  res=plan(req)
  if isinstance(res,dict):
   h=health_info()

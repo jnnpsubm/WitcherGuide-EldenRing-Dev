@@ -5,7 +5,8 @@ def crosses_door(a,b,door):
  # Boss-arena seal records (arenaFaces) are not physical walls: Graph.route enforces them as a face set, and their
  # entry fog is a separate bossfog-entry door. Callers outside Graph.route (e.g. before_locked_gate) must skip them.
  if door.get('arenaFaces') is not None:return False
- radius=door['halfWidth']+door['height']+door.get('halfDepth',.25)+.5
+ min_y=float(door.get('minYOffset',-.5))
+ radius=door['halfWidth']+max(door['height'],abs(min_y))+door.get('halfDepth',.25)+.5
  if any(min(a[i],b[i])>door['position'][i]+radius or max(a[i],b[i])<door['position'][i]-radius for i in (0,1,2)):return False
  c=door['position'];yaw=math.radians(door['yaw']);s=math.sin(yaw);co=math.cos(yaw)
  def local(p):
@@ -22,7 +23,7 @@ def crosses_door(a,b,door):
  # Only an outward crossing of the fog plane (arena side -> recorded outside side) is blocked. Segments that stay on
  # one side (e.g. navmesh portals/centres that lie inside the thin fog slab) do not pass through the fog.
  if pass_sign and not (a[2]*pass_sign<=0 and b[2]*pass_sign>0):return False
- low=[-door['halfWidth'],-.5,-depth];high=[door['halfWidth'],door['height'],depth];enter=0.;leave=1.
+ low=[-door['halfWidth'],min_y,-depth];high=[door['halfWidth'],door['height'],depth];enter=0.;leave=1.
  for i in range(3):
   delta=b[i]-a[i]
   if abs(delta)<1e-9:

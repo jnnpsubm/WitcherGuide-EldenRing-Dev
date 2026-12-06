@@ -5,7 +5,7 @@ using System.Linq;
 using System.Text.Json;
 
 namespace GuideTestHud;
-sealed record TodoEntry(string Id,string Text,bool Done,string CompletionSource);
+sealed record TodoEntry(string Id,string Text,bool Done,string CompletionSource,string? StepId=null);
 sealed class TodoList {
  readonly string? baseFile;string? file;int? slotInUse;readonly Dictionary<int,List<TodoEntry>> memory=new();
  public List<TodoEntry> Items{get;private set;}=new();
@@ -24,10 +24,10 @@ sealed class TodoList {
   if(baseFile!=null){file=SlotFile(baseFile,slot);Load();}else Items=memory.TryGetValue(slot,out var kept)?kept:new();
   Version++;
  }
- public void SetCurrent(string text,bool refinement=false){
-  if(string.IsNullOrWhiteSpace(text)||Current?.Text==text)return;
-  if(refinement&&Current is {Done:false})Items[^1]=Current with{Text=text};
-  else Items.Add(new(Guid.NewGuid().ToString("N"),text,false,""));
+ public void SetCurrent(string text,bool refinement=false,string? stepId=null){
+  if(string.IsNullOrWhiteSpace(text)||(Current?.Text==text&&(stepId==null||Current?.StepId==stepId)))return;
+  if(refinement&&Current is {Done:false})Items[^1]=Current with{Text=text,StepId=stepId??Current.StepId};
+  else Items.Add(new(Guid.NewGuid().ToString("N"),text,false,"",stepId));
   Save();
  }
  public void Complete(string text,bool detected,bool alreadySatisfied=false){
@@ -36,12 +36,15 @@ sealed class TodoList {
   if(!detected&&text.Contains("地图碎片")&&text.Contains("宁姆格福")&&(text.Contains("（东）")||text.Contains("(东)"))&&File.Exists(Path.Combine(Hud.Root,"map-east-review.json")))source="user_confirmed_unverified";
   Items[^1]=Current with{Done=true,CompletionSource=source};Save();
  }
- public void RecordDetectedCompletion(string text,bool preexisting=false){
-  var index=Items.FindLastIndex(x=>x.Text==text);if(index>=0&&Items[index].Done)return;
-  var item=index>=0?Items[index]:new TodoEntry(Guid.NewGuid().ToString("N"),text,false,"");
+ public void RecordDetectedCompletion(string text,bool preexisting=false,string? stepId=null){
+  var index=!string.IsNullOrWhiteSpace(stepId)
+   ?Items.FindLastIndex(x=>x.StepId==stepId||(x.StepId==null&&x.Text==text&&!x.Done))
+   :Items.FindLastIndex(x=>x.Text==text);
+  if(index>=0&&Items[index].Done)return;
+  var item=index>=0?Items[index]:new TodoEntry(Guid.NewGuid().ToString("N"),text,false,"",stepId);
   if(index>=0)Items.RemoveAt(index);
   var insert=Current is {Done:false}?Items.Count-1:Items.Count;
-  Items.Insert(insert,item with{Done=true,CompletionSource=preexisting?"detected_preexisting":"detected"});Save();
+  Items.Insert(insert,item with{Done=true,CompletionSource=preexisting?"detected_preexisting":"detected",StepId=stepId??item.StepId});Save();
  }
  public void ResetCurrentSlot(string reason="reset"){
   if(file!=null&&File.Exists(file)&&Items.Count>0){
@@ -70,6 +73,12 @@ sealed class TodoList {
   slots.SetCurrent("three");slots.UseSlot(0);if(!slots.Items.Any(x=>x.Text=="zero done")||slots.Items.Any(x=>x.Text=="three"))throw new Exception("Todo history of a slot was lost or mixed after switching back");
   slots.ResetCurrentSlot("ng-reset");if(slots.Items.Count!=0)throw new Exception("Todo ResetCurrentSlot did not clear active slot");
   slots.UseSlot(3);if(!slots.Items.Any(x=>x.Text=="three"))throw new Exception("Todo ResetCurrentSlot touched another slot");
-  File.WriteAllText(Path.Combine(Hud.Root,"todo-tests.json"),"{\"passed\":9,\"failed\":0}");
+  // R213 (Ticket 20261206-144201-822b97ca): distinct steps sharing identical generic instruction must not collide or shadow each other
+  var shared=new TodoList(null);shared.SetCurrent("按已核对的原生目标拾取或触发本项，以游戏内真实完成状态为准。",false,"liurnia.academy.14007220");
+  shared.RecordDetectedCompletion("按已核对的原生目标拾取或触发本项，以游戏内真实完成状态为准。",false,"liurnia.academy.14007150");
+  shared.RecordDetectedCompletion("按已核对的原生目标拾取或触发本项，以游戏内真实完成状态为准。",false,"liurnia.academy.540272");
+  var sharedDone=shared.Items.Where(x=>x.Done).ToArray();
+  if(sharedDone.Length!=2||sharedDone[^1].StepId!="liurnia.academy.540272")throw new Exception("Shared-instruction step completion was shadowed by earlier step");
+  File.WriteAllText(Path.Combine(Hud.Root,"todo-tests.json"),"{\"passed\":10,\"failed\":0}");
  }
 }

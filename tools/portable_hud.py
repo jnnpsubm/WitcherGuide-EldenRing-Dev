@@ -493,6 +493,7 @@ def build(game, release, output, released_source=lambda p:p):
         if fb_txt.count("../elden-ground-guide/bin-v45/native-status.json") != 3:
             raise ValueError("Portable Feedback.cs native-status.json binding needs review")
         fb_txt = fb_txt.replace("../elden-ground-guide/bin-v45/native-status.json", "ground-guide/native-status.json")
+        fb_txt = fb_txt.replace("../elden-ground-guide/bin-v45/elden_ground_guide.dll", "ground-guide/elden_ground_guide.dll")
         fb_txt = fb_txt.replace("../elden-save-hotkeys/bin/EldenSaveHotkeys.exe", "save-hotkeys/EldenSaveHotkeys.exe")
         fb_cs.write_text(fb_txt, encoding="utf8")
         replace_once(fixed,'../elden-save-hotkeys/bin/EldenSaveHotkeys.exe','save-hotkeys/EldenSaveHotkeys.exe')

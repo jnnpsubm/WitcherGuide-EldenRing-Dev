@@ -666,6 +666,7 @@ static class UiI18n
         return kind switch
         {
             "waiting" => "Waiting for valid character snapshot...",
+            "remote_world" => "In an invasion / summon world. Navigation and flag tracking are paused and will auto-resume when you return home.",
             "guide_complete" => "All chapters complete for this playthrough. Ready for New Game+!",
             "visit_return" => "Visit complete. Return to the visit entrance to resume.",
             "choice_pending" => "Select a story / ending branch below to continue.",
@@ -794,6 +795,10 @@ static class UiI18n
             File.WriteAllText(acfPath, sampleAcfEn);
             if (!SyncWithRunningGame(tmp, fakeGameDir) || !IsEnglish)
                 throw new Exception("HUD failed to auto-switch to English when game changed zh -> en");
+
+            var enRemote = TranslateDecisionMessage("当前处于入侵/协助世界，已暂停导航与旗标判定，返回本世界后自动恢复。", "remote_world");
+            if (!enRemote.Contains("invasion", StringComparison.OrdinalIgnoreCase) || enRemote.Contains("complete", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("TranslateDecisionMessage failed for remote_world: " + enRemote);
 
             // 3. Verify real en.json translations (if present) have zero CJK on Abyssal Woods step & Moonveil
             var b = LoadBundle(Hud.Root);

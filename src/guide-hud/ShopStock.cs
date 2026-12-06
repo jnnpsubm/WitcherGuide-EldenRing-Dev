@@ -23,7 +23,7 @@ static class ShopStock {
  }
  public static bool Known(string id,JsonElement sample)=>Find(id) is { } row&&Purchased(row,sample)!=null;
  public static bool Matches(string id,JsonElement sample)=>Find(id) is { } row&&Purchased(row,sample) is int count&&count>=row.quantity;
- public static bool Registered(string id,JsonElement catalog)=>Find(id) is { } row&&catalog.TryGetProperty("shopStocks",out var rows)&&rows.EnumerateArray().Any(x=>x.GetProperty("id").GetString()==id&&JsonSerializer.Serialize(x.Deserialize<ShopStockCounter>())==JsonSerializer.Serialize(row));
+ public static bool Registered(string id,JsonElement catalog,string? root=null){var row=root==null?Find(id):Load(root).SingleOrDefault(x=>x.id==id);return row!=null&&catalog.TryGetProperty("shopStocks",out var rows)&&rows.EnumerateArray().Any(x=>x.GetProperty("id").GetString()==id&&JsonSerializer.Serialize(x.Deserialize<ShopStockCounter>())==JsonSerializer.Serialize(row));}
  public static void Validate(GuideLibrary library,string root,JsonElement catalog){
   var rows=Load(root);if(rows.Select(x=>x.id).Distinct().Count()!=rows.Length)throw new Exception("重复商店库存检测ID");
   using var source=JsonDocument.Parse(File.ReadAllText(Path.Combine(root,"data/shop-stock-sources.json")));

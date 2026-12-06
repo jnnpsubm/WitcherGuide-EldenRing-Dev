@@ -14,7 +14,22 @@ sealed record OfflineRoute(string goalId,string map,float[] target,float[][] poi
 // A persistent local worker owns the static graph. No graph search runs on the
 // UI thread or the game's physics thread; only complete replies are published.
 sealed class OfflineNavigator:IDisposable {
- readonly System.Collections.Generic.Dictionary<string,OfflineAction> rejectedActions=new();readonly System.Collections.Generic.Dictionary<string,float[]> rejectedGround=new();float[]? groundRejectionOrigin;readonly RouteStability stability=new();readonly object gate=new();Process? process;OfflineRoute? route;string key="",lastMap="";float[]? lastStart;DateTime requested,initStarted;int busy,prewarmStarted;bool disposed;bool refreshPending;bool hasCompletedRoute;string planningStage="";long revision;
+ readonly System.Collections.Generic.Dictionary<string,OfflineAction> rejectedActions=new();readonly System.Collections.Generic.Dictionary<string,float[]> rejectedGround=new();float[]? groundRejectionOrigin;readonly RouteStability stability=new();readonly object gate=new();Process? process;OfflineRoute? route;string key="",lastMap="";float[]? lastStart;DateTime requested,initStarted;int busy,prewarmStarted;bool disposed;bool refreshPending;bool hasCompletedRoute;bool sawDeath;string planningStage="";long revision;
+ public void NotifyDeath(){lock(gate)sawDeath=true;}
+ internal static bool ObserveDeathRespawn(ref bool sawDeathFlag,int? hp){
+  if(hp is not int v)return false;
+  if(v<=0){sawDeathFlag=true;return false;}
+  if(sawDeathFlag){sawDeathFlag=false;return true;}
+  return false;
+ }
+ internal const int MaxTimeoutRetries=3;
+ internal const long PrefetchCooldownMs=120_000;
+ internal const long PrefetchRateLimitMs=3_000;
+ int timeoutRetries;long timeoutRetryAfterMs;
+ readonly System.Collections.Generic.Dictionary<string,long> prefetchedAtMs=new();long lastPrefetchSentMs;
+ internal static long TimeoutBackoffMs(int attempt)=>attempt<=1?2000L:(2000L<<Math.Min(attempt-1,3));
+ public bool IsRetryingTimeout{get{lock(gate)return (state=="planner_timeout"&&timeoutRetries>0&&timeoutRetries<=MaxTimeoutRetries&&timeoutRetryAfterMs>0)||(state=="planning"&&timeoutRetries>0&&route==null);}}
+ public int TimeoutRetryAttempt{get{lock(gate)return timeoutRetries;}}
  string state="not_requested";long stateSince=Environment.TickCount64,waitSince=Environment.TickCount64;string waitReason="";
  public string State{get=>state;private set{if(state!=value){state=value;stateSince=Environment.TickCount64;}}}
  public double StateSeconds=>Math.Max(0,(Environment.TickCount64-stateSince)/1000d);
@@ -71,31 +86,115 @@ sealed class OfflineNavigator:IDisposable {
   });
  }
  Task<string>? workerStderr;
- readonly SemaphoreSlim workerInput=new(1,1);string activeRequest="",configurationKey="";long requestEpoch;string observedMap="";float[]? observedStart;
+ readonly SemaphoreSlim workerInput=new(1,1);string activeRequest="",lastCancelledRequest="",configurationKey="";long requestEpoch,prefetchSeq;string observedMap="";float[]? observedStart;
  async Task SendWorker(Process worker,string message){await workerInput.WaitAsync();try{if(!worker.HasExited){await worker.StandardInput.WriteLineAsync(message);await worker.StandardInput.FlushAsync();}}finally{workerInput.Release();}}
- void CancelSuperseded(){var worker=process;var request=activeRequest;if(worker==null||request.Length==0||request=="__prewarm__")return;_=Task.Run(async()=>{try{await SendWorker(worker,JsonSerializer.Serialize(new{cancel=request}));}catch{/* A worker that already exited needs no cancellation. */}});}
+ void CancelSuperseded(){
+  Process? worker;string request;
+  lock(gate){
+   worker=process;request=activeRequest;
+   if(worker==null||request.Length==0||request=="__prewarm__"||lastCancelledRequest==request)return;
+   lastCancelledRequest=request;
+  }
+  _=Task.Run(async()=>{try{await SendWorker(worker,JsonSerializer.Serialize(new{cancel=request}));}catch{/* A worker that already exited needs no cancellation. */}});
+ }
+ internal static bool CanSchedulePrefetchInState(string curState,string curWaitReason,bool retryingTimeout)=>curWaitReason.Length==0&&!retryingTimeout&&(curState is "ready" or "travel_handoff");
+ internal string? SelectNextPrefetchMap(string currentMap,string[]? upcomingMaps,long nowMs){
+  if(string.IsNullOrEmpty(currentMap)||currentMap.Length!=12||upcomingMaps==null||upcomingMaps.Length==0)return null;
+  if(lastPrefetchSentMs>0&&nowMs-lastPrefetchSentMs<PrefetchRateLimitMs)return null;
+  foreach(var raw in upcomingMaps){
+   var m=(raw??"").Trim();
+   if(m.Length!=12||m==currentMap)continue;
+   if(prefetchedAtMs.TryGetValue(m,out var prev)&&nowMs-prev<PrefetchCooldownMs)continue;
+   return m;
+  }
+  return null;
+ }
+ internal string? SelectNextPrefetchMapOrLocalOverworld(string currentMap,string[]? upcomingMaps,long nowMs){
+  var cross=SelectNextPrefetchMap(currentMap,upcomingMaps,nowMs);
+  if(cross!=null)return cross;
+  if(string.IsNullOrEmpty(currentMap)||currentMap.Length!=12)return null;
+  if(!currentMap.StartsWith("m60_",StringComparison.Ordinal)&&!currentMap.StartsWith("m61_",StringComparison.Ordinal))return null;
+  if(lastPrefetchSentMs>0&&nowMs-lastPrefetchSentMs<PrefetchRateLimitMs)return null;
+  if(prefetchedAtMs.TryGetValue(currentMap,out var prev)&&nowMs-prev<PrefetchCooldownMs)return null;
+  return currentMap;
+ }
+ public void SchedulePrefetch(string currentMap,string[]? upcomingMaps){
+  if(disposed||UiI18n.InSelfTest||string.IsNullOrEmpty(currentMap)||currentMap.Length!=12)return;
+  if(Volatile.Read(ref busy)!=0)return;
+  string? targetMap;long now=Environment.TickCount64;
+  lock(gate){
+   if(disposed||process==null||process.HasExited||!CanSchedulePrefetchInState(state,waitReason,IsRetryingTimeout))return;
+   targetMap=SelectNextPrefetchMapOrLocalOverworld(currentMap,upcomingMaps,now);
+   if(targetMap==null)return;
+  }
+  if(Interlocked.CompareExchange(ref busy,1,0)!=0)return;
+  Process? worker;string pfId;
+  lock(gate){
+   if(disposed||process==null||process.HasExited||!CanSchedulePrefetchInState(state,waitReason,IsRetryingTimeout)){Interlocked.Exchange(ref busy,0);return;}
+   worker=process;
+   pfId=$"__prefetch__:{Interlocked.Increment(ref prefetchSeq)}:{targetMap}";
+   activeRequest=pfId;lastCancelledRequest="";
+   prefetchedAtMs[targetMap]=now;lastPrefetchSentMs=now;
+  }
+  var reqJson=JsonSerializer.Serialize(new{id=pfId,op="prefetch",map=targetMap,currentMap,budgetSeconds=35});
+  _=Task.Run(async()=>{
+   bool preempted=false;bool pipeBroken=false;
+   try{
+    if(disposed||worker==null||worker.HasExited){preempted=true;return;}
+    await SendWorker(worker,reqJson);
+    var timer=Stopwatch.StartNew();
+    while(true){
+     var remaining=TimeSpan.FromSeconds(50)-timer.Elapsed;if(remaining<=TimeSpan.Zero){pipeBroken=true;preempted=true;break;}
+     var reply=await worker.StandardOutput.ReadLineAsync().WaitAsync(remaining);if(reply==null){pipeBroken=true;preempted=true;break;}
+     using var frame=JsonDocument.Parse(reply);
+     var st=frame.RootElement.TryGetProperty("state",out var stEl)?stEl.GetString()??"":"";
+     if(st=="planning")continue;
+     if(!frame.RootElement.TryGetProperty("id",out var idEl)||idEl.GetString()!=pfId){pipeBroken=true;preempted=true;break;}
+     if(st is "prefetch_preempted" or "prefetch_timeout")preempted=true;
+     break;
+    }
+   }catch{
+    pipeBroken=true;preempted=true;
+   }finally{
+    if(pipeBroken&&worker!=null){
+     lock(gate){
+      if(ReferenceEquals(process,worker)){
+       try{worker.Kill(entireProcessTree:true);}catch{}
+       worker.Dispose();process=null;workerStderr=null;
+      }
+     }
+    }
+    if(preempted){lock(gate)prefetchedAtMs.Remove(targetMap);}
+    lock(gate){if(activeRequest==pfId){activeRequest="";lastCancelledRequest="";}}
+    Interlocked.Exchange(ref busy,0);
+   }
+  });
+ }
  int failures;float[]? failedStart;string failedMap="";
  readonly NavigationHandoffs handoffs=new();
  RecoveryGrace[] recoveryGraces=Array.Empty<RecoveryGrace>();
  public void SetRecoveryGraces(RecoveryGrace[] value){lock(gate)recoveryGraces=value;}
  public OfflineRoute? Current{get{lock(gate)return route;}}
  public void Update(WorldTarget[] targets,WorldLift[] lifts,long topologyRevision=0,bool localNavigation=false,TraversalLadder[]? ladders=null,WorldDoor[]? doors=null,string[]? openEntranceFlags=null,string[]? suppressedDoorOperations=null,string context="",WorldMovingPassage[]? movingPassages=null,bool liveTarget=false){
-  if(disposed||targets.Length==0){Waiting("");CancelSuperseded();lock(gate){route=null;refreshPending=false;key="";if(state!="initializing")State="no_active_target";TravelHint=null;TravelGrace=null;stability.Reset();}return;}
+  if(disposed||targets.Length==0){Waiting("");CancelSuperseded();lock(gate){route=null;refreshPending=false;key="";if(state!="initializing")State="no_active_target";TravelHint=null;TravelGrace=null;timeoutRetries=0;timeoutRetryAfterMs=0;stability.Reset();}return;}
   var target=targets[0];var nextKey=context+"|"+JsonSerializer.Serialize(movingPassages??Array.Empty<WorldMovingPassage>())+"|"+handoffs.Revision+"|"+JsonSerializer.Serialize(suppressedDoorOperations??Array.Empty<string>())+"|"+JsonSerializer.Serialize(openEntranceFlags??Array.Empty<string>())+"|defined-links-v1|"+LocalTopologyRevision()+"|"+JsonSerializer.Serialize(doors??Array.Empty<WorldDoor>())+"|"+localNavigation+"|"+topologyRevision+"|"+target.id+"|"+target.kind+"|"+target.map+"|"+string.Join(",",target.position)+"|"+JsonSerializer.Serialize(target.continuation)+"|"+JsonSerializer.Serialize(target.bounds)+"|"+JsonSerializer.Serialize(target.policy);
-  lock(gate){if(configurationKey!=nextKey){configurationKey=nextKey;requestEpoch++;}nextKey+="|epoch:"+requestEpoch;if(key!=nextKey){CancelSuperseded();key=nextKey;var keepRoute=CanRetainRouteOnKeyChange(route,target);if(!keepRoute)route=null;refreshPending=keepRoute;if(state!="initializing")State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;failures=0;failedStart=null;rejectedActions.Clear();rejectedGround.Clear();groundRejectionOrigin=null;stability.Reset();}if(state=="initializing"){Waiting("");return;}}
+  lock(gate){if(configurationKey!=nextKey){configurationKey=nextKey;requestEpoch++;}nextKey+="|epoch:"+requestEpoch;if(key!=nextKey){CancelSuperseded();key=nextKey;var keepRoute=CanRetainRouteOnKeyChange(route,target);if(!keepRoute)route=null;refreshPending=keepRoute;if(state!="initializing")State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;failures=0;failedStart=null;timeoutRetries=0;timeoutRetryAfterMs=0;rejectedActions.Clear();rejectedGround.Clear();groundRejectionOrigin=null;stability.Reset();}if(state=="initializing"){Waiting("");return;}}
   try{
    using var native=JsonDocument.Parse(File.ReadAllText(Path.GetFullPath(Path.Combine(Hud.Root,"../elden-ground-guide/bin-v45/native-status.json"))));var status=native.RootElement;
    var map=status.GetProperty("map").GetString()??"";if(map.Length!=12){Waiting(UiI18n.T("等待有效地图与位置","Waiting for valid map & position"));return;}if(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-status.GetProperty("atMs").GetInt64()>2500){Waiting(UiI18n.T("等待位置数据恢复更新","Waiting for position updates"));return;}
    var start=status.GetProperty("block").EnumerateArray().Select(v=>v.GetSingle()).ToArray();
    if(start.Length!=3||start.Any(v=>!float.IsFinite(v))){Waiting(UiI18n.T("当前位置数据无效","Invalid player position"));return;}
+   int? liveHp=status.TryGetProperty("hp",out var hpEl)&&hpEl.ValueKind==JsonValueKind.Number&&hpEl.TryGetInt32(out var hpVal)?hpVal:null;
+   if(liveHp is <=0){lock(gate)sawDeath=true;Waiting(UiI18n.T("角色死亡或复活加载中，等待重生后重新导航","Waiting for player respawn before replanning"));return;}
    if(status.GetProperty("state").GetString() is "menu_or_loading" or "combat_hidden"){Waiting(UiI18n.T("等待菜单、加载或战斗结束","Paused during menu, loading, or combat"));return;}
    var prevWaitLabel=UiI18n.T("等待上一项寻路请求退出","Waiting for previous route request");
    if(waitReason!=prevWaitLabel||Volatile.Read(ref busy)==0)Waiting("");
+   bool respawned;lock(gate)respawned=ObserveDeathRespawn(ref sawDeath,liveHp);
    var teleported=observedStart!=null&&Relocated(observedMap,observedStart,map,start);observedMap=map;observedStart=(float[])start.Clone();
-   if(teleported){handoffs.OnTeleport();lock(gate){CancelSuperseded();requestEpoch++;key="";route=null;refreshPending=false;State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;failures=0;failedStart=null;stability.Reset();}return;}
-   if(Current is OfflineRoute staged&&StageArrived(staged,map,start)){lock(gate){CancelSuperseded();requestEpoch++;key="";route=null;refreshPending=false;State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;stability.Reset();}return;}
+   if(teleported||respawned){handoffs.OnTeleport();lock(gate){CancelSuperseded();requestEpoch++;key="";route=null;refreshPending=false;State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;failures=0;failedStart=null;timeoutRetries=0;timeoutRetryAfterMs=0;rejectedActions.Clear();rejectedGround.Clear();groundRejectionOrigin=null;stability.Reset();}return;}
+   if(Current is OfflineRoute staged&&StageArrived(staged,map,start)){lock(gate){CancelSuperseded();requestEpoch++;key="";route=null;refreshPending=false;State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;timeoutRetries=0;timeoutRetryAfterMs=0;stability.Reset();}return;}
    var beforeHandoff=handoffs.Revision;handoffs.Observe(target.id,context,map,start,suppressRevisionBump:Current!=null);if(beforeHandoff!=handoffs.Revision){lock(gate)key="";return;}
-   if(failedMap!=map||failedStart!=null&&Distance(start,failedStart)>8){failures=0;failedStart=null;}
+   if(failedMap!=map||failedStart!=null&&Distance(start,failedStart)>8){failures=0;failedStart=null;lock(gate){timeoutRetries=0;timeoutRetryAfterMs=0;}}
    if(failures>=3)return;
    lock(gate){if(groundRejectionOrigin!=null&&Distance(start,groundRejectionOrigin)>15){rejectedGround.Clear();groundRejectionOrigin=null;}}
    var routeState=status.GetProperty("routeState").GetString();var blocked=routeState=="offline_path_obstructed";
@@ -104,11 +203,15 @@ sealed class OfflineNavigator:IDisposable {
    if((routeState is "holding_jump_route" or "settling_after_jump" or "repairing_blocked_route" or "following_local_transport")&&Current!=null)return;
    var needsJoin=routeState=="rejoining_checked_route";
    bool forceRefresh;lock(gate)forceRefresh=refreshPending;
-   if(!forceRefresh&&routeState=="following_collision_checked_path"&&lastStart!=null&&lastMap==map&&Distance(start,lastStart)<100)return;
    var held=Current;var now=Environment.TickCount64;
-   if(!forceRefresh&&!stability.ShouldRequest(now,held!=null,lastMap!=""&&MechanismRevision.TopologyScope(lastMap)!=MechanismRevision.TopologyScope(map),blocked,needsJoin,held==null?0:Deviation(start,map,held)))return;
-   if(Interlocked.CompareExchange(ref busy,1,0)!=0){if(State is not ("planning" or "initializing"))Waiting(UiI18n.T("等待上一项寻路请求退出","Waiting for previous route request"));return;}
-   lock(gate)refreshPending=false;Waiting("");
+   bool retryTimeoutDue=false;
+   lock(gate){if(state=="planner_timeout"&&timeoutRetryAfterMs>0){if(now<timeoutRetryAfterMs)return;retryTimeoutDue=true;}}
+   if(!forceRefresh&&!retryTimeoutDue&&routeState=="following_collision_checked_path"&&lastStart!=null&&lastMap==map&&Distance(start,lastStart)<100)return;
+   if(!forceRefresh&&!retryTimeoutDue&&!stability.ShouldRequest(now,held!=null,lastMap!=""&&MechanismRevision.TopologyScope(lastMap)!=MechanismRevision.TopologyScope(map),blocked,needsJoin,held==null?0:Deviation(start,map,held)))return;
+   bool activeIsPrefetch;lock(gate)activeIsPrefetch=activeRequest.StartsWith("__prefetch__:",StringComparison.Ordinal);
+   if(activeIsPrefetch){CancelSuperseded();}
+   if(Interlocked.CompareExchange(ref busy,1,0)!=0){if(State is not ("planning" or "initializing")&&!activeIsPrefetch)Waiting(UiI18n.T("等待上一项寻路请求退出","Waiting for previous route request"));return;}
+   lock(gate){refreshPending=false;if(retryTimeoutDue)timeoutRetryAfterMs=0;}Waiting("");
    stability.Requested(now);requested=DateTime.UtcNow;lastStart=start;lastMap=map;var transitions=!localNavigation&&status.TryGetProperty("traversalLinks",out var t)?t.Clone():JsonSerializer.SerializeToElement(Array.Empty<object>());
    // Player routes can now contain jumps and elevators. Do not flatten them
    // into the legacy walk-only trace cache; existing vetted traces remain usable.
@@ -120,7 +223,7 @@ sealed class OfflineNavigator:IDisposable {
    var request=JsonSerializer.Serialize(new{progress=true,liveTarget,completedHandoffs=handoffs.Completed,movingPassages=movingPassages??Array.Empty<WorldMovingPassage>(),recoveryGraces=recovery,suppressedDoorOperations=suppressedDoorOperations??Array.Empty<string>(),openEntranceFlags=openEntranceFlags??Array.Empty<string>(),id=nextKey,goalId=target.id,targetKind=target.kind,map,start,targetMap=target.map,target=target.position,continuation=target.continuation,bounds=target.bounds,policy=target.policy,transitions,blockedTransitions,lifts,doors=doors??Array.Empty<WorldDoor>(),ladders=ladders??Array.Empty<TraversalLadder>(),localNavigation,loadedMaps=status.TryGetProperty("loadedMaps",out var lm)?lm.Clone():JsonSerializer.SerializeToElement(Array.Empty<string>()),blocked=obstacles});
    _=Task.Run(async()=>{
     try{
-     lock(gate){if(disposed||key!=nextKey)return;State="planning";planningStage="";activeRequest=nextKey;}
+     lock(gate){if(disposed||key!=nextKey)return;State="planning";planningStage="";activeRequest=nextKey;lastCancelledRequest="";}
      File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-request.json"),request);
      EnsureWorkerProcess();
      lock(gate){if(disposed||key!=nextKey)return;}
@@ -141,7 +244,17 @@ sealed class OfflineNavigator:IDisposable {
      if(!r.TryGetProperty("id",out var responseId)||responseId.GetString()!=nextKey)throw new InvalidDataException("Planner response did not match the current request");
      lock(gate){if(disposed||key!=nextKey)return;State=r.GetProperty("state").GetString()??"unknown";planningStage="";if(State=="ready")hasCompletedRoute=true;}
      ManifestDriftWarning=r.TryGetProperty("manifestDrift",out var mdEl)&&mdEl.ValueKind==JsonValueKind.Object&&mdEl.TryGetProperty("notice",out var mnEl)?mnEl.GetString():null;
-     if(State=="ready"){failures=0;failedStart=null;}else{failures=State is "navmesh_disconnected" or "endpoint_off_navmesh" or "travel_handoff" or "planner_timeout"?3:failures+1;failedStart=start;failedMap=map;}
+     if(State=="ready"){failures=0;failedStart=null;lock(gate){timeoutRetries=0;timeoutRetryAfterMs=0;}}
+     else if(State=="planner_timeout"){
+      failedStart=start;failedMap=map;
+      lock(gate){
+       if(timeoutRetries<MaxTimeoutRetries){timeoutRetries++;timeoutRetryAfterMs=Environment.TickCount64+TimeoutBackoffMs(timeoutRetries);}
+       else{timeoutRetryAfterMs=0;failures=3;}
+      }
+     }else{
+      lock(gate){timeoutRetries=0;timeoutRetryAfterMs=0;}
+      failures=State is "navmesh_disconnected" or "endpoint_off_navmesh" or "travel_handoff"?3:failures+1;failedStart=start;failedMap=map;
+     }
      if(State=="travel_handoff"){lock(gate){if(!disposed&&key==nextKey){route=null;TravelHint=r.GetProperty("operation").GetString();TravelGrace=r.TryGetProperty("handoffGrace",out var hg)&&hg.ValueKind==JsonValueKind.Object&&hg.TryGetProperty("flag",out var hf)&&hg.TryGetProperty("name",out var hn)&&hf.GetString() is {Length:>0} hflag&&hn.GetString() is {Length:>0} hname?(target.id,hflag,hname):null;}}}
      if(State=="ready"){TravelHint=null;TravelGrace=null;
       var next=ParseReady(r,target.id,Interlocked.Increment(ref revision));
@@ -154,7 +267,7 @@ sealed class OfflineNavigator:IDisposable {
      var detail=ex.Message;try{if(workerStderr!=null){var stderr=await workerStderr.WaitAsync(TimeSpan.FromSeconds(2));if(!string.IsNullOrWhiteSpace(stderr))detail+="\n"+stderr;}}catch{}
      try{lock(gate){if(key==nextKey){File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-error.txt"),detail);File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state=State,error=detail}));}}}catch{}process?.Dispose();process=null;workerStderr=null;
     }
-    finally{lock(gate)activeRequest="";Interlocked.Exchange(ref busy,0);}
+    finally{lock(gate){activeRequest="";lastCancelledRequest="";}Interlocked.Exchange(ref busy,0);}
    });
   }catch(Exception ex){Waiting(UiI18n.T("等待位置读取恢复（","Waiting for position read (")+ex.GetType().Name+UiI18n.T("）",")"));}
  }
@@ -244,6 +357,40 @@ sealed class OfflineNavigator:IDisposable {
    initCheck.planningStage="loading_dungeon_cache";
    if(!initCheck.IsColdInitializing)throw new Exception("Cold dungeon cache build must report cold initializing");
   }
+  // R212 (Ticket 04eafb55): planner_timeout bounded exponential backoff retry (2s -> 4s -> 8s, max 3)
+  if(TimeoutBackoffMs(1)!=2000||TimeoutBackoffMs(2)!=4000||TimeoutBackoffMs(3)!=8000)throw new Exception("Timeout backoff schedule mismatch");
+  using(var retryCheck=new OfflineNavigator()){
+   retryCheck.State="planner_timeout";retryCheck.timeoutRetries=1;retryCheck.timeoutRetryAfterMs=Environment.TickCount64+2000;
+   if(!retryCheck.IsRetryingTimeout||retryCheck.TimeoutRetryAttempt!=1)throw new Exception("Timeout retry state not reported");
+   retryCheck.State="planning";retryCheck.timeoutRetryAfterMs=0;
+   if(!retryCheck.IsRetryingTimeout)throw new Exception("In-flight timeout retry must stay in retrying state");
+   retryCheck.State="ready";retryCheck.timeoutRetries=0;
+   if(retryCheck.IsRetryingTimeout)throw new Exception("Ready state must clear timeout retry state");
+  }
+  // R212 (Ticket 9b0c4e0c): prefetch map selection dedup, same-map skip, cooldown, rate-limit
+  using(var pfCheck=new OfflineNavigator()){
+   long t0=100_000;
+   if(pfCheck.SelectNextPrefetchMap("m60_33_46_00",new[]{"m60_33_46_00","m12_02_00_00","m14_00_00_00"},t0)!="m12_02_00_00")throw new Exception("Prefetch failed to pick first cross-map candidate");
+   pfCheck.prefetchedAtMs["m12_02_00_00"]=t0;pfCheck.lastPrefetchSentMs=t0;
+   if(pfCheck.SelectNextPrefetchMap("m60_33_46_00",new[]{"m12_02_00_00","m14_00_00_00"},t0+1000)!=null)throw new Exception("Prefetch rate-limit failed");
+   if(pfCheck.SelectNextPrefetchMap("m60_33_46_00",new[]{"m12_02_00_00","m14_00_00_00"},t0+PrefetchRateLimitMs+100)!="m14_00_00_00")throw new Exception("Prefetch cooldown dedup failed");
+   if(pfCheck.SelectNextPrefetchMap("m60_33_46_00",new[]{"m12_02_00_00"},t0+PrefetchCooldownMs+100)!="m12_02_00_00")throw new Exception("Prefetch cooldown expiry failed");
+   // R212r2: prefetch must never steal the worker during planner_timeout backoff, post-teleport not_requested, or waiting states
+   if(!CanSchedulePrefetchInState("ready","",false)||!CanSchedulePrefetchInState("travel_handoff","",false))throw new Exception("Prefetch must be allowed in ready/travel_handoff");
+   if(CanSchedulePrefetchInState("planner_timeout","",true)||CanSchedulePrefetchInState("planner_timeout","",false)||CanSchedulePrefetchInState("not_requested","",false)||CanSchedulePrefetchInState("planning","",false)||CanSchedulePrefetchInState("initializing","",false)||CanSchedulePrefetchInState("ready","等待菜单",false))throw new Exception("Prefetch must be blocked outside ready/travel_handoff or while retrying/waiting");
+   // R213 (Ticket 6ff27eb5): overworld current-tile 3x3 neighborhood warmup when no cross-map prefetch is pending, subject to cooldown
+   if(pfCheck.SelectNextPrefetchMapOrLocalOverworld("m60_35_50_00",Array.Empty<string>(),t0+PrefetchCooldownMs+200)!="m60_35_50_00")throw new Exception("Local overworld 3x3 prefetch fallback failed");
+   pfCheck.prefetchedAtMs["m60_35_50_00"]=t0+PrefetchCooldownMs+200;pfCheck.lastPrefetchSentMs=t0+PrefetchCooldownMs+200;
+   if(pfCheck.SelectNextPrefetchMapOrLocalOverworld("m60_35_50_00",Array.Empty<string>(),t0+PrefetchCooldownMs+PrefetchRateLimitMs+500)!=null)throw new Exception("Local overworld 3x3 prefetch cooldown failed");
+   if(pfCheck.SelectNextPrefetchMapOrLocalOverworld("m14_00_00_00",Array.Empty<string>(),t0+PrefetchCooldownMs*3)!=null)throw new Exception("Dungeon map should not trigger local overworld 3x3 prefetch");
+  }
+  // R213 (Ticket 3ce07b27): explicit death -> respawn transition resets navigation state even for same-map short-distance deaths
+  bool deathLatch=false;
+  if(ObserveDeathRespawn(ref deathLatch,2100)||deathLatch)throw new Exception("Alive frame falsely triggered respawn");
+  if(ObserveDeathRespawn(ref deathLatch,0)||!deathLatch)throw new Exception("Zero HP did not latch sawDeath");
+  if(ObserveDeathRespawn(ref deathLatch,null)||!deathLatch)throw new Exception("Missing HP cleared sawDeath latch");
+  if(!ObserveDeathRespawn(ref deathLatch,2100)||deathLatch)throw new Exception("First alive frame after death did not fire respawn reset");
+  if(ObserveDeathRespawn(ref deathLatch,2100)||deathLatch)throw new Exception("Second alive frame re-fired respawn reset");
  }
  public void Dispose(){disposed=true;try{process?.Kill(entireProcessTree:true);}catch{}process?.Dispose();}
 }

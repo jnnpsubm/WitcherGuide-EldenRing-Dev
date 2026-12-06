@@ -21,7 +21,7 @@ sealed class Acceptance {
    target=new {type="string"},evidence=new {type="string"},limitation=new {type="string"}
   }
  };
- public static GoalPlan Parse(string json,string catalog){
+ public static GoalPlan Parse(string json,string catalog,string? dataRoot=null){
   var p=ModelJson.Object(json,"instruction").Deserialize<GoalPlan>()??throw new Exception("目标格式为空");
   if(string.IsNullOrWhiteSpace(p.instruction)||p.instruction.Length>700||string.IsNullOrWhiteSpace(p.evidence))throw new Exception("目标或检测说明无效");
   PlanQuality.RequireAction(p);
@@ -38,7 +38,7 @@ sealed class Acceptance {
    var targets=p.target.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
    if(targets.Length==0||targets.Length>4||((p.mode=="flag_true"||p.mode=="flag_false")&&targets.Length!=1)||targets.Distinct().Count()!=targets.Length)throw new Exception("无效的标记组合");
    foreach(var target in targets)if(!c.RootElement.GetProperty("flags").EnumerateArray().Any(x=>x.GetProperty("id").GetString()==target))throw new Exception("拒绝没有来源的事件ID");
-  }else if(p.mode==ShopStock.Mode){if(!ShopStock.Registered(p.target,c.RootElement))throw new Exception("商店库存计数未登记或身份不一致");}else if(p.mode is "geometry_true" or "all_geometry_true"){if(!c.RootElement.TryGetProperty("geometry",out var geo)||!p.target.Split(',').All(id=>geo.EnumerateArray().Any(x=>x.GetProperty("id").GetString()==id)))throw new Exception("未知固定采集点");}else if(p.mode=="map_arrival"){
+  }else if(p.mode==ShopStock.Mode){if(!ShopStock.Registered(p.target,c.RootElement,dataRoot))throw new Exception("商店库存计数未登记或身份不一致");}else if(p.mode is "geometry_true" or "all_geometry_true"){if(!c.RootElement.TryGetProperty("geometry",out var geo)||!p.target.Split(',').All(id=>geo.EnumerateArray().Any(x=>x.GetProperty("id").GetString()==id)))throw new Exception("未知固定采集点");}else if(p.mode=="map_arrival"){
    if(!c.RootElement.GetProperty("maps").EnumerateArray().Any(x=>x.GetProperty("id").GetString()==p.target))throw new Exception("拒绝未知地图ID");
    if(Regex.IsMatch(p.instruction,"交谈|对话|交付|领取|拾取|击败|激活|接受|购买|获得"))throw new Exception("地图到达不能验收交互动作，需拆分目标");
   }else if(p.mode=="region_arrival"){if(!c.RootElement.TryGetProperty("regions",out var regions)||!regions.EnumerateArray().Any(r=>r.GetProperty("id").GetString()==p.target))throw new Exception("拒绝未知到达区域");if(Regex.IsMatch(p.instruction,"交谈|对话|交付|领取|拾取|击败|激活|接受|购买|获得"))throw new Exception("区域到达不能验收交互动作，需拆分目标");}else if(p.mode=="weapon_upgrade"){if(p.target is not ("8030000:3" or "8030000:4"))throw new Exception("未核定的强化目标");}else if(p.mode!="manual")throw new Exception("未知验收模式");

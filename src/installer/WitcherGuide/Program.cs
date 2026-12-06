@@ -109,17 +109,21 @@ internal static class Program
         var hotkeysExe = Path.Combine(payloadRoot, @"app\save-hotkeys\EldenSaveHotkeys.exe");
         var enabledIds = selected.Where(kv => kv.Value).Select(kv => kv.Key).OrderBy(k => k, StringComparer.Ordinal).ToArray();
 
+        var gameExe = Path.Combine(gameDir, "eldenring.exe");
+        var me3LaunchArgs = InstallerCore.BuildMe3LaunchArguments(profilePath, gameExe);
         var doc = new
         {
             language = lang,
             offlineOnly = true,
             eacBypassed = true,
             gameDir,
+            gameExe,
             payloadRoot,
             steamBuildMatch = hashMatched,
             me3Exe,
             me3Present = File.Exists(me3Exe),
             me3Profile = profilePath,
+            me3LaunchArgs,
             hudExe,
             hudEnabled = plan.RunHud,
             guideFeatures = new
@@ -298,7 +302,7 @@ internal static class Program
         // 1. Fast pre-flight schema check using me3.exe profile show --file
         using (var checkProc = new Process())
         {
-            checkProc.StartInfo = new ProcessStartInfo(me3Exe, $"profile show --file \"{profilePath}\"")
+            checkProc.StartInfo = new ProcessStartInfo(me3Exe, $"profile show --file {InstallerCore.QuoteWin32Arg(profilePath)}")
             {
                 WorkingDirectory = gameDir,
                 UseShellExecute = false,
@@ -330,10 +334,12 @@ internal static class Program
         // 2. Launch me3.exe with OS-inherited log file handle (runtime\logs\me3-session.log)
         //    so closing the launcher NEVER breaks me3's stdout/stderr pipes and post-3s output is preserved.
         var me3SessionLog = Path.Combine(logsDir, "me3-session.log");
+        var gameExePath = Path.Combine(gameDir, "eldenring.exe");
+        var me3LaunchArgs = InstallerCore.BuildMe3LaunchArguments(profilePath, gameExePath);
         var proc = InstallerCore.StartProcessWithLogFile(
-            me3Exe, $"launch --profile \"{profilePath}\"", gameDir, me3SessionLog,
+            me3Exe, me3LaunchArgs, gameDir, me3SessionLog,
             captureStdout: true, createNoWindow: true);
-        InstallerCore.AppendRotatedLog(root, "launcher.log", $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] started me3.exe pid={proc.Id} sessionLog={me3SessionLog}");
+        InstallerCore.AppendRotatedLog(root, "launcher.log", $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] started me3.exe pid={proc.Id} args={me3LaunchArgs} sessionLog={me3SessionLog}");
 
         var exitedEarly = proc.WaitForExit(3000);
         if (exitedEarly)

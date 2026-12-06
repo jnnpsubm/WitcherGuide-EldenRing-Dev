@@ -24,7 +24,7 @@ import numpy as np
 import slim_formats as _sf
 
 SHARD_SCHEMA = "ernav-ow-shards-v5-lossless"
-BLOCK_SCHEMA = "ernav-ow-blocks-v3"
+BLOCK_SCHEMA = "ernav-ow-blocks-v4-ceil"
 _DEFAULT_MAX_CACHED_SHARDS = 48
 
 
@@ -259,7 +259,7 @@ class CompactOwBlock:
         "id", "ox", "oz", "cs", "bw", "bh", "n",
         "cx", "cy", "cz", "rx0", "rx1", "rz0", "rz1",
         "clr", "native", "schema", "region_cells", "gate", "_gate_items", "B",
-        "first", "cells_floor",
+        "first", "cells_floor", "cells_ceil",
     )
 
     def __init__(self, bid: str, npz_path: pathlib.Path):
@@ -299,6 +299,7 @@ class CompactOwBlock:
             self._gate_items = gate_items
             self.first = z["first"]
             self.cells_floor = z["cells_floor"]
+            self.cells_ceil = z["cells_ceil"] if "cells_ceil" in z else None
 
     def floor_at(self, x: float, y: float, z: float, up: float = 0.45, down: float = 0.45):
         best = None
@@ -331,7 +332,9 @@ def ensure_compact_block(
     ec_p = src_root / "blocks" / bid / "cellmap.ecmp"
     if eb_p.is_file() and ec_p.is_file():
         dec = _sf.decode_block_eblk(eb_p.read_bytes())
-        _, _, first_c, cells_c = _sf.decode_cellmap_ecmp(ec_p.read_bytes(), need_poly=False)
+        _ec_raw = ec_p.read_bytes()
+        _ceil_omitted = bool(len(_ec_raw) >= 36 and (__import__("struct").unpack_from("<I", _ec_raw, 32)[0] & _sf.ECMP_FLAG_OMIT_CEIL))
+        _, _, first_c, cells_c = _sf.decode_cellmap_ecmp(_ec_raw, need_poly=False)
         obj = object.__new__(CompactOwBlock)
         obj.id = bid
         obj.ox, obj.oz, obj.cs = dec["ox"], dec["oz"], dec["cs"]
@@ -347,6 +350,7 @@ def ensure_compact_block(
         obj._gate_items = dec["gate_items"]
         obj.first = first_c
         obj.cells_floor = np.ascontiguousarray(cells_c["floor"], dtype=np.float32)
+        obj.cells_ceil = None if _ceil_omitted else np.ascontiguousarray(cells_c["ceil"], dtype=np.float32)
         return obj
     src_p = src_root / "blocks" / bid / "block.json.gz"
     if not src_p.is_file():
@@ -381,6 +385,7 @@ def ensure_compact_block(
             gate_str=np.array(g_str, dtype=str) if g_str else np.array([], dtype="<U1"),
             first=np.ascontiguousarray(blk.first, dtype=np.int32),
             cells_floor=np.ascontiguousarray(blk.cells["floor"], dtype=np.float32),
+            cells_ceil=np.ascontiguousarray(blk.cells["ceil"], dtype=np.float32),
         )
         try:
             os.replace(tmp_p, out_p)

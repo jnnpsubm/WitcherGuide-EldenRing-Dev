@@ -640,6 +640,157 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
             exe_idx = plan["me3LaunchArgs"].index("--exe")
             self.assertEqual(plan["me3LaunchArgs"][exe_idx + 1], f'"{fake_exe.resolve()}"')
 
+    def test_option_a_apply_update_scripts_and_all_four_guards(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory(prefix="wg-pfp-optA-") as td:
+            root = Path(td)
+            dist = root / "dist"
+            pub = root / "publish"
+            (dist / "app/nav").mkdir(parents=True)
+            (dist / "runtime/cache").mkdir(parents=True)
+            pub.mkdir()
+
+            same_b = b"same-content"
+            chg_b = b"new-router-code-v025"
+            add_b = b"new-file-v025"
+            keep_b = b""
+            (dist / "WitcherGuide.exe").write_bytes(b"MZ-WG-V025")
+            (dist / "app/nav/same.py").write_bytes(same_b)
+            (dist / "app/nav/router.py").write_bytes(chg_b)
+            (dist / "app/nav/helper.py").write_bytes(add_b)
+            (dist / "runtime/cache/.keep").write_bytes(keep_b)
+
+            cur_meta = {
+                "product": "女巫的指引 (WitcherGuide)",
+                "guideRelease": "agy-round211-dev",
+                "portableContentRelease": "agy-round211-dev-portable-abc",
+                "upstreamContentManifestSha": "sha211",
+                "packagerSha": "pack211",
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(b"MZ-WG-V025"),
+                    "app/nav/same.py": _sha256_bytes(same_b),
+                    "app/nav/router.py": _sha256_bytes(chg_b),
+                    "app/nav/helper.py": _sha256_bytes(add_b),
+                    "runtime/cache/.keep": _sha256_bytes(keep_b),
+                },
+            }
+            (dist / "release-meta.json").write_text(json.dumps(cur_meta, ensure_ascii=False), encoding="utf-8")
+            manifest = {"categories": [{"id": "guide_core"}], "items": [{"id": "guide_hud", "category": "guide_core", "required": True}]}
+
+            b020_json = pub / "release-meta-v0.2.0-alpha.json"
+            b020_meta = {
+                "product": "女巫的指引 (WitcherGuide)",
+                "guideRelease": "agy-round200-dev",
+                "portableContentRelease": "agy-round200-dev-portable-020",
+                "upstreamContentManifestSha": "sha200",
+                "packagerSha": "pack020",
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(b"MZ-WG-V020"),
+                    "app/nav/same.py": _sha256_bytes(same_b),
+                    "app/nav/router.py": _sha256_bytes(b"old-router-v020"),
+                    "app/nav/legacy.py": _sha256_bytes(b"obsolete-v020"),
+                    "runtime/cache/.keep": _sha256_bytes(keep_b),
+                },
+            }
+            b020_json.write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+
+            out_zip = pfp.resolve_update_zip_path(pub, "v0.2.5-alpha", None)
+            with mock.patch.object(pfp, "check_dist", return_value=(cur_meta, manifest)):
+                pfp.build_cumulative_update_zip(dist, out_zip, "v0.2.5-alpha", ["v0.2.0-alpha"], pub)
+
+            extracted = root / "extracted-update"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("Apply-Update.bat", names)
+                self.assertIn("Apply-Update.ps1", names)
+                self.assertIn("update-manifest.json", names)
+                um = json.loads(zf.read("update-manifest.json").decode("utf-8"))
+                self.assertEqual(um["schemaVersion"], 2)
+                self.assertEqual(um["minBaseVersion"], "v0.2.0-alpha")
+                self.assertEqual(um["compatibleBaselines"], ["v0.2.0-alpha"])
+                self.assertEqual(um["targetVersion"], "v0.2.5-alpha")
+                self.assertTrue(um["releaseMetaSha256"])
+                zf.extractall(extracted)
+
+            ps1 = extracted / "Apply-Update.ps1"
+
+            def run_apply(target_dir: Path | str, sim_procs: list[str] | None = None) -> subprocess.CompletedProcess:
+                target_str = str(target_dir)
+                cmd = [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1),
+                    "-TargetDir", target_str,
+                    "-NonInteractive",
+                ]
+                if sim_procs is not None:
+                    if sim_procs:
+                        cmd += ["-SimulatedRunningProcesses", ",".join(sim_procs)]
+                    else:
+                        # Pass empty array via wrapper so real running game/HUD on host never flakes this unit test
+                        ps_cmd = f"& '{str(ps1).replace(chr(39), chr(39)*2)}' -TargetDir '{target_str.replace(chr(39), chr(39)*2)}' -NonInteractive -SimulatedRunningProcesses @(); exit $LASTEXITCODE"
+                        return subprocess.run(
+                            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        )
+                return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+            # Verify Apply-Update.bat uses -STA for FolderBrowserDialog compatibility
+            bat_text = (extracted / "Apply-Update.bat").read_text(encoding="utf-8")
+            self.assertIn("-STA", bat_text)
+
+            # Guard 1a: Wrong/non-WitcherGuide directory refused (exit 3)
+            wrong_dir = root / "random-folder"
+            wrong_dir.mkdir()
+            r_wrong = run_apply(wrong_dir, [])
+            self.assertEqual(r_wrong.returncode, 3, f"Expected exit 3 for wrong dir:\n{r_wrong.stdout}\n{r_wrong.stderr}")
+
+            # Guard 1b: Unsupported old base version (v0.1.0-alpha) refused (exit 4)
+            bad_ver_dir = root / "old-v010"
+            (bad_ver_dir / "app").mkdir(parents=True)
+            (bad_ver_dir / "WitcherGuide.exe").write_bytes(b"MZ-V010")
+            (bad_ver_dir / "release-meta.json").write_text(
+                json.dumps({"guideRelease": "agy-round100-old", "portableContentRelease": "v0.1.0-alpha-old"}),
+                encoding="utf-8",
+            )
+            r_badver = run_apply(bad_ver_dir, [])
+            self.assertEqual(r_badver.returncode, 4, f"Expected exit 4 for unsupported base:\n{r_badver.stdout}\n{r_badver.stderr}")
+            self.assertEqual((bad_ver_dir / "WitcherGuide.exe").read_bytes(), b"MZ-V010")
+
+            # Prepare valid simulated v0.2.0-alpha install
+            sim = root / "WitcherGuide"
+            (sim / "app/nav").mkdir(parents=True)
+            (sim / "runtime").mkdir(parents=True)
+            (sim / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (sim / "app/nav/same.py").write_bytes(same_b)
+            (sim / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (sim / "app/nav/legacy.py").write_bytes(b"obsolete-v020")
+            (sim / "user-config.json").write_text('{"language":"zh","custom":true}\n', encoding="utf-8")
+            (sim / "runtime/progress.json").write_text('{"slot":1}\n', encoding="utf-8")
+            (sim / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+
+            # Guard 2: Running eldenring.exe / WitcherGuide.exe / MemoryProbe.exe refused (exit 5) without modifying install
+            for proc_name in ("eldenring", "WitcherGuide", "MemoryProbe"):
+                r_proc = run_apply(sim, [proc_name])
+                self.assertEqual(r_proc.returncode, 5, f"Expected exit 5 when {proc_name} running:\n{r_proc.stdout}\n{r_proc.stderr}")
+                self.assertEqual((sim / "app/nav/router.py").read_bytes(), b"old-router-v020")
+
+            # Happy path with trailing backslash (e.g. tab-completed path): applies update, preserves runtime/ & user-config.json, removes legacy.py, verifies SHA256
+            r_ok = run_apply(str(sim) + "\\", [])
+            self.assertEqual(r_ok.returncode, 0, f"Expected exit 0 with trailing backslash:\nSTDOUT:\n{r_ok.stdout}\nSTDERR:\n{r_ok.stderr}")
+            self.assertIn("v0.2.0-alpha -> v0.2.5-alpha", r_ok.stdout)
+            self.assertEqual((sim / "app/nav/router.py").read_bytes(), chg_b)
+            self.assertEqual((sim / "app/nav/helper.py").read_bytes(), add_b)
+            self.assertFalse((sim / "app/nav/legacy.py").exists())
+            self.assertEqual((sim / "user-config.json").read_text(encoding="utf-8").strip(), '{"language":"zh","custom":true}')
+            self.assertEqual((sim / "runtime/progress.json").read_text(encoding="utf-8").strip(), '{"slot":1}')
+
+            # Guard 4: Tampered payload file caught BEFORE overwriting healthy target install (exit 6, target intact!)
+            (extracted / "app/nav/router.py").write_bytes(b"CORRUPTED-BYTES")
+            r_corrupt = run_apply(sim, [])
+            self.assertEqual(r_corrupt.returncode, 6, f"Expected exit 6 on SHA256 mismatch:\n{r_corrupt.stdout}\n{r_corrupt.stderr}")
+            self.assertEqual((sim / "app/nav/router.py").read_bytes(), chg_b, "Corrupted update must not overwrite existing healthy file")
+
 
 if __name__ == "__main__":
     unittest.main()

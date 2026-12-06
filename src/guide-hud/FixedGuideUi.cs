@@ -79,13 +79,16 @@ sealed partial class Hud {
   if(ngAutoReset||freshSlotReset){todos.ResetCurrentSlot(freshSlotReset?"fresh-new-character":"ng-reset");Log("guide_auto_reset_new_journey",new{slot=fixedGuide.CurrentSlot,previousClearCount=prevClearCount,newClearCount=observedClearCount,playthrough=(observedClearCount??0)+1,guide=fixedGuide.Profile.id,reason=freshSlotReset?"fresh_chapel_character":"clear_count_incremented"});}
   else if(guideAutoSwitched){Log("guide_auto_selected_by_playthrough",new{slot=fixedGuide.CurrentSlot,clearCount=observedClearCount,playthrough=observedClearCount+1,guide=fixedGuide.Profile.id,module=fixedGuide.Module.id});}
   if(priorSlot!=fixedGuide.CurrentSlot||ngAutoReset||freshSlotReset||guideAutoSwitched){fixedActive="";fixedUiKey="";fixedWatch="";historyPrimed=false;seenFixedCompleted.Clear();worldMarkers?.ClearTargets();guideMap?.ClearTargets();}if(prior!=fixedGuide.Module.id||priorSlot!=fixedGuide.CurrentSlot||ngAutoReset||freshSlotReset||guideAutoSwitched)RefreshGuidePickers();
+  var inRemoteWorld=FixedGuide.IsRemoteWorld(sample);
+  if(sample.TryGetProperty("hp",out var liveHpEl)&&liveHpEl.ValueKind==JsonValueKind.Number&&liveHpEl.TryGetInt32(out var liveHpVal)&&liveHpVal<=0)worldMarkers?.NotifyPlayerDeath();
+  worldMarkers?.SetRemoteWorld(inRemoteWorld);
   var decision=doorDispatch.Resolve(fixedGuide,fixedGuide.Evaluate(sample,DateTimeOffset.UtcNow),sample);
   ObserveNatural(sample,decision);
-  var nearby=worldMarkers?.Settings.nearbyItems==true?nearbyCollectibles!.Observe(fixedGuide,sample,decision.kind=="active"?decision.step?.id:null):new NearbyResult(Array.Empty<WorldAnnotation>(),Array.Empty<string>(),0,"disabled");
+  var nearby=!inRemoteWorld&&worldMarkers?.Settings.nearbyItems==true?nearbyCollectibles!.Observe(fixedGuide,sample,decision.kind=="active"?decision.step?.id:null):new NearbyResult(Array.Empty<WorldAnnotation>(),Array.Empty<string>(),0,inRemoteWorld?"remote_world":"disabled");
   var nearestGraces=worldMarkers?.NearestGraces(decision.step)??Array.Empty<RecoveryGrace>();
   var activeTravelGrace=worldMarkers?.ActiveTravelGrace(decision.step);
   var nearestGraceFlags=nearestGraces.Select(g=>g.flag).Concat(activeTravelGrace!=null?new[]{activeTravelGrace.flag}:Array.Empty<string>());
-  var ids=fixedGuide.WatchIds().Concat(NpcSummonSigns.WatchIds(hudSummonSigns)).Concat(RyaManorApproach.Watch(decision.step?.id)).Concat(RoderikaRoundtableApproach.Watch(decision.step?.id)).Concat(NavigationCombatGate.WatchIds(map)).Concat(worldMarkers?.TraversalWatchIds()??Array.Empty<string>()).Concat(nearestGraceFlags).Concat(nearby.watchIds).Distinct().ToArray();var watch=string.Join(',',ids);if(watch!=fixedWatch){DetectorResearch.Watch(ids);fixedWatch=watch;}
+  var ids=fixedGuide.WatchIds().Concat(NpcSummonSigns.WatchIds(hudSummonSigns)).Concat(RyaManorApproach.Watch(decision.step?.id)).Concat(RoderikaRoundtableApproach.Watch(decision.step?.id)).Concat(AcademyGateApproach.Watch(decision.step?.id)).Concat(NavigationCombatGate.WatchIds(map)).Concat(worldMarkers?.TraversalWatchIds()??Array.Empty<string>()).Concat(nearestGraceFlags).Concat(nearby.watchIds).Distinct().ToArray();var watch=string.Join(',',ids);if(watch!=fixedWatch){DetectorResearch.Watch(ids);fixedWatch=watch;}
   worldMarkers?.SetSuppressedDoorOperations(fixedGuide.ManualSkipped.Select(s=>s.id).ToArray());
   visitSummary.Text=fixedGuide.VisitSummary;visitSummary.ToolTip=fixedGuide.VisitDescription;
   guideMap?.SetTraversalEnabled(worldMarkers?.Settings.pathDots==true);
@@ -93,6 +96,7 @@ sealed partial class Hud {
   var markerSteps=decision.kind=="active"&&decision.step!=null?(decision.step.collectionVisit!=null?fixedGuide.CollectionVisitSteps(decision.step):new[]{decision.step}.Concat(decision.next.Take(2)).ToArray()):Array.Empty<GuideStep>();
   markerSteps=rodPhase!=null?new[]{decision.step!}:decision.step?.instructionOnly==true?Array.Empty<GuideStep>():markerSteps.Where(s=>!s.instructionOnly&&fixedGuide.PrerequisitesMet(s)&&!fixedGuide.IsUnavailable(s)).ToArray();
   if(CalibrationTick(sample)){}   // manual calibration mode owns the world-marker target
+  else if(inRemoteWorld||decision.kind=="remote_world"){guideMap?.ClearTargets();worldMarkers?.ClearTargets();}
   else if(decision.kind=="visit_return"&&fixedGuide.ReturnAnchor is VisitAnchor returnAnchor){guideMap?.ClearTargets();worldMarkers?.SetReturnTarget(returnAnchor,sample);}
   else if(markerSteps.Length>0){guideMap?.SetTargets(markerSteps,sample,nearestGraces,activeTravelGrace);worldMarkers?.SetTargets(new[]{decision.step!},sample);}else{guideMap?.ClearTargets();worldMarkers?.ClearTargets();}
   worldMarkers?.SetAnnotations(nearby,sample);
@@ -104,26 +108,26 @@ sealed partial class Hud {
   var context=fixedGuide.Profile.id+":"+slot.GetInt32();
   if(context!=historyContext){historyContext=context;historyPrimed=false;seenFixedCompleted.Clear();}
   if(!historyPrimed&&decision.kind!="waiting"){
-   foreach(var s in fixedGuide.Completed){seenFixedCompleted.Add(s.id);if(s.plan!=null&&acceptance.Plan?.target==s.plan.target)todos.RecordDetectedCompletion(s.plan.instruction,true);}
+   foreach(var s in fixedGuide.Completed){seenFixedCompleted.Add(s.id);if(s.plan!=null&&acceptance.Plan?.target==s.plan.target)todos.RecordDetectedCompletion(s.plan.instruction,true,s.id);}
    historyPrimed=true;
   }else if(historyPrimed){
-   foreach(var done in fixedGuide.NewlyCompleted)if(done.plan!=null){todos.RecordDetectedCompletion(done.plan.instruction);Log("fixed_guide_completed",new{guide=fixedGuide.Profile.id,step=done.id,outOfOrder=done.id!=fixedActive});TrajectoryBuffer.FlushAsync(Hud.Root,"pickup:"+done.id);}
+   foreach(var done in fixedGuide.NewlyCompleted)if(done.plan!=null){todos.RecordDetectedCompletion(done.plan.instruction,false,done.id);Log("fixed_guide_completed",new{guide=fixedGuide.Profile.id,step=done.id,outOfOrder=done.id!=fixedActive});TrajectoryBuffer.FlushAsync(Hud.Root,"pickup:"+done.id);}
   }
   var ptPrefix=fixedGuide.Playthrough is int livePt?UiI18n.T($"第 {livePt} 周目 · ",livePt==1?"NG · ":$"NG+{livePt-1} · "):"";
-  state.Text=ptPrefix+(decision.kind switch{"active"=>UiI18n.T("攻略进行中 · 完成后自动补位","Active · Auto-Advancing"),"waiting"=>UiI18n.T("等待角色状态","Waiting for character"),"content_pending"=>UiI18n.T("后续路线待补齐","Route pending review"),"prerequisites_pending"=>UiI18n.T("等待前置进度","Waiting for prerequisites"),"story_unavailable"=>UiI18n.T("当前剧情阶段受限","Gated by story state"),"irreversible_pending"=>UiI18n.T("不可逆操作前检查未通过","Irreversible check pending"),"choice_pending"=>UiI18n.T("等你选择剧情分支","Choose story branch"),"visit_return"=>UiI18n.T("本次访问完成 · 回返接续","Visit complete · Return"),"visit_review_required"=>UiI18n.T("后续访问流程待复核","Visit review pending"),"guide_complete"=>UiI18n.T("本周目已全部收集完毕 · 可以开启新周目","Playthrough 100% Complete"),_=>UiI18n.T("已编排的目标已完成","Planned goals complete")});
-  bufferInfo.Text=decision.kind=="guide_complete"?UiI18n.T("全部章节已收齐 · 可以开启新周目","All chapters complete"):decision.kind=="visit_return"?UiI18n.T("返回入口后接续 · 按当前回程指引操作","Return to entrance to resume"):decision.step!=null?UiI18n.T($"显示 {1+Math.Min(2,decision.next.Count)} 条待办 · 按访问顺序接续",$"Showing {1+Math.Min(2,decision.next.Count)} tasks in visit order"):UiI18n.T("当前没有可下发的待办","No pending tasks");
+  state.Text=ptPrefix+(decision.kind switch{"active"=>UiI18n.T("攻略进行中 · 完成后自动补位","Active · Auto-Advancing"),"remote_world"=>UiI18n.T("入侵/协助世界中 · 已暂停指引","Invasion / Summon World · Nav Paused"),"waiting"=>UiI18n.T("等待角色状态","Waiting for character"),"content_pending"=>UiI18n.T("后续路线待补齐","Route pending review"),"prerequisites_pending"=>UiI18n.T("等待前置进度","Waiting for prerequisites"),"story_unavailable"=>UiI18n.T("当前剧情阶段受限","Gated by story state"),"irreversible_pending"=>UiI18n.T("不可逆操作前检查未通过","Irreversible check pending"),"choice_pending"=>UiI18n.T("等你选择剧情分支","Choose story branch"),"visit_return"=>UiI18n.T("本次访问完成 · 回返接续","Visit complete · Return"),"visit_review_required"=>UiI18n.T("后续访问流程待复核","Visit review pending"),"guide_complete"=>UiI18n.T("本周目已全部收集完毕 · 可以开启新周目","Playthrough 100% Complete"),_=>UiI18n.T("已编排的目标已完成","Planned goals complete")});
+  bufferInfo.Text=decision.kind=="guide_complete"?UiI18n.T("全部章节已收齐 · 可以开启新周目","All chapters complete"):decision.kind=="remote_world"?UiI18n.T("入侵/协助世界中 · 地面箭头已暂停，返回本世界自动恢复","Paused in invasion/summon world · Auto-resumes on return"):decision.kind=="visit_return"?UiI18n.T("返回入口后接续 · 按当前回程指引操作","Return to entrance to resume"):decision.step!=null?UiI18n.T($"显示 {1+Math.Min(2,decision.next.Count)} 条待办 · 按访问顺序接续",$"Showing {1+Math.Min(2,decision.next.Count)} tasks in visit order"):UiI18n.T("当前没有可下发的待办","No pending tasks");
   bufferInfo.ToolTip=UiI18n.GuideDescription(fixedGuide.Profile)+"\n"+UiI18n.ModuleCoverageNote(fixedGuide.Module);
   if(fixedActive.Length>0&&fixedGuide.Completed.Any(s=>s.id==fixedActive)){
    acceptance.Consume();fixedActive="";
   }
-  if(decision.step is GuideStep current&&current.id!=fixedActive){
-   fixedActive=current.id;chatGoal.SetLocal(current.plan!.instruction);acceptance.Install(current.plan,sample);todos.SetCurrent(current.plan.instruction);Log("fixed_guide_step",new{guide=fixedGuide.Profile.id,module=fixedGuide.Module.id,step=current.id,plan=current.plan});
+  if(decision.kind=="active"&&decision.step is GuideStep current&&current.id!=fixedActive){
+   fixedActive=current.id;chatGoal.SetLocal(current.plan!.instruction);acceptance.Install(current.plan,sample);todos.SetCurrent(current.plan.instruction,false,current.id);Log("fixed_guide_step",new{guide=fixedGuide.Profile.id,module=fixedGuide.Module.id,step=current.id,plan=current.plan});
   }
   var trackedCompletions=fixedGuide.Completed.Where(s=>s.trackAcrossChapters).Select(s=>new{s.id,s.title}).ToArray();
   var key=UiI18n.Language+":"+fixedGuide.BloodstainViewed+":"+decision.kind+":"+decision.step?.id+":"+rodPhase?.Id+":"+decision.completed+":"+showFixedOverview+":"+todos.Version+":"+string.Join(',',decision.next.Take(2).Select(s=>s.id))+":"+string.Join(',',trackedCompletions.Select(s=>s.id))+":"+string.Join("|",fixedGuide.VisitBacklog);
   var changed=key!=fixedUiKey;
   if(changed){fixedUiKey=key;completedRows.Children.Clear();foreach(var done in todos.Items.Where(x=>x.Done).TakeLast(1)){
-   var matchedStep=fixedGuide.Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.plan?.instruction==done.Text);
+   var matchedStep=ResolveCompletedStep(fixedGuide.Library,done);
    var title=matchedStep!=null?UiI18n.StepTitle(matchedStep):done.Text;
    completedRows.Children.Add(new TextBlock{Text="✓ "+title,TextWrapping=TextWrapping.NoWrap,TextTrimming=TextTrimming.CharacterEllipsis,MaxWidth=350,TextDecorations=TextDecorations.Strikethrough,Foreground=new SolidColorBrush(Color.FromRgb(145,160,175)),FontSize=11.5,Margin=new Thickness(0,0,0,4),ToolTip=matchedStep!=null?UiI18n.StepFullInstruction(matchedStep):done.Text});
   }File.WriteAllText(Path.Combine(Root,"fixed-guide-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,playthrough=fixedGuide.Playthrough,clearCount=fixedGuide.ClearCount,guide=fixedGuide.Profile.title,module=fixedGuide.Module.title,kind=decision.kind,current=decision.step?.id,decision.completed,decision.total,decision.unresolved,pendingChoice=fixedGuide.PendingChoice?.id,manualSkipped=fixedGuide.ManualSkipped.Select(s=>new{s.id,s.title}),detectedCompleted=fixedGuide.Completed.Select(s=>s.id),bloodstainViewed=fixedGuide.BloodstainViewed,next=decision.next.Select(s=>s.id),trackedCompletions,visitSummary=fixedGuide.VisitSummary,visitBacklog=fixedGuide.VisitBacklog,modelRequests=0}));}
@@ -142,8 +146,9 @@ sealed partial class Hud {
   UpdatePreparation(sample);
   navigationStatus.Text=worldMarkers?.NavigationStatus??UiI18n.T("导航：尚未初始化","Nav: Initializing");navigationStatus.ToolTip=worldMarkers?.RouteHint;
   UpdateSummonBanner(showFixedOverview?null:decision.step,sample);
-  graceReference.Text=showFixedOverview?"":rodPhase!=null?RoderikaRoundtableApproach.GraceAdvice(rodPhase,sample):NearestGraceAdvice.Text(decision.step,sample,nearestGraces,activeTravelGrace);graceReference.Visibility=graceReference.Text.Length==0?Visibility.Collapsed:Visibility.Visible;
-  if(!showFixedOverview&&worldMarkers?.ShowDisconnectedGrace==true&&decision.step is {} disconnectedStep){
+  var agOut=decision.kind=="active"?AcademyGateApproach.ResolveOutside(decision.step?.id,sample):null;
+  graceReference.Text=showFixedOverview||inRemoteWorld?"":rodPhase!=null?RoderikaRoundtableApproach.GraceAdvice(rodPhase,sample):agOut!=null?AcademyGateApproach.GraceAdvice(agOut,sample):NearestGraceAdvice.Text(decision.step,sample,nearestGraces,activeTravelGrace);graceReference.Visibility=graceReference.Text.Length==0?Visibility.Collapsed:Visibility.Visible;
+  if(!showFixedOverview&&!inRemoteWorld&&worldMarkers?.ShowDisconnectedGrace==true&&decision.step is {} disconnectedStep){
    var chosen=NearestGraceAdvice.Pick(disconnectedStep,sample,nearestGraces,activeTravelGrace);
    if(chosen!=null&&NearestGraceAdvice.Flags(disconnectedStep).Contains(chosen.flag)){
     navigationStatus.Text=graceReference.Text+UiI18n.T(" · 当前路线未连通"," · Route disconnected");
@@ -156,6 +161,7 @@ sealed partial class Hud {
   if(fixedGuide.ReturnHint.Length>0)note.Text=UiI18n.T(fixedGuide.ReturnHint+"。此处未完成探索保留，之后可传送回来。","Return to entrance to resume; remaining items here are preserved for later.");
   if(fixedGuide.Unavailable.Length>0)note.Text+=UiI18n.T(" 本段有 "+fixedGuide.Unavailable.Length+" 项受剧情状态限制，保留为未完成。",$" ({fixedGuide.Unavailable.Length} story-gated item(s) kept pending.)");
   if(fixedGuide.CurrentModuleCategorySkippedCount>0)note.Text+=UiI18n.T(" 本段已按收集筛选跳过 "+fixedGuide.CurrentModuleCategorySkippedCount+" 项。",$" ({fixedGuide.CurrentModuleCategorySkippedCount} filtered out in this section.)");
+  if(fixedGuide.CurrentModuleNgPlusSkippedCount>0)note.Text+=UiI18n.T(" 二周目+已自动跳过 "+fixedGuide.CurrentModuleNgPlusSkippedCount+" 件商人限量服装。",$" ({fixedGuide.CurrentModuleNgPlusSkippedCount} finite merchant armor item(s) auto-skipped in NG+.)");
   if(decision.kind=="active"&&worldMarkers?.RouteHint is {Length:>0} routeHint)note.Text=routeHint;
   if(rodPhase!=null)note.Text=UiI18n.T("剧情目标 · 已实时检测罗德莉卡／修古当前阶段并自动细分步骤。","Story objective · Live-tracking Roderika / Hewg dialogue phase automatically.");
   else if(decision.step?.instructionOnly==true)note.Text=UiI18n.T("剧情目标 · 按交谈完成标志自动推进。圆桌需从地图传送；未校准NPC坐标，当前使用文字方位指引。","Story objective · Auto-advances on dialogue flag. Follow text guidance.");
@@ -171,6 +177,11 @@ sealed partial class Hud {
 
   hint.ToolTip=rodPhase!=null?rodPhase.Title+"\n"+rodPhase.Instruction:decision.step!=null?UiI18n.StepFullInstruction(decision.step):hint.Text;
   next.Content=UiI18n.T("重新核对","Recheck");next.IsEnabled=true;
+ }
+ internal static GuideStep? ResolveCompletedStep(GuideLibrary lib,TodoEntry done){
+  var all=lib.modules.SelectMany(m=>m.steps);
+  if(!string.IsNullOrWhiteSpace(done.StepId))return all.FirstOrDefault(s=>s.id==done.StepId)??all.FirstOrDefault(s=>s.plan?.instruction==done.Text);
+  return all.FirstOrDefault(s=>s.plan?.instruction==done.Text);
  }
  void ApplyTransparentButtons(){
   EventManager.RegisterClassHandler(typeof(ComboBoxItem),UIElement.PreviewMouseLeftButtonUpEvent,new MouseButtonEventHandler((sender,e)=>{

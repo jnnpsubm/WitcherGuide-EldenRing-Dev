@@ -171,6 +171,11 @@ sealed class FeedbackStore {
    foreach(var name in new[]{"hud-bin/GuideTestHud.dll","navigation/route_server.py","data/guides/library.json","data/guides/visit-plans.json","data/guides/traversal-links.json","data/guides/door-links.json"})try{
     using var stream=File.OpenRead(Path.Combine(diagnosticRoot,name));versions[name]=Convert.ToHexString(SHA256.HashData(stream));
    }catch(Exception ex){failures.Add(name+"："+ex.GetType().Name);}
+   var nativeDll=ResolveNativeDllPath(diagnosticRoot);
+   if(nativeDll!=null)try{
+    using var stream=new FileStream(nativeDll,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);versions["elden_ground_guide.dll"]=Convert.ToHexString(SHA256.HashData(stream));
+   }catch(Exception ex){failures.Add("elden_ground_guide.dll："+ex.GetType().Name);}
+   else failures.Add("elden_ground_guide.dll：FileNotFoundException");
    Write("capture-info.json",new{openedAt=draft.openedAt,submittedAt=now,gameCapture=game.status,gameCapturedAt=game.capturedAt,game.width,game.height,gameImageBytes=game.image?.Length??0,gameImageSha256=game.image==null?null:Convert.ToHexString(SHA256.HashData(game.image)),guideCapture=draft.guideImage!=null,guideImageBytes=draft.guideImage?.Length??0,guideImageSha256=draft.guideImage==null?null:Convert.ToHexString(SHA256.HashData(draft.guideImage)),versions,missing=failures});
    var (playthrough,clearCount)=ExtractPlaythrough(draft.openedSnapshot,submittedSnapshot);
    var entry=new FeedbackEntry(id,now,kind,description,"待处理",draft.openedGoal,directory,categoryId:resolved.category?.id,categoryLabel:resolved.category?.label,categorySource:resolved.category==null?null:"user",priority:normalizedPriority,playthrough:playthrough,clearCount:clearCount);
@@ -180,6 +185,15 @@ sealed class FeedbackStore {
    // Preserve partial diagnostics for recovery; never claim submission succeeded.
    throw;
   }
+ }
+ static string? ResolveNativeDllPath(string diagnosticRoot){
+  foreach(var candidate in new[]{
+   Path.Combine(diagnosticRoot,"ground-guide/elden_ground_guide.dll"),
+   Path.Combine(diagnosticRoot,"elden_ground_guide.dll"),
+   Path.Combine(AppContext.BaseDirectory,"elden_ground_guide.dll"),
+   Path.GetFullPath(Path.Combine(diagnosticRoot,"../elden-ground-guide/bin-v45/elden_ground_guide.dll"))
+  })if(File.Exists(candidate))return candidate;
+  return null;
  }
  static void CopySmall(string source,string destination,long max,List<string> missing){
   try{File.WriteAllBytes(destination,ReadDiagnostic(source,max));}
@@ -248,6 +262,29 @@ sealed class FeedbackStore {
    if(ngSaved.playthrough!=3||ngSaved.clearCount!=2||!ngSaved.Display.Contains("[第3周目]")||!ngJson.Contains("\"playthrough\": 3")||!ngJson.Contains("\"clearCount\": 2"))throw new Exception("Playthrough did not persist or display");
    var ngMarked=store.UserMark(ngSaved,"withdraw");var ngListed=store.List().Single(x=>x.id==ngSaved.id);
    if(ngMarked.playthrough!=3||ngListed.playthrough!=3||ngListed.clearCount!=2)throw new Exception("UserMark lost playthrough metadata");
+   // P1-7: capture-info.json versions must record elden_ground_guide.dll SHA256 (portable ground-guide/, diagnosticRoot, AppContext.BaseDirectory, dev bin-v45/) even while shared-opened
+   var ggDir=Path.Combine(root,"ground-guide");Directory.CreateDirectory(ggDir);
+   var fakeDllPath=Path.Combine(ggDir,"elden_ground_guide.dll");
+   var fakeDllBytes=Encoding.UTF8.GetBytes("p1-7-native-dll-fixture");
+   File.WriteAllBytes(fakeDllPath,fakeDllBytes);
+   var expectedDllSha=Convert.ToHexString(SHA256.HashData(fakeDllBytes));
+   using(var _hold=new FileStream(fakeDllPath,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+    var dllSaved=store.Save("问题","原生DLL哈希测试",draft,snapshot,"测试目标",root).GetAwaiter().GetResult();
+    using var ciDoc=JsonDocument.Parse(File.ReadAllText(Path.Combine(dllSaved.folder,"capture-info.json")));
+    if(!ciDoc.RootElement.GetProperty("versions").TryGetProperty("elden_ground_guide.dll",out var gotSha)||gotSha.GetString()!=expectedDllSha)
+     throw new Exception("capture-info.json missing or mismatched portable ground-guide/elden_ground_guide.dll SHA256");
+   }
+   Directory.Delete(ggDir,true);
+   var rootDllBytes=Encoding.UTF8.GetBytes("p1-7-root-dll-fixture");
+   var rootDllPath=Path.Combine(root,"elden_ground_guide.dll");
+   File.WriteAllBytes(rootDllPath,rootDllBytes);
+   var expectedRootSha=Convert.ToHexString(SHA256.HashData(rootDllBytes));
+   var rootDllSaved=store.Save("问题","根目录原生DLL哈希测试",draft,snapshot,"测试目标",root).GetAwaiter().GetResult();
+   using(var ciDoc2=JsonDocument.Parse(File.ReadAllText(Path.Combine(rootDllSaved.folder,"capture-info.json")))){
+    if(!ciDoc2.RootElement.GetProperty("versions").TryGetProperty("elden_ground_guide.dll",out var gotSha2)||gotSha2.GetString()!=expectedRootSha)
+     throw new Exception("capture-info.json missing or mismatched root elden_ground_guide.dll SHA256");
+   }
+   File.Delete(rootDllPath);
   }finally{Directory.Delete(root,true);}
   FeedbackWindow.EnglishUiTests();
  }

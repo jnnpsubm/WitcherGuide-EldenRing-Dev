@@ -182,10 +182,11 @@ internal static class Program {
      // Recheck identity roots to reject a load transition during the read.
      if(reader.Int(player+0x6d0)!=map||reader.Pointer(worldGlobal)!=w||reader.Pointer(w+0x1e508)!=player||reader.Pointer(dataGlobal)!=data||reader.Pointer(data+8)!=playerData)throw new Exception("Snapshot changed during sampling");
      int? saveSlot=null;
-     if(KnownBuilds.Has(exeHash!))try{var slot=reader.Int(reader.Pointer(baseAddress+KnownBuilds.Rva(exeHash!,0x3d6d988,0x3d709a8))+0xac0);if(slot>=0&&slot<=9)saveSlot=slot;}catch{}
+     (bool known,bool online,bool remote) sessionState=(false,false,false);
+     if(KnownBuilds.Has(exeHash!))try{var gameMan=reader.Pointer(baseAddress+KnownBuilds.Rva(exeHash!,0x3d6d988,0x3d709a8));var gmBlock=reader.Read(gameMan+0xac0,0x10c);var slot=BitConverter.ToInt32(gmBlock,0);if(slot>=0&&slot<=9)saveSlot=slot;sessionState=ParseSessionState(gmBlock);}catch{}
      int? clearCount=null,playthrough=null;
      if(KnownBuilds.Has(exeHash!))try{var cc=ParseClearCount(reader.Read(data+0x120,0x1a));if(cc is int c){clearCount=c;playthrough=c+1;}}catch{}
-     Console.WriteLine(JsonSerializer.Serialize(new {type="sample",at=DateTimeOffset.UtcNow,elapsedMs=until.ElapsedMilliseconds,saveSlot,clearCount,playthrough,level,hp,maxHp,stats,ui=MenuState.Read(reader,menuGlobal),combat=CombatState.Read(reader,baseAddress,exeHash!),presentation=PresentationState.Read(reader,feGlobal,menuGlobal,remoGlobal),map=$"m{(map>>24)&255:D2}_{(map>>16)&255:D2}_{(map>>8)&255:D2}_{map&255:D2}",position=new {x,y,z},positionSource="current_block_position",motion,flags,flagsReadMs,flagsRequested=flagIds.Length,flagReadError,geometry,geometryLiveKnown,geometryLiveError,preparation,groundLoot=nearbyGroundLoot,movingPassages,movingPassageError,liveTrackedTargets=liveTracked,liveTrackedTargetError=liveTrackedError,geometryDetails=args.Contains("--geometry-details")?liveGeometry?.Details:null,validation="candidate",autoAdvanceAllowed=false}));
+     Console.WriteLine(JsonSerializer.Serialize(new {type="sample",at=DateTimeOffset.UtcNow,elapsedMs=until.ElapsedMilliseconds,saveSlot,clearCount,playthrough,session=new{sessionState.known,sessionState.online,sessionState.remote},level,hp,maxHp,stats,ui=MenuState.Read(reader,menuGlobal),combat=CombatState.Read(reader,baseAddress,exeHash!),presentation=PresentationState.Read(reader,feGlobal,menuGlobal,remoGlobal),map=$"m{(map>>24)&255:D2}_{(map>>16)&255:D2}_{(map>>8)&255:D2}_{map&255:D2}",position=new {x,y,z},positionSource="current_block_position",motion,flags,flagsReadMs,flagsRequested=flagIds.Length,flagReadError,geometry,geometryLiveKnown,geometryLiveError,preparation,groundLoot=nearbyGroundLoot,movingPassages,movingPassageError,liveTrackedTargets=liveTracked,liveTrackedTargetError=liveTrackedError,geometryDetails=args.Contains("--geometry-details")?liveGeometry?.Details:null,validation="candidate",autoAdvanceAllowed=false}));
     }catch(InvalidOperationException){throw;}
     catch(Exception e){Console.WriteLine(JsonSerializer.Serialize(new {type="unavailable",message=e.Message,ui=MenuState.Read(reader,menuGlobal),presentation=PresentationState.Read(reader,feGlobal,menuGlobal,remoGlobal),autoAdvanceAllowed=false}));}
     var intervalAt=Array.IndexOf(args,"--interval-ms");Thread.Sleep(intervalAt>=0?Math.Clamp(int.Parse(args[intervalAt+1]),20,1000):200);
@@ -223,6 +224,14 @@ internal static class Program {
   var clear=overrideFlag!=0?own:raw;
   return clear is >=0 and <=9999?clear:null;
  }
+ // Verified in GameMan+0xac0..0xbcc (matching EldenSaveHotkeys Game.cs): +0xbc8 online, +0xbca remote (NPC invasion / red-sign assist / phantom guest world).
+ internal static (bool known,bool online,bool remote) ParseSessionState(ReadOnlySpan<byte> gameManBlock){
+  if(gameManBlock.Length<0x10b)return (false,false,false);
+  var online=gameManBlock[0xbc8-0xac0];
+  var remote=gameManBlock[0xbca-0xac0];
+  if(online>1||remote>1)return (false,false,false);
+  return (true,online!=0,remote!=0);
+ }
  static void SelfTest(){
   if(Scan(new byte[]{0x48,1,3,0x48,2,3},"48 ? 03").Count!=2)throw new Exception("Wildcard test failed");
   if(Scan(new byte[]{1,2},"01 02 03").Count!=0)throw new Exception("Boundary test failed");
@@ -236,7 +245,12 @@ internal static class Program {
   BitConverter.GetBytes(5).CopyTo(b,0x10);b[0x19]=1;if(ParseClearCount(b)!=5)throw new Exception("Multiplayer override clearCount failed");
   b[0x19]=2;if(ParseClearCount(b)!=null)throw new Exception("Invalid override byte accepted");
   b[0x19]=0;BitConverter.GetBytes(10000).CopyTo(b,0);if(ParseClearCount(b)!=null)throw new Exception("Out-of-range clearCount accepted");
-  Console.WriteLine("5 pattern/cache scanner tests and 5 playthrough clearCount tests passed");
+  var gm=new byte[0x10c];
+  if(ParseSessionState(gm)!=(true,false,false))throw new Exception("Local session state failed");
+  gm[0xbca-0xac0]=1;if(ParseSessionState(gm)!=(true,false,true))throw new Exception("NPC invasion/remote session state failed");
+  gm[0xbc8-0xac0]=1;if(ParseSessionState(gm)!=(true,true,true))throw new Exception("Online remote session state failed");
+  gm[0xbca-0xac0]=2;if(ParseSessionState(gm).known)throw new Exception("Invalid remote byte accepted");
+  Console.WriteLine("5 pattern/cache scanner tests, 5 playthrough clearCount tests, and 4 session state tests passed");
  }
 }
 sealed class Reader:IDisposable {

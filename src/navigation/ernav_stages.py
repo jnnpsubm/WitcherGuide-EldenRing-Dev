@@ -547,6 +547,16 @@ def _planner_checkpoint() -> None:
         pass
 
 
+_BCACHE_SCHEMA = "ernav-bcache-v1-r212"
+
+
+def _bcache_path_for(mesh):
+    cp = getattr(mesh, "_cache_path", None)
+    if cp is None or len(getattr(mesh, "sub_mids", (mesh.mid,))) != 1:
+        return None
+    return cp.with_name(f"{cp.stem}.bcache-v1.npz")
+
+
 def _get_mesh_base_cache(mesh) -> dict:
     cached = getattr(mesh, "_base_edge_cache", None)
     if cached is not None:
@@ -557,145 +567,205 @@ def _get_mesh_base_cache(mesh) -> dict:
     centres = mesh.centres
     nbase = len(src)
     nwalk = nbase - mesh.ledges_used
-    if nbase:
-        cs = centres[src]
-        cd = centres[dst]
-        cost_full = np.linalg.norm(cs - cd, axis=1)
-        if nwalk > 0:
-            w_dcy = (cd[:nwalk, 1] - cs[:nwalk, 1]).astype(np.float32)
-            w_dh = np.hypot(cd[:nwalk, 0] - cs[:nwalk, 0], cd[:nwalk, 2] - cs[:nwalk, 2]).astype(np.float32)
-            steep_sill_mask = (
-                (np.abs(w_dcy) >= 0.56)
-                | ((np.abs(w_dcy) >= 0.49) & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.78))
-                | ((np.abs(w_dcy) >= 0.41) & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.88))
-            )
-            blk_m = getattr(mesh, "block", None)
-            if blk_m is not None and hasattr(blk_m, "rx0"):
-                su_w, dv_w = src[:nwalk], dst[:nwalk]
-                ox0_w = np.maximum(blk_m.rx0[su_w], blk_m.rx0[dv_w])
-                ox1_w = np.minimum(blk_m.rx1[su_w], blk_m.rx1[dv_w])
-                oz0_w = np.maximum(blk_m.rz0[su_w], blk_m.rz0[dv_w])
-                oz1_w = np.minimum(blk_m.rz1[su_w], blk_m.rz1[dv_w])
-                # R208: exact portal-interval walk distance prevents elongated strip centers
-                # from inflating transverse crossings while keeping all sill/clearance guards intact.
-                wx_su = blk_m.rx1[su_w] - blk_m.rx0[su_w]
-                wz_su = blk_m.rz1[su_w] - blk_m.rz0[su_w]
-                wx_dv = blk_m.rx1[dv_w] - blk_m.rx0[dv_w]
-                wz_dv = blk_m.rz1[dv_w] - blk_m.rz0[dv_w]
-                elong_su = (np.maximum(wx_su, wz_su) >= 4.0) & (np.maximum(wx_su, wz_su) >= 4.0 * np.maximum(0.1, np.minimum(wx_su, wz_su)))
-                elong_dv = (np.maximum(wx_dv, wz_dv) >= 4.0) & (np.maximum(wx_dv, wz_dv) >= 4.0 * np.maximum(0.1, np.minimum(wx_dv, wz_dv)))
-                touch_w = (ox0_w <= ox1_w + 0.05) & (oz0_w <= oz1_w + 0.05) & (elong_su | elong_dv) & (np.abs(w_dcy) <= 0.35)
-                if np.any(touch_w):
-                    cx_su, cx_dv = blk_m.cx[su_w], blk_m.cx[dv_w]
-                    cz_su, cz_dv = blk_m.cz[su_w], blk_m.cz[dv_w]
-                    dx_pw = (
-                        np.maximum(0.0, np.maximum(ox0_w - cx_su, cx_su - ox1_w))
-                        + np.maximum(0.0, np.maximum(ox0_w - cx_dv, cx_dv - ox1_w))
-                    )
-                    dz_pw = (
-                        np.maximum(0.0, np.maximum(oz0_w - cz_su, cz_su - oz1_w))
-                        + np.maximum(0.0, np.maximum(oz0_w - cz_dv, cz_dv - oz1_w))
-                    )
-                    d_port_w = np.sqrt(dx_pw * dx_pw + w_dcy.astype(np.float64) ** 2 + dz_pw * dz_pw)
-                    cost_full[:nwalk] = np.where(touch_w, np.maximum(0.05, d_port_w), cost_full[:nwalk])
-                corner_only_step = (ox1_w <= ox0_w + 0.01) & (oz1_w <= oz0_w + 0.01) & (np.abs(w_dcy) >= 0.35)
-                narrow_portal_step = (
-                    (np.maximum(ox1_w - ox0_w, oz1_w - oz0_w) <= 0.26)
-                    & (np.abs(w_dcy) >= 0.45)
-                    & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.70)
+
+    bc_path = _bcache_path_for(mesh)
+    loaded_static = False
+    roof_bridges: list[tuple[int, int, np.ndarray, np.ndarray, float]] = []
+    if bc_path is not None and bc_path.is_file() and nbase > 0:
+        try:
+            with np.load(bc_path, allow_pickle=False) as zb:
+                if (
+                    "schema" in zb.files
+                    and str(zb["schema"][0]) == _BCACHE_SCHEMA
+                    and int(zb["nbase"][0]) == nbase
+                    and int(zb["nwalk"][0]) == nwalk
+                ):
+                    cost_full = zb["cost_full"].astype(np.float64, copy=False)
+                    w_dcy = zb["w_dcy"]
+                    steep_sill_mask = zb["steep_sill_mask"].astype(bool, copy=False)
+                    cell_order = zb["cell_order"]
+                    cell_key_sorted = zb["cell_key_sorted"]
+                    arc_x_lo = zb["arc_x_lo"]
+                    arc_x_hi = zb["arc_x_hi"]
+                    mid_x_f32 = zb["mid_x"]
+                    mid_y = zb["mid_y"]
+                    mid_z_f32 = zb["mid_z"]
+                    dedup_idx = zb["dedup_idx"]
+                    if "rb_uv" in zb.files and len(zb["rb_uv"]):
+                        rb_uv, rb_pa, rb_pb, rb_w = zb["rb_uv"], zb["rb_pa"], zb["rb_pb"], zb["rb_w"]
+                        roof_bridges = [
+                            (int(rb_uv[i, 0]), int(rb_uv[i, 1]), rb_pa[i], rb_pb[i], float(rb_w[i]))
+                            for i in range(len(rb_uv))
+                        ]
+                    loaded_static = True
+        except MemoryError:
+            raise
+        except Exception as _ex_bc:
+            if _ex_bc.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                raise
+            loaded_static = False
+
+    if not loaded_static:
+        if nbase:
+            cs = centres[src]
+            cd = centres[dst]
+            cost_full = np.linalg.norm(cs - cd, axis=1)
+            if nwalk > 0:
+                w_dcy = (cd[:nwalk, 1] - cs[:nwalk, 1]).astype(np.float32)
+                w_dh = np.hypot(cd[:nwalk, 0] - cs[:nwalk, 0], cd[:nwalk, 2] - cs[:nwalk, 2]).astype(np.float32)
+                steep_sill_mask = (
+                    (np.abs(w_dcy) >= 0.56)
+                    | ((np.abs(w_dcy) >= 0.49) & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.78))
+                    | ((np.abs(w_dcy) >= 0.41) & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.88))
                 )
-                if np.any(corner_only_step) or np.any(narrow_portal_step):
-                    steep_sill_mask = steep_sill_mask | corner_only_step | narrow_portal_step
-            if np.any(steep_sill_mask):
-                cost_full[:nwalk] = np.where(steep_sill_mask, cost_full[:nwalk] + 52.0, cost_full[:nwalk])
-            if blk_m is not None and hasattr(blk_m, "cells") and hasattr(blk_m, "first") and blk_m.bw > 0 and blk_m.bh > 0:
-                non_touch = np.flatnonzero((ox0_w > ox1_w + 0.01) | (oz0_w > oz1_w + 0.01))
-                if len(non_touch):
-                    mx_nt = 0.5 * (ox0_w[non_touch] + ox1_w[non_touch])
-                    mz_nt = 0.5 * (oz0_w[non_touch] + oz1_w[non_touch])
-                    my_nt = 0.5 * (blk_m.cy[su_w[non_touch]] + blk_m.cy[dv_w[non_touch]])
-                    cxi = np.floor((mx_nt - blk_m.ox) / blk_m.cs).astype(np.int64)
-                    czi = np.floor((mz_nt - blk_m.oz) / blk_m.cs).astype(np.int64)
-                    for idx_nt, wi_nt in enumerate(non_touch):
-                        gx_i, gz_i = int(cxi[idx_nt]), int(czi[idx_nt])
-                        if 0 <= gx_i < blk_m.bw and 0 <= gz_i < blk_m.bh:
-                            cell_i = gz_i * blk_m.bw + gx_i
-                            f0_i, f1_i = int(blk_m.first[cell_i]), int(blk_m.first[cell_i + 1])
-                            if f0_i == f1_i or all(
-                                int(blk_m.cells["poly"][ci]) < 0
-                                for ci in range(f0_i, f1_i)
-                                if abs(float(blk_m.cells["floor"][ci]) - float(my_nt[idx_nt])) <= 1.2
-                            ):
-                                cost_full[wi_nt] += 22.0
-            import ernav_router as _er_p01
-            cost_full[:nwalk] = _er_p01.compute_dungeon_clearance_edge_cost(
-                blk_m, src[:nwalk], dst[:nwalk], cost_full[:nwalk], nwalk=nwalk, clr_cost=DUNGEON_CLR_COST
-            )
+                blk_m = getattr(mesh, "block", None)
+                if blk_m is not None and hasattr(blk_m, "rx0"):
+                    su_w, dv_w = src[:nwalk], dst[:nwalk]
+                    ox0_w = np.maximum(blk_m.rx0[su_w], blk_m.rx0[dv_w])
+                    ox1_w = np.minimum(blk_m.rx1[su_w], blk_m.rx1[dv_w])
+                    oz0_w = np.maximum(blk_m.rz0[su_w], blk_m.rz0[dv_w])
+                    oz1_w = np.minimum(blk_m.rz1[su_w], blk_m.rz1[dv_w])
+                    # R208: exact portal-interval walk distance prevents elongated strip centers
+                    # from inflating transverse crossings while keeping all sill/clearance guards intact.
+                    wx_su = blk_m.rx1[su_w] - blk_m.rx0[su_w]
+                    wz_su = blk_m.rz1[su_w] - blk_m.rz0[su_w]
+                    wx_dv = blk_m.rx1[dv_w] - blk_m.rx0[dv_w]
+                    wz_dv = blk_m.rz1[dv_w] - blk_m.rz0[dv_w]
+                    elong_su = (np.maximum(wx_su, wz_su) >= 4.0) & (np.maximum(wx_su, wz_su) >= 4.0 * np.maximum(0.1, np.minimum(wx_su, wz_su)))
+                    elong_dv = (np.maximum(wx_dv, wz_dv) >= 4.0) & (np.maximum(wx_dv, wz_dv) >= 4.0 * np.maximum(0.1, np.minimum(wx_dv, wz_dv)))
+                    touch_w = (ox0_w <= ox1_w + 0.05) & (oz0_w <= oz1_w + 0.05) & (elong_su | elong_dv) & (np.abs(w_dcy) <= 0.35)
+                    if np.any(touch_w):
+                        cx_su, cx_dv = blk_m.cx[su_w], blk_m.cx[dv_w]
+                        cz_su, cz_dv = blk_m.cz[su_w], blk_m.cz[dv_w]
+                        dx_pw = (
+                            np.maximum(0.0, np.maximum(ox0_w - cx_su, cx_su - ox1_w))
+                            + np.maximum(0.0, np.maximum(ox0_w - cx_dv, cx_dv - ox1_w))
+                        )
+                        dz_pw = (
+                            np.maximum(0.0, np.maximum(oz0_w - cz_su, cz_su - oz1_w))
+                            + np.maximum(0.0, np.maximum(oz0_w - cz_dv, cz_dv - oz1_w))
+                        )
+                        d_port_w = np.sqrt(dx_pw * dx_pw + w_dcy.astype(np.float64) ** 2 + dz_pw * dz_pw)
+                        cost_full[:nwalk] = np.where(touch_w, np.maximum(0.05, d_port_w), cost_full[:nwalk])
+                    corner_only_step = (ox1_w <= ox0_w + 0.01) & (oz1_w <= oz0_w + 0.01) & (np.abs(w_dcy) >= 0.35)
+                    narrow_portal_step = (
+                        (np.maximum(ox1_w - ox0_w, oz1_w - oz0_w) <= 0.26)
+                        & (np.abs(w_dcy) >= 0.45)
+                        & (np.abs(w_dcy) / np.maximum(w_dh, 0.25) >= 0.70)
+                    )
+                    if np.any(corner_only_step) or np.any(narrow_portal_step):
+                        steep_sill_mask = steep_sill_mask | corner_only_step | narrow_portal_step
+                if np.any(steep_sill_mask):
+                    cost_full[:nwalk] = np.where(steep_sill_mask, cost_full[:nwalk] + 52.0, cost_full[:nwalk])
+                if blk_m is not None and hasattr(blk_m, "cells") and hasattr(blk_m, "first") and blk_m.bw > 0 and blk_m.bh > 0:
+                    non_touch = np.flatnonzero((ox0_w > ox1_w + 0.01) | (oz0_w > oz1_w + 0.01))
+                    if len(non_touch):
+                        mx_nt = 0.5 * (ox0_w[non_touch] + ox1_w[non_touch])
+                        mz_nt = 0.5 * (oz0_w[non_touch] + oz1_w[non_touch])
+                        my_nt = 0.5 * (blk_m.cy[su_w[non_touch]] + blk_m.cy[dv_w[non_touch]])
+                        cxi = np.floor((mx_nt - blk_m.ox) / blk_m.cs).astype(np.int64)
+                        czi = np.floor((mz_nt - blk_m.oz) / blk_m.cs).astype(np.int64)
+                        inb_nt = (cxi >= 0) & (cxi < blk_m.bw) & (czi >= 0) & (czi < blk_m.bh)
+                        ib_nt = np.flatnonzero(inb_nt)
+                        if len(ib_nt):
+                            cid_nt = czi[ib_nt] * blk_m.bw + cxi[ib_nt]
+                            f0_nt = blk_m.first[cid_nt]
+                            cnt_nt = blk_m.first[cid_nt + 1] - f0_nt
+                            has_ok_nt = np.zeros(len(ib_nt), dtype=bool)
+                            max_d_nt = int(cnt_nt.max()) if len(cnt_nt) else 0
+                            act_nt = np.flatnonzero(cnt_nt > 0)
+                            poly_nt = blk_m.cells["poly"]
+                            flr_nt = blk_m.cells["floor"]
+                            my_ib = my_nt[ib_nt]
+                            for d_nt in range(max_d_nt):
+                                if not len(act_nt):
+                                    break
+                                if d_nt > 0:
+                                    act_nt = act_nt[(cnt_nt[act_nt] > d_nt) & (~has_ok_nt[act_nt])]
+                                    if not len(act_nt):
+                                        break
+                                k_nt = f0_nt[act_nt] + d_nt
+                                ok_d = (poly_nt[k_nt] >= 0) & (np.abs(flr_nt[k_nt] - my_ib[act_nt]) <= 1.2)
+                                if np.any(ok_d):
+                                    has_ok_nt[act_nt[ok_d]] = True
+                            bad_nt = ib_nt[~has_ok_nt]
+                            if len(bad_nt):
+                                cost_full[non_touch[bad_nt]] += 22.0
+                _planner_checkpoint()
+                import ernav_router as _er_p01
+                cost_full[:nwalk] = _er_p01.compute_dungeon_clearance_edge_cost(
+                    blk_m, src[:nwalk], dst[:nwalk], cost_full[:nwalk], nwalk=nwalk, clr_cost=DUNGEON_CLR_COST
+                )
+            else:
+                w_dcy = np.empty(0, dtype=np.float32)
+                steep_sill_mask = np.empty(0, dtype=bool)
+            if mesh.ledges_used:
+                _planner_checkpoint()
+                anchor = mesh.ledge_anchors
+                lk = mesh.ledge_kind
+                drop_h = np.maximum(0.0, mesh.ledge_drop)
+                rise_h = np.maximum(0.0, -mesh.ledge_drop)
+                l_dcy = (cd[nwalk:, 1] - cs[nwalk:, 1]).astype(np.float32)
+                l_steep_walk = (lk == "walk") & (np.abs(l_dcy) >= 0.38)
+                # R196 (Ticket 20261201-214530-cf6b803d): mirror overworld >9m / >12m near-lethal drop penalties in dungeons
+                # so safe stairs/lifts are always preferred over dangerous 10-15m baked drop chains.
+                l_drop_pen = (
+                    85.0
+                    + np.minimum(80.0, 2.0 * np.maximum(0.0, drop_h - 2.0) ** 2)
+                    + np.where(drop_h > 9.0, 220.0 + 25.0 * (drop_h - 9.0), np.where(drop_h > 6.0, 60.0 * (drop_h - 6.0) / 3.0, 0.0))
+                    + np.where(drop_h > 12.0, 500.0 + 120.0 * (drop_h - 12.0), 0.0)
+                )
+                l_pen = np.where(
+                    lk == "walk",
+                    np.where(l_steep_walk, 52.0, 0.0),
+                    np.where(
+                        lk == "drop",
+                        l_drop_pen,
+                        np.where(lk == "jump_up", 80.0 + np.minimum(24.0, 8.0 * rise_h), 90.0),
+                    ),
+                )
+                cost_full[nwalk:] = (
+                    np.linalg.norm(cs[nwalk:] - anchor[:, 0], axis=1)
+                    + np.linalg.norm(anchor[:, 0] - anchor[:, 1], axis=1)
+                    + np.linalg.norm(anchor[:, 1] - cd[nwalk:], axis=1)
+                    + l_pen
+                )
+                import ernav_router as _er_p01_l
+                cost_full[nwalk:] = _er_p01_l.penalize_wall_piercing_walk_ledges(
+                    getattr(mesh, "block", None), mesh.offset, anchor, lk, getattr(mesh, "doors", ()), cost_full[nwalk:]
+                )
+            _planner_checkpoint()
+            mid_x = 0.5 * (cs[:, 0] + cd[:, 0])
+            mid_y = (0.5 * (cs[:, 1] + cd[:, 1])).astype(np.float32)
+            mid_z = 0.5 * (cs[:, 2] + cd[:, 2])
+            mid_x_f32 = mid_x.astype(np.float32)
+            mid_z_f32 = mid_z.astype(np.float32)
+            gx_c = np.floor(mid_x / 12.0).astype(np.int64) + 32768
+            gz_c = np.floor(mid_z / 12.0).astype(np.int64) + 32768
+            cell_key = (gx_c << 20) | gz_c
+            cell_order = np.argsort(cell_key, kind="mergesort").astype(np.int32)
+            cell_key_sorted = cell_key[cell_order]
+            arc_x_lo = np.minimum(cs[:, 0], cd[:, 0]).astype(np.float32)
+            arc_x_hi = np.maximum(cs[:, 0], cd[:, 0]).astype(np.float32)
+            _planner_checkpoint()
+            # Packed (src, dst) int64 key + float32 cost lexsort (~2.5x faster than 4-tuple lexsort on 11M edges)
+            uv_key = (src.astype(np.int64) << 32) | dst.astype(np.int64)
+            base_lex = np.lexsort((cost_full.astype(np.float32, copy=False), uv_key))
+            uv_ord = uv_key[base_lex]
+            uniq_b = np.r_[True, uv_ord[:-1] != uv_ord[1:]]
+            dedup_idx = base_lex[uniq_b].astype(np.int32)
         else:
+            cost_full = np.empty(0, dtype=np.float64)
             w_dcy = np.empty(0, dtype=np.float32)
             steep_sill_mask = np.empty(0, dtype=bool)
-        if mesh.ledges_used:
-            anchor = mesh.ledge_anchors
-            lk = mesh.ledge_kind
-            drop_h = np.maximum(0.0, mesh.ledge_drop)
-            rise_h = np.maximum(0.0, -mesh.ledge_drop)
-            l_dcy = (cd[nwalk:, 1] - cs[nwalk:, 1]).astype(np.float32)
-            l_steep_walk = (lk == "walk") & (np.abs(l_dcy) >= 0.38)
-            # R196 (Ticket 20261201-214530-cf6b803d): mirror overworld >9m / >12m near-lethal drop penalties in dungeons
-            # so safe stairs/lifts are always preferred over dangerous 10-15m baked drop chains.
-            l_drop_pen = (
-                85.0
-                + np.minimum(80.0, 2.0 * np.maximum(0.0, drop_h - 2.0) ** 2)
-                + np.where(drop_h > 9.0, 220.0 + 25.0 * (drop_h - 9.0), np.where(drop_h > 6.0, 60.0 * (drop_h - 6.0) / 3.0, 0.0))
-                + np.where(drop_h > 12.0, 500.0 + 120.0 * (drop_h - 12.0), 0.0)
-            )
-            l_pen = np.where(
-                lk == "walk",
-                np.where(l_steep_walk, 52.0, 0.0),
-                np.where(
-                    lk == "drop",
-                    l_drop_pen,
-                    np.where(lk == "jump_up", 80.0 + np.minimum(24.0, 8.0 * rise_h), 90.0),
-                ),
-            )
-            cost_full[nwalk:] = (
-                np.linalg.norm(cs[nwalk:] - anchor[:, 0], axis=1)
-                + np.linalg.norm(anchor[:, 0] - anchor[:, 1], axis=1)
-                + np.linalg.norm(anchor[:, 1] - cd[nwalk:], axis=1)
-                + l_pen
-            )
-            import ernav_router as _er_p01_l
-            cost_full[nwalk:] = _er_p01_l.penalize_wall_piercing_walk_ledges(
-                getattr(mesh, "block", None), mesh.offset, anchor, lk, getattr(mesh, "doors", ()), cost_full[nwalk:]
-            )
-        mid_x = 0.5 * (cs[:, 0] + cd[:, 0])
-        mid_y = (0.5 * (cs[:, 1] + cd[:, 1])).astype(np.float32)
-        mid_z = 0.5 * (cs[:, 2] + cd[:, 2])
-        mid_x_f32 = mid_x.astype(np.float32)
-        mid_z_f32 = mid_z.astype(np.float32)
-        gx_c = np.floor(mid_x / 12.0).astype(np.int64) + 32768
-        gz_c = np.floor(mid_z / 12.0).astype(np.int64) + 32768
-        cell_key = (gx_c << 20) | gz_c
-        cell_order = np.argsort(cell_key, kind="mergesort").astype(np.int32)
-        cell_key_sorted = cell_key[cell_order]
-        arc_x_lo = np.minimum(cs[:, 0], cd[:, 0]).astype(np.float32)
-        arc_x_hi = np.maximum(cs[:, 0], cd[:, 0]).astype(np.float32)
-        base_lex = np.lexsort((np.arange(nbase, dtype=np.int32), cost_full, dst, src))
-        s_ord, d_ord = src[base_lex], dst[base_lex]
-        uniq_b = np.r_[True, (s_ord[:-1] != s_ord[1:]) | (d_ord[:-1] != d_ord[1:])]
-        dedup_idx = base_lex[uniq_b].astype(np.int32)
-    else:
-        cost_full = np.empty(0, dtype=np.float64)
-        w_dcy = np.empty(0, dtype=np.float32)
-        steep_sill_mask = np.empty(0, dtype=bool)
-        cell_order = np.empty(0, dtype=np.int32)
-        cell_key_sorted = np.empty(0, dtype=np.int64)
-        arc_x_lo = np.empty(0, dtype=np.float32)
-        arc_x_hi = np.empty(0, dtype=np.float32)
-        mid_x_f32 = np.empty(0, dtype=np.float32)
-        mid_y = np.empty(0, dtype=np.float32)
-        mid_z_f32 = np.empty(0, dtype=np.float32)
-        dedup_idx = np.empty(0, dtype=np.int32)
+            cell_order = np.empty(0, dtype=np.int32)
+            cell_key_sorted = np.empty(0, dtype=np.int64)
+            arc_x_lo = np.empty(0, dtype=np.float32)
+            arc_x_hi = np.empty(0, dtype=np.float32)
+            mid_x_f32 = np.empty(0, dtype=np.float32)
+            mid_y = np.empty(0, dtype=np.float32)
+            mid_z_f32 = np.empty(0, dtype=np.float32)
+            dedup_idx = np.empty(0, dtype=np.int32)
 
     sep_labels, sep_pairs = _separated_poly_components(mesh)
     if mesh.ledges_used and sep_labels is not None and sep_pairs:
@@ -766,9 +836,9 @@ def _get_mesh_base_cache(mesh) -> dict:
     else:
         tight_pairs = [(int(a), int(b)) for a, b in mesh_pairs]
 
-    roof_bridges: list[tuple[int, int, np.ndarray, np.ndarray, float]] = []
     if (
-        blk_tp is not None
+        not loaded_static
+        and blk_tp is not None
         and hasattr(blk_tp, "cells")
         and hasattr(blk_tp, "first")
         and getattr(blk_tp, "bw", 0) > 0
@@ -778,6 +848,7 @@ def _get_mesh_base_cache(mesh) -> dict:
         nm_fp = _sf.resolve_navmesh_file(_NAVMESH_ROOT / f"{mesh.mid}.json")
         if nm_fp is not None:
             try:
+                _planner_checkpoint()
                 nm_doc = _jcached(nm_fp)
                 nm_verts = np.asarray(nm_doc.get("vertices") or (), dtype=np.float64)
                 nm_polys = nm_doc.get("polygons") or ()
@@ -789,7 +860,15 @@ def _get_mesh_base_cache(mesh) -> dict:
                         dtype=np.float64,
                     )
                     fpoly_nm = blk_tp.resolve_many(fc_nm + mesh.offset, r=0.55, up=0.9, down=0.9)
-                    adj_uv = set(zip(src.tolist(), dst.tolist()))
+                    # Packed int64 sorted adjacency lookup (~30x faster and 18x less RAM than 11M-tuple Python set)
+                    adj_keys_s = np.sort((src.astype(np.int64) << 32) | dst.astype(np.int64)) if len(src) else np.empty(0, dtype=np.int64)
+                    n_adj_k = len(adj_keys_s)
+                    def _has_adj_uv(u_q: int, v_q: int) -> bool:
+                        if not n_adj_k:
+                            return False
+                        qk = (u_q << 32) | v_q
+                        pos = int(np.searchsorted(adj_keys_s, qk))
+                        return pos < n_adj_k and int(adj_keys_s[pos]) == qk
                     walk_comp = None
                     if nwalk > 0 and blk_tp.n > 0:
                         from scipy.sparse import csr_matrix
@@ -808,7 +887,7 @@ def _get_mesh_base_cache(mesh) -> dict:
                             if fb_n <= fa_n or fb_n >= len(fpoly_nm):
                                 continue
                             v_rb = int(fpoly_nm[fb_n])
-                            if v_rb < 0 or u_rb == v_rb or (u_rb, v_rb) in adj_uv or (u_rb, v_rb) in seen_rb:
+                            if v_rb < 0 or u_rb == v_rb or _has_adj_uv(u_rb, v_rb) or (u_rb, v_rb) in seen_rb:
                                 continue
                             if sep_labels is not None and (int(sep_labels[u_rb]), int(sep_labels[v_rb])) in sep_pairs:
                                 continue
@@ -914,8 +993,47 @@ def _get_mesh_base_cache(mesh) -> dict:
                                         w_ar = max(0.05, float(math.dist(mesh.centres[u_rb], pa_rb) + math.dist(pa_rb, pb_rb) + math.dist(pb_rb, mesh.centres[v_rb])) + 4.0)
                                         roof_bridges.append((u_rb, v_rb, pa_rb, pb_rb, w_ar))
                                         roof_bridges.append((v_rb, u_rb, pb_rb, pa_rb, w_ar))
-            except Exception:
+            except MemoryError:
+                raise
+            except Exception as _ex_rb:
+                if _ex_rb.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                    raise
                 roof_bridges = []
+
+    if not loaded_static and bc_path is not None and nbase >= 50_000:
+        try:
+            bc_path.parent.mkdir(parents=True, exist_ok=True)
+            bc_arrays = {
+                "schema": np.array([_BCACHE_SCHEMA], dtype="<U32"),
+                "nbase": np.array([nbase], dtype=np.int64),
+                "nwalk": np.array([nwalk], dtype=np.int64),
+                "cost_full": cost_full.astype(np.float32, copy=False),
+                "w_dcy": w_dcy.astype(np.float32, copy=False),
+                "steep_sill_mask": steep_sill_mask.astype(np.uint8, copy=False),
+                "cell_order": cell_order.astype(np.int32, copy=False),
+                "cell_key_sorted": cell_key_sorted.astype(np.int64, copy=False),
+                "arc_x_lo": arc_x_lo.astype(np.float32, copy=False),
+                "arc_x_hi": arc_x_hi.astype(np.float32, copy=False),
+                "mid_x": mid_x_f32.astype(np.float32, copy=False),
+                "mid_y": mid_y.astype(np.float32, copy=False),
+                "mid_z": mid_z_f32.astype(np.float32, copy=False),
+                "dedup_idx": dedup_idx.astype(np.int32, copy=False),
+            }
+            if roof_bridges:
+                bc_arrays["rb_uv"] = np.asarray([(r[0], r[1]) for r in roof_bridges], dtype=np.int32)
+                bc_arrays["rb_pa"] = np.asarray([r[2] for r in roof_bridges], dtype=np.float64)
+                bc_arrays["rb_pb"] = np.asarray([r[3] for r in roof_bridges], dtype=np.float64)
+                bc_arrays["rb_w"] = np.asarray([r[4] for r in roof_bridges], dtype=np.float64)
+            tmp_bc = bc_path.with_name(f".{bc_path.stem}.{os.getpid()}.tmp.npz")
+            with tmp_bc.open("wb") as fh:
+                np.savez(fh, **bc_arrays)
+            os.replace(tmp_bc, bc_path)
+        except MemoryError:
+            raise
+        except Exception as _ex_bcs:
+            if _ex_bcs.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                raise
+            pass
 
     cached = {
         "cost_full": cost_full,
@@ -964,12 +1082,13 @@ def _fast_crossing_indices(mesh, closed, crosses_door) -> np.ndarray:
             round(float(door["yaw"]), 4),
             round(float(door.get("halfWidth", 1.5)), 4),
             round(float(door.get("height", 3.0)), 4),
+            round(float(door.get("minYOffset", -0.5)), 4),
             round(float(door.get("halfDepth", 0.25)), 4),
             tuple(round(float(v), 4) for v in rot) if rot else (),
         )
         hits = dcache.get(dkey)
         if hits is None:
-            radius = float(door["halfWidth"]) + float(door["height"]) + float(door.get("halfDepth", 0.25)) + 0.5
+            radius = float(door["halfWidth"]) + max(float(door["height"]), abs(float(door.get("minYOffset", -0.5)))) + float(door.get("halfDepth", 0.25)) + 0.5
             x0, y0, z0 = float(pos[0]), float(pos[1]), float(pos[2])
             cand = np.flatnonzero((arc_x_lo <= x0 + radius) & (arc_x_hi >= x0 - radius))
             if len(cand):
@@ -5863,46 +5982,10 @@ def plan_with_ernav_stages(
 
     req_eff = apply_reviewed_action_blocks(_NAVMESH_ROOT, dict(req), world)
 
-    # 5a. Eager travel-handoffs.json (evaluated before cross-world rejection, matching route_server.plan_once lines 561-603)
-    if not req_eff.get("_skipEagerHandoff"):
-        th_res = _try_ernav_eager_travel_handoff(req_eff, world, start_w, tw, target_w)
-        if th_res is not None:
-            walk_ok = th_res.pop("_walkFirstAllowed", False)
-            if walk_ok:
-                # R178: walking first; the authored grace warp becomes an optional hint when the player can walk there.
-                walk = plan_with_ernav_stages(
-                    dict(req_eff, _skipEagerHandoff=True),
-                    core_plan_fn,
-                    engine_tag=engine_tag,
-                    ernav_region=ernav_region,
-                    authoritative_failures=False,
-                    fail_state_fn=fail_state_fn,
-                )
-                if (
-                    walk is not None
-                    and walk.get("state") == "ready"
-                    and not walk.get("partialRoute")
-                    and len(walk.get("points") or ()) >= 2
-                ):
-                    pts_w = walk["points"]
-                    walk_len = sum(math.dist(pts_w[i], pts_w[i + 1]) for i in range(len(pts_w) - 1))
-                    if walk_len <= WALK_FIRST_MAX_M:
-                        walk["optionalHandoff"] = {
-                            "id": th_res.get("handoffId"),
-                            "operation": th_res.get("operation"),
-                            "handoffGrace": th_res.get("handoffGrace"),
-                            "walkMeters": round(walk_len, 1),
-                        }
-                        return _stamp(walk, authoritative=True)
-            return _stamp(th_res, authoritative=True)
-
-    # 5b. Upper Rold Secret Medallion stone corridor -> m30_20_00_00 (ticket 4b0aea4e)
-    if not req.get("_crossWorldLeg"):
-        rold_res = _try_ernav_rold_secret_upper_corridor(req_eff, world, start_w, tw, target_w, _sub_plan)
-        if rold_res is not None:
-            return _stamp(finalize_stage_operations(rold_res, req_eff, start_w), authoritative=True)
-
-    # 5c. Waygate stage & cross-map lift transports (evaluated BEFORE cross-world rejection so cross-world waygates/lifts work!)
+    # 5a0. Active-source waygate stage (R213 ticket 20261206-154523-3ce07b27):
+    # If the player is already inside an authored waygate's sourceBounds (e.g. respawned at Four Belfries
+    # after dying on Farum Azula's isolated island m13_00), route directly on the ground into the waygate
+    # instead of returning a text-only travel_handoff! Outside sourceBounds, 5a travel-handoff still runs.
     gid = str(req_eff.get("goalId") or "")
     original_target = list(target_w)
     import ernav_router as _er_wg
@@ -5951,6 +6034,46 @@ def plan_with_ernav_stages(
         f_st_wg = fail_state_fn() if fail_state_fn else "navmesh_disconnected"
         return _fail_reply(f_st_wg)
 
+    # 5a. Eager travel-handoffs.json (evaluated before cross-world rejection, matching route_server.plan_once lines 561-603)
+    if not req_eff.get("_skipEagerHandoff"):
+        th_res = _try_ernav_eager_travel_handoff(req_eff, world, start_w, tw, target_w)
+        if th_res is not None:
+            walk_ok = th_res.pop("_walkFirstAllowed", False)
+            if walk_ok:
+                # R178: walking first; the authored grace warp becomes an optional hint when the player can walk there.
+                walk = plan_with_ernav_stages(
+                    dict(req_eff, _skipEagerHandoff=True),
+                    core_plan_fn,
+                    engine_tag=engine_tag,
+                    ernav_region=ernav_region,
+                    authoritative_failures=False,
+                    fail_state_fn=fail_state_fn,
+                )
+                if (
+                    walk is not None
+                    and walk.get("state") == "ready"
+                    and not walk.get("partialRoute")
+                    and len(walk.get("points") or ()) >= 2
+                ):
+                    pts_w = walk["points"]
+                    walk_len = sum(math.dist(pts_w[i], pts_w[i + 1]) for i in range(len(pts_w) - 1))
+                    if walk_len <= WALK_FIRST_MAX_M:
+                        walk["optionalHandoff"] = {
+                            "id": th_res.get("handoffId"),
+                            "operation": th_res.get("operation"),
+                            "handoffGrace": th_res.get("handoffGrace"),
+                            "walkMeters": round(walk_len, 1),
+                        }
+                        return _stamp(walk, authoritative=True)
+            return _stamp(th_res, authoritative=True)
+
+    # 5b. Upper Rold Secret Medallion stone corridor -> m30_20_00_00 (ticket 4b0aea4e)
+    if not req.get("_crossWorldLeg"):
+        rold_res = _try_ernav_rold_secret_upper_corridor(req_eff, world, start_w, tw, target_w, _sub_plan)
+        if rold_res is not None:
+            return _stamp(finalize_stage_operations(rold_res, req_eff, start_w), authoritative=True)
+
+    # 5c. Cross-map lift transports (evaluated BEFORE cross-world rejection so cross-world lifts work!)
     cm_pre = _try_ernav_cross_map_transport(req_eff, world, start_w, target_w, core_plan_fn)
     if cm_pre is not None:
         return _stamp(cm_pre, authoritative=True)

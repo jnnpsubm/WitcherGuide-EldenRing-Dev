@@ -55,9 +55,10 @@ sealed class WorldMarkerBridge:IDisposable {
  static Dictionary<string,VisitNavigation> LoadVisitPolicies(){using var d=JsonDocument.Parse(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/visit-plans.json")));return d.RootElement.GetProperty("policies").EnumerateArray().ToDictionary(p=>p.GetProperty("stepId").GetString()!,p=>new VisitNavigation(p.GetProperty("mode").GetString()!,p.GetProperty("allowedTransitions").Deserialize<string[]>()!,p.GetProperty("maxAutomaticDrop").GetSingle()));}
  sealed record RouteCorridor(string[] stepIds,AccessRegion bounds);
  static RouteCorridor[] LoadCorridors(){try{using var d=JsonDocument.Parse(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/visit-plans.json")));return d.RootElement.GetProperty("rules").Deserialize<RouteCorridor[]>()??Array.Empty<RouteCorridor>();}catch{return Array.Empty<RouteCorridor>();}}
- readonly GuideAccessStage[] accessStages=GuideAccessStages.Load();readonly NavigationCombatGate combatGate=new();bool combatHidden=false;bool gameMenuOpen;readonly OfflineNavigator offline;bool ownsOffline=true;readonly CancellationTokenSource stop=new();readonly Task runTask;readonly object gate=new();readonly string session=Guid.NewGuid().ToString("N");
- readonly WorldTargetLibrary? library;readonly string settingsPath=Path.Combine(Hud.Root,"world-markers-settings.json");
- WorldTarget[] selected=Array.Empty<WorldTarget>();long updated;ulong sequence;volatile bool connected;bool disposed;
+ readonly GuideAccessStage[] accessStages=GuideAccessStages.Load();readonly NavigationCombatGate combatGate=new();bool combatHidden=false;bool remoteWorldHidden=false;bool gameMenuOpen;readonly OfflineNavigator offline;bool ownsOffline=true;readonly CancellationTokenSource stop=new();readonly Task runTask;readonly object gate=new();readonly string session=Guid.NewGuid().ToString("N");
+ public void SetRemoteWorld(bool inRemoteWorld){lock(gate)remoteWorldHidden=inRemoteWorld;}
+ readonly WorldTargetLibrary? library;readonly Dictionary<string,string[]> targetMapsByStep=new();readonly string settingsPath=Path.Combine(Hud.Root,"world-markers-settings.json");
+ WorldTarget[] selected=Array.Empty<WorldTarget>();string[] upcomingPrefetchMaps=Array.Empty<string>();long updated;ulong sequence;volatile bool connected;bool disposed;
  int loadRunning,attemptedPid;WorldAnnotation[] selectedAnnotations=Array.Empty<WorldAnnotation>();long annotationsUpdated;
  string currentMap="";float[]? currentPosition;
  string missingWorldTargets="";
@@ -224,13 +225,67 @@ sealed class WorldMarkerBridge:IDisposable {
    ?$"Initializing offline navigation map{(tag.Length>0?$" ({tag})":"")} (first launch may take 1–2 min; elapsed {s:0}s)..."
    :$"正在初始化离线导航地图{(tag.Length>0?$"（{tag}）":"")}，首次加载可能需要 1–2 分钟，完成后将自动显示导航线（已耗时 {s:0} 秒）…";
  }
- public bool ShowDisconnectedGrace=>Settings.pathDots&&Connected&&offline.WaitReason.Length==0&&renderReason!="drawing_ready"&&(offline.State is "navmesh_disconnected" or "endpoint_off_navmesh" or "different_coordinate_world" or "planner_timeout");
- public string NavigationStatus {get{if(videoRouteActive&&activeVideoRoute!=null&&Settings.pathDots&&Connected&&renderReason=="drawing_ready")return "导航 [非ERNav·视频线]：攻略线路已就绪，待实走验收";var connectionSeconds=ConnectionWaitSeconds;var curRoute=offline.Current;var badge=EngineBadge(curRoute);string pMap;float[]? pPos;WorldTarget? fbTarget;lock(gate){pMap=currentMap;pPos=currentPosition;fbTarget=selected.FirstOrDefault();}var distSuffix=FormatRemainingDistanceSuffix(ComputeRemainingMeters(pMap,pPos,curRoute,fbTarget));return !Settings.pathDots?UiI18n.T("导航：已关闭","Nav: Off"):offline.State=="initializing"?FormatColdInitStatus(offline.InitializingSeconds,offline.PlanningStage):!Connected?UiI18n.T($"导航：等待绘制组件连接 · {connectionSeconds:0} 秒",$"Nav: Connecting DX12 overlay · {connectionSeconds:0}s"):renderReason=="game_not_foreground"?UiI18n.T($"导航：游戏在后台 · {(Environment.TickCount64-renderReasonSince)/1000d:0} 秒",$"Nav: Game in background · {(Environment.TickCount64-renderReasonSince)/1000d:0}s"):offline.WaitReason.Length>0?UiI18n.T($"导航：{offline.WaitReason} · {offline.WaitSeconds:0} 秒",$"Nav: {UiI18n.TranslateRouteHint(offline.WaitReason)} · {offline.WaitSeconds:0}s"):offline.IsColdInitializing?FormatColdInitStatus(offline.InitializingSeconds,offline.PlanningStage):offline.State=="planning"?UiI18n.T($"导航：正在计算 · {offline.PlanningSeconds:0} 秒"+(curRoute!=null?$" · 保留有效路线 {badge}":""),$"Nav: Planning · {offline.PlanningSeconds:0}s"+(curRoute!=null?$" · Holding {badge}":"")):offline.State=="travel_handoff"?UiI18n.T("导航：需先完成接驳 · ","Nav: Travel handoff · ")+(UiI18n.TranslateTravelHint(offline.TravelHint,offline.TravelGrace?.flag,offline.TravelGrace?.name)??""):offline.State=="ready"?(transitionKind=="upper_wall_approach"?UiI18n.T($"导航 {badge}：仅入口段已生成，尚未到物品{distSuffix}",$"Nav {badge}: Entrance approach only{distSuffix}"):UiI18n.T($"导航 {badge}：路线已生成{distSuffix}",$"Nav {badge}: Route ready{distSuffix}")):offline.State=="no_active_target"?UiI18n.T($"导航：当前没有待前往目标 · {offline.StateSeconds:0} 秒",$"Nav: No active target · {offline.StateSeconds:0}s"):offline.State=="not_requested"?UiI18n.T($"导航：等待当前位置／目标 · {offline.StateSeconds:0} 秒",$"Nav: Waiting for position/target · {offline.StateSeconds:0}s"):UiI18n.T("导航：","Nav: ")+RouteHint;}}
+ internal static string FormatTimeoutRetryStatus(int attempt,int maxAttempts,bool? english=null){
+  bool en=english??IsEnglishUi();
+  var a=Math.Clamp(attempt,1,Math.Max(1,maxAttempts));
+  return en
+   ?$"Loading large dungeon map, auto-retrying ({a}/{maxAttempts})..."
+   :$"正在加载大型地牢地图，自动重试中（第 {a}/{maxAttempts} 次）…";
+ }
+ internal static string NormalizeTileMapId(string map,float[]? position=null){
+  var m=(map??"").Trim();
+  if(m.Length!=12||!(m.StartsWith("m60_",StringComparison.Ordinal)||m.StartsWith("m61_",StringComparison.Ordinal)))return m;
+  if(position is {Length:3}&&position.All(float.IsFinite)){
+   var origin=WorldMapFrame.Origin(m);
+   int tx=(int)Math.Floor((position[0]+origin[0]+128.0)/256.0);
+   int tz=(int)Math.Floor((position[2]+origin[2]+128.0)/256.0);
+   if(tx>=0&&tx<100&&tz>=0&&tz<100)return $"{m[..3]}_{tx:D2}_{tz:D2}_00";
+  }
+  if(int.TryParse(m.AsSpan(4,2),out var rx)&&int.TryParse(m.AsSpan(7,2),out var rz)&&int.TryParse(m.AsSpan(10,2),out var rlv)){
+   int lv=rlv>=16?(rlv&15):rlv;
+   if(lv is 1 or 2){
+    int scale=1<<lv;
+    int tx=rx*scale+(scale/2);int tz=rz*scale+(scale/2);
+    if(tx>=0&&tx<100&&tz>=0&&tz<100)return $"{m[..3]}_{tx:D2}_{tz:D2}_00";
+   }
+  }
+  return m;
+ }
+ internal static string[] ExtractPrefetchMaps(string activeMap,IEnumerable<GuideStep> upcomingSteps,IReadOnlyDictionary<string,string[]> mapsByStep,int maxCount=3){
+  if(string.IsNullOrEmpty(activeMap)||activeMap.Length!=12||mapsByStep.Count==0)return Array.Empty<string>();
+  static bool TryTile(string m,out string world,out int tx,out int tz){
+   world="";tx=0;tz=0;
+   if(m.Length!=12||!(m.StartsWith("m60_",StringComparison.Ordinal)||m.StartsWith("m61_",StringComparison.Ordinal)))return false;
+   world=m[..3];
+   return int.TryParse(m.AsSpan(4,2),out tx)&&int.TryParse(m.AsSpan(7,2),out tz);
+  }
+  var normActive=NormalizeTileMapId(activeMap);
+  var activeIsOw=TryTile(normActive,out var activeWorld,out var ax,out var az);
+  var seen=new HashSet<string>(StringComparer.Ordinal);
+  var result=new List<string>();
+  foreach(var step in upcomingSteps.Take(5)){
+   if(step==null||!mapsByStep.TryGetValue(step.id,out var stepMaps))continue;
+   foreach(var rawM in stepMaps){
+    var m=NormalizeTileMapId(rawM);
+    if(string.IsNullOrEmpty(m)||m.Length!=12||m==normActive||!seen.Add(m))continue;
+    if(TryTile(m,out var mw,out var mx,out var mz)){
+     // Skip nearby overworld tiles in the same world; prefetch dungeons, cross-world, or distant tiles (>=3 tiles away).
+     if(activeIsOw&&mw==activeWorld&&Math.Abs(mx-ax)+Math.Abs(mz-az)<3)continue;
+    }
+    result.Add(m);
+    if(result.Count>=maxCount)return result.ToArray();
+   }
+  }
+  return result.ToArray();
+ }
+ public bool ShowDisconnectedGrace=>Settings.pathDots&&Connected&&offline.WaitReason.Length==0&&renderReason!="drawing_ready"&&!offline.IsRetryingTimeout&&(offline.State is "navmesh_disconnected" or "endpoint_off_navmesh" or "different_coordinate_world" or "planner_timeout");
+ public string NavigationStatus {get{bool isRemote;lock(gate){isRemote=remoteWorldHidden;}if(isRemote)return UiI18n.T("导航：当前处于入侵/协助世界，已暂停指引（返回本世界后自动恢复）","Nav: Paused in invasion/summon world (auto-resumes on return)");if(videoRouteActive&&activeVideoRoute!=null&&Settings.pathDots&&Connected&&renderReason=="drawing_ready")return "导航 [非ERNav·视频线]：攻略线路已就绪，待实走验收";var connectionSeconds=ConnectionWaitSeconds;var curRoute=offline.Current;var badge=EngineBadge(curRoute);string pMap;float[]? pPos;WorldTarget? fbTarget;lock(gate){pMap=currentMap;pPos=currentPosition;fbTarget=selected.FirstOrDefault();}var distSuffix=FormatRemainingDistanceSuffix(ComputeRemainingMeters(pMap,pPos,curRoute,fbTarget));return !Settings.pathDots?UiI18n.T("导航：已关闭","Nav: Off"):offline.State=="initializing"?FormatColdInitStatus(offline.InitializingSeconds,offline.PlanningStage):!Connected?UiI18n.T($"导航：等待绘制组件连接 · {connectionSeconds:0} 秒",$"Nav: Connecting DX12 overlay · {connectionSeconds:0}s"):renderReason=="game_not_foreground"?UiI18n.T($"导航：游戏在后台 · {(Environment.TickCount64-renderReasonSince)/1000d:0} 秒",$"Nav: Game in background · {(Environment.TickCount64-renderReasonSince)/1000d:0}s"):offline.WaitReason.Length>0?UiI18n.T($"导航：{offline.WaitReason} · {offline.WaitSeconds:0} 秒",$"Nav: {UiI18n.TranslateRouteHint(offline.WaitReason)} · {offline.WaitSeconds:0}s"):offline.IsRetryingTimeout?FormatTimeoutRetryStatus(offline.TimeoutRetryAttempt,OfflineNavigator.MaxTimeoutRetries):offline.IsColdInitializing?FormatColdInitStatus(offline.InitializingSeconds,offline.PlanningStage):offline.State=="planning"?UiI18n.T($"导航：正在计算 · {offline.PlanningSeconds:0} 秒"+(curRoute!=null?$" · 保留有效路线 {badge}":""),$"Nav: Planning · {offline.PlanningSeconds:0}s"+(curRoute!=null?$" · Holding {badge}":"")):offline.State=="travel_handoff"?UiI18n.T("导航：需先完成接驳 · ","Nav: Travel handoff · ")+(UiI18n.TranslateTravelHint(offline.TravelHint,offline.TravelGrace?.flag,offline.TravelGrace?.name)??""):offline.State=="ready"?(transitionKind=="upper_wall_approach"?UiI18n.T($"导航 {badge}：仅入口段已生成，尚未到物品{distSuffix}",$"Nav {badge}: Entrance approach only{distSuffix}"):UiI18n.T($"导航 {badge}：路线已生成{distSuffix}",$"Nav {badge}: Route ready{distSuffix}")):offline.State=="no_active_target"?UiI18n.T($"导航：当前没有待前往目标 · {offline.StateSeconds:0} 秒",$"Nav: No active target · {offline.StateSeconds:0}s"):offline.State=="not_requested"?UiI18n.T($"导航：等待当前位置／目标 · {offline.StateSeconds:0} 秒",$"Nav: Waiting for position/target · {offline.StateSeconds:0}s"):UiI18n.T("导航：","Nav: ")+RouteHint;}}
  public string RouteHint => UiI18n.TranslateRouteHint(RouteHintZh);
  string RouteHintZh{get{
   if(offline.ManifestDriftWarning is {Length:>0} driftWarn)return driftWarn;
   if(Settings.pathDots&&videoRouteActive&&activeVideoRoute!=null)return activeVideoRoute.operation??"按连续橙线前进；本段待实走验收。";
   if(Settings.pathDots&&offline.State=="travel_handoff")return UiI18n.TranslateTravelHint(offline.TravelHint,offline.TravelGrace?.flag,offline.TravelGrace?.name)??UiI18n.T("按本步骤提示前往中转赐福，抵达后继续导航。","Fast travel to the recommended Site of Grace, then follow ground guidance.");
+  if(Settings.pathDots&&offline.IsRetryingTimeout)return FormatTimeoutRetryStatus(offline.TimeoutRetryAttempt,OfflineNavigator.MaxTimeoutRetries);
   if(Settings.pathDots&&(offline.State=="initializing"||offline.IsColdInitializing))return FormatColdInitStatus(offline.InitializingSeconds,offline.PlanningStage);
   if(Settings.pathDots&&offline.State=="planning"&&offline.Current==null)return "正在计算本地通路；跨区域首次加载可能较慢，目标保持不变。";
   if((Settings.pathDots||Settings.enabled)&&liveTrackingHint.StartsWith("实时检测：",StringComparison.Ordinal))return Settings.pathDots&&offline.Current?.operation is {Length:>0} op?liveTrackingHint+" "+op:liveTrackingHint;
@@ -259,15 +314,15 @@ sealed class WorldMarkerBridge:IDisposable {
   recoveryTitles=(preloadedGuide??FixedGuide.Load()).modules.SelectMany(m=>m.steps).GroupBy(s=>s.id).ToDictionary(g=>g.Key,g=>g.First().title);
   attemptedPid=initialAttemptedPid;
   offline=reuseOffline??new OfflineNavigator();
-  try{library=JsonSerializer.Deserialize<WorldTargetLibrary>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/world-marker-targets.json")));if(library?.schemaVersion!=1)throw new Exception("世界点格式不匹配");}catch(Exception e){LastError=e.Message;}
+  try{library=JsonSerializer.Deserialize<WorldTargetLibrary>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/world-marker-targets.json")));if(library?.schemaVersion!=1)throw new Exception("世界点格式不匹配");foreach(var g in library.targets.GroupBy(t=>t.stepId))targetMapsByStep[g.Key]=g.Select(x=>NormalizeTileMapId(x.map,x.position)).Where(m=>!string.IsNullOrEmpty(m)&&m.Length==12).Distinct(StringComparer.Ordinal).ToArray();}catch(Exception e){LastError=e.Message;}
   Reload();runTask=Task.Run(Run);EnsureBackend();if(!UiI18n.InSelfTest&&Settings.pathDots)offline.Prewarm();
  }
  internal int AttemptedPid=>attemptedPid;
  internal async Task StopAsync(){stop.Cancel();try{await runTask.WaitAsync(TimeSpan.FromSeconds(2));}catch{}}
  public void SetTargets(IEnumerable<GuideStep> steps,JsonElement sample,VisitAnchor? returnAnchor=null){
 
-  lock(gate){combatHidden=combatGate.Hidden(sample,Environment.TickCount64);var suppressed=MenuVisibility.HudSuppressed(sample);if(sample.TryGetProperty("ui",out var ui)&&ui.TryGetProperty("known",out var known)&&known.ValueKind==JsonValueKind.True)gameMenuOpen=ui.GetProperty("menuOpen").GetBoolean()||suppressed;else if(suppressed)gameMenuOpen=true;}
-  visitNavigationWarning="";var stepList=steps.Take(1).ToArray();missingWorldTargets=string.Join("、",stepList.Where(s=>library?.unsupportedSteps.Contains(s.id)==true).Select(s=>s.title));steps=stepList;encounterHint=stepList.Length>0?encounterGuidance.GetValueOrDefault(stepList[0].id,""):"";
+  lock(gate){combatHidden=combatGate.Hidden(sample,Environment.TickCount64);remoteWorldHidden=FixedGuide.IsRemoteWorld(sample);var suppressed=MenuVisibility.HudSuppressed(sample);if(sample.TryGetProperty("ui",out var ui)&&ui.TryGetProperty("known",out var known)&&known.ValueKind==JsonValueKind.True)gameMenuOpen=ui.GetProperty("menuOpen").GetBoolean()||suppressed;else if(suppressed)gameMenuOpen=true;}
+  visitNavigationWarning="";var upcomingSteps=steps.Take(5).ToArray();var stepList=upcomingSteps.Take(1).ToArray();missingWorldTargets=string.Join("、",stepList.Where(s=>library?.unsupportedSteps.Contains(s.id)==true).Select(s=>s.title));steps=stepList;encounterHint=stepList.Length>0?encounterGuidance.GetValueOrDefault(stepList[0].id,""):"";
   if(sample.TryGetProperty("saveSlot",out var slot)&&slot.TryGetInt32(out var slotId))navigationSlot=slotId;
   var ladderMap=sample.GetProperty("map").GetString()??"";
   var hasSamplePosition=sample.TryGetProperty("position",out var lp);
@@ -301,7 +356,8 @@ sealed class WorldMarkerBridge:IDisposable {
   var authoredRecovery=library?.targets.Where(t=>t.kind=="grace"&&Done(sample,t.flag)).GroupBy(t=>t.flag).Select(g=>g.First()).Select(t=>new RecoveryGrace(t.flag,recoveryTitles.GetValueOrDefault(t.stepId,t.stepId),t.map,t.position))??Enumerable.Empty<RecoveryGrace>();
   offline.SetRecoveryGraces(nativeRecovery.Candidates(targets.FirstOrDefault()).Where(g=>Done(sample,g.flag)).Concat(authoredRecovery).DistinctBy(g=>g.flag).ToArray());
   var videoFlags=sample.TryGetProperty("flags",out var vf)&&vf.ValueKind==JsonValueKind.Object?vf.EnumerateObject().ToDictionary(x=>x.Name,x=>x.Value.ValueKind==JsonValueKind.True?(bool?)true:x.Value.ValueKind==JsonValueKind.False?(bool?)false:null):new Dictionary<string,bool?>();
-  lock(gate){videoRouteFlags=videoFlags;mechanisms.Update(activeMap,sample,selectedLifts,selectedLadders);selected=targets;currentMap=activeMap;currentPosition=hasSamplePosition?(float[])ladderPosition.Clone():null;updated=Stopwatch.GetTimestamp();}
+  var prefetchCandidates=ExtractPrefetchMaps(activeMap,upcomingSteps,targetMapsByStep);
+  lock(gate){videoRouteFlags=videoFlags;mechanisms.Update(activeMap,sample,selectedLifts,selectedLadders);selected=targets;upcomingPrefetchMaps=prefetchCandidates;currentMap=activeMap;currentPosition=hasSamplePosition?(float[])ladderPosition.Clone():null;updated=Stopwatch.GetTimestamp();}
  }
  internal static bool PreferLayerEntrance(WorldTarget target,string map,DungeonEntrance[] entries)=>entries.Any(e=>e.entryEnabled&&e.interiorMap==target.map&&e.targetMinY is float min&&target.position[1]>=min&&map.StartsWith(e.map[..4],StringComparison.Ordinal));
  internal static WorldTarget[] ResolveEntrance(WorldTarget[] targets,string map,DungeonEntrance[] entrances,out bool entrance,float[]? position=null){
@@ -365,19 +421,19 @@ sealed class WorldMarkerBridge:IDisposable {
     using var pipe=new NamedPipeServerStream("EldenGuideWorldMarkers-v45",PipeDirection.Out,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
     await pipe.WaitForConnectionAsync(stop.Token);connected=true;
     while(pipe.IsConnected&&!stop.IsCancellationRequested){
-     Reload();TraversalSpring[] springs;string[] springUnknownFlags;WorldAnnotation[] annotations;bool annotationsFresh;WorldTarget[] targets;TraversalLadder[] ladders;WorldLift[] lifts;WorldDoor[] doors;WorldMovingPassage[] movingPassages;string[] entranceFlags,skippedDoorOperations;string renderMap;bool fresh,hideForCombat,hideForMenu,liveTarget;long topologyRevision;lock(gate){springs=selectedSprings;springUnknownFlags=unknownSpringFlags;renderMap=currentMap;annotationsFresh=annotationsUpdated!=0&&Stopwatch.GetElapsedTime(annotationsUpdated)<TimeSpan.FromSeconds(1.5);annotations=annotationsFresh?selectedAnnotations:Array.Empty<WorldAnnotation>();topologyRevision=mechanisms.Revision;hideForCombat=combatHidden;hideForMenu=gameMenuOpen||externalHidden;targets=selected;ladders=selectedLadders;lifts=selectedLifts;doors=selectedDoors;movingPassages=selectedMoving;entranceFlags=openEntranceFlags;skippedDoorOperations=suppressedDoorOperations;liveTarget=selectedLiveTarget;fresh=updated!=0&&Stopwatch.GetElapsedTime(updated)<TimeSpan.FromSeconds(3);}
+     Reload();TraversalSpring[] springs;string[] springUnknownFlags;WorldAnnotation[] annotations;bool annotationsFresh;WorldTarget[] targets;string[] prefetchMaps;TraversalLadder[] ladders;WorldLift[] lifts;WorldDoor[] doors;WorldMovingPassage[] movingPassages;string[] entranceFlags,skippedDoorOperations;string renderMap;bool fresh,hideForCombat,hideForMenu,hideForRemote,liveTarget;long topologyRevision;lock(gate){springs=selectedSprings;springUnknownFlags=unknownSpringFlags;renderMap=currentMap;annotationsFresh=annotationsUpdated!=0&&Stopwatch.GetElapsedTime(annotationsUpdated)<TimeSpan.FromSeconds(1.5);annotations=annotationsFresh?selectedAnnotations:Array.Empty<WorldAnnotation>();topologyRevision=mechanisms.Revision;hideForCombat=combatHidden;hideForRemote=remoteWorldHidden;hideForMenu=gameMenuOpen||externalHidden;targets=selected;prefetchMaps=upcomingPrefetchMaps;ladders=selectedLadders;lifts=selectedLifts;doors=selectedDoors;movingPassages=selectedMoving;entranceFlags=openEntranceFlags;skippedDoorOperations=suppressedDoorOperations;liveTarget=selectedLiveTarget;fresh=updated!=0&&Stopwatch.GetElapsedTime(updated)<TimeSpan.FromSeconds(3);}
      var s=Settings;var game=KnownBuilds.FirstLiveGame();var gameId=game?.Id;var foreground=game!=null&&game.MainWindowHandle!=IntPtr.Zero&&GetForegroundWindow()==game.MainWindowHandle;var minimized=game!=null&&RenderGate.Minimized(game.MainWindowHandle);game?.Dispose();
      if(s.mode=="probe_targets")targets=library?.targets.Where(t=>(s.probeTargetStepIds??Array.Empty<string>()).Contains(t.stepId)).Take(3).Select(t=>new WorldTarget(t.stepId,t.map,t.position,"diagnostic")).ToArray()??Array.Empty<WorldTarget>();
-     if(!fresh)targets=Array.Empty<WorldTarget>();
-     var trialRoute=TrialRoute(targets);offline.Update(s.pathDots&&trialRoute==null?targets:Array.Empty<WorldTarget>(),lifts,topologyRevision,s.localNavigation,ladders,doors,entranceFlags,skippedDoorOperations,gameId+":"+navigationSlot+":"+MechanismRevision.TopologyScope(renderMap),movingPassages,liveTarget);var offlineRoute=offline.Current;LastRoute=activeVideoRoute??offlineRoute;
+     if(!fresh||hideForRemote)targets=Array.Empty<WorldTarget>();
+     var trialRoute=TrialRoute(targets);offline.Update(s.pathDots&&!hideForRemote&&trialRoute==null?targets:Array.Empty<WorldTarget>(),lifts,topologyRevision,s.localNavigation,ladders,doors,entranceFlags,skippedDoorOperations,gameId+":"+navigationSlot+":"+MechanismRevision.TopologyScope(renderMap),movingPassages,liveTarget);if(s.pathDots&&!hideForRemote&&trialRoute==null&&fresh)offline.SchedulePrefetch(renderMap,prefetchMaps);var offlineRoute=hideForRemote?null:offline.Current;LastRoute=hideForRemote?null:(activeVideoRoute??offlineRoute);
      targets=WorldMapFrame.AlignWithRoute(renderMap,targets,activeVideoRoute??offlineRoute);
 
 
-     if(!s.nearbyItems)annotations=Array.Empty<WorldAnnotation>();
-     var summonIndicators=(s.pathDots||s.enabled||s.nearbyItems)?NpcSummonSigns.Indicators(targets,summonSigns,videoRouteFlags):Array.Empty<WorldAnnotation>();
-     var approachIndicators=s.pathDots?PickupApproaches.Indicators(targets,pickupApproaches):Array.Empty<WorldAnnotation>();
+     if(!s.nearbyItems||hideForRemote)annotations=Array.Empty<WorldAnnotation>();
+     var summonIndicators=(!hideForRemote&&(s.pathDots||s.enabled||s.nearbyItems))?NpcSummonSigns.Indicators(targets,summonSigns,videoRouteFlags):Array.Empty<WorldAnnotation>();
+     var approachIndicators=(!hideForRemote&&s.pathDots)?PickupApproaches.Indicators(targets,pickupApproaches):Array.Empty<WorldAnnotation>();
      if(summonIndicators.Length>0||approachIndicators.Length>0)annotations=summonIndicators.Concat(approachIndicators).Concat(annotations).Take(NearbyCollectibles.Limit).ToArray();
-     var (enabled,reason)=RenderGate.Decide(s.enabled||s.pathDots||s.nearbyItems,hideForMenu,fresh,annotationsFresh,minimized,hideForCombat,s.pathDots||CurrentTerrainAllowed||annotations.Length>0,targets.Length,HasRouteForDisplay(offlineRoute,activeVideoRoute));
+     var (enabled,reason)=RenderGate.Decide(s.enabled||s.pathDots||s.nearbyItems,hideForMenu,fresh,annotationsFresh,minimized,hideForCombat,s.pathDots||CurrentTerrainAllowed||annotations.Length>0,targets.Length,HasRouteForDisplay(offlineRoute,activeVideoRoute),hideForRemote);
      if(reason!=renderReason||(DateTime.UtcNow-renderDiagnosticAt).TotalSeconds>=1){
       if(renderReason!=reason)renderReasonSince=Environment.TickCount64;renderReason=reason;renderDiagnosticAt=DateTime.UtcNow;
       var diagnostic=JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=targets.FirstOrDefault()?.id,map=renderMap,reason,enabled,gameForeground=foreground,gameMinimized=minimized,topologyRevision,planner=offline.State,planningSeconds=offline.PlanningSeconds,waitingReason=offline.WaitReason,waitingSeconds=offline.WaitSeconds,stateSeconds=offline.StateSeconds,points=(activeVideoRoute??offlineRoute)?.points.Length??0,routeGoal=(activeVideoRoute??offlineRoute)?.goalId,springCatalogCount=springSources.Length,springSelectedCount=springs.Length,springUnknownFlags,movingPassages});
@@ -392,6 +448,7 @@ sealed class WorldMarkerBridge:IDisposable {
    try{await Task.Delay(500,stop.Token);}catch(OperationCanceledException){break;}
   }
  }
+ public void NotifyPlayerDeath()=>offline.NotifyDeath();
  internal OfflineNavigator DetachNavigator(){ownsOffline=false;return offline;}
  public void Dispose(){if(disposed)return;disposed=true;ClearTargets();stop.Cancel();try{runTask.Wait(1000);}catch{}if(ownsOffline)offline.Dispose();}
  internal static TraversalLadder[] OrderLadders(IEnumerable<TraversalLadder> values,string map,float[] position){
@@ -465,6 +522,36 @@ sealed class WorldMarkerBridge:IDisposable {
   var coldEn=FormatColdInitStatus(12.4,"loading_dungeon_cache",true);
   if(!coldZh.Contains("正在初始化离线导航地图")||!coldZh.Contains("12 秒")||!coldZh.Contains("建立大世界索引"))throw new Exception("ZH cold init status mismatch: "+coldZh);
   if(!coldEn.Contains("Initializing offline navigation map")||!coldEn.Contains("elapsed 12s")||!coldEn.Contains("building dungeon mesh"))throw new Exception("EN cold init status mismatch: "+coldEn);
+  // R212 (Tickets 04eafb55 & 9b0c4e0c): timeout retry status text + upcoming cross-map prefetch extraction
+  var retryZh=FormatTimeoutRetryStatus(2,3,false);var retryEn=FormatTimeoutRetryStatus(2,3,true);
+  if(!retryZh.Contains("自动重试中")||!retryZh.Contains("2/3"))throw new Exception("ZH timeout retry status mismatch: "+retryZh);
+  if(!retryEn.Contains("auto-retrying")||!retryEn.Contains("2/3"))throw new Exception("EN timeout retry status mismatch: "+retryEn);
+  var pfSteps=new[]{
+   new GuideStep("near.ow","nearby",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+   new GuideStep("source.w18-78.1","Four Belfries Siofra",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+   new GuideStep("liurnia.academy","Academy",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+   new GuideStep("far.ow","Caelid",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+  };
+  var pfMapIndex=new Dictionary<string,string[]>{
+   {"near.ow",new[]{"m60_34_46_00"}},
+   {"source.w18-78.1",new[]{"m12_02_00_00"}},
+   {"liurnia.academy",new[]{"m14_00_00_00"}},
+   {"far.ow",new[]{"m60_49_38_00"}},
+  };
+  var pfExtracted=ExtractPrefetchMaps("m60_33_46_00",pfSteps,pfMapIndex);
+  if(pfExtracted.Length!=3||pfExtracted[0]!="m12_02_00_00"||pfExtracted[1]!="m14_00_00_00"||pfExtracted[2]!="m60_49_38_00")throw new Exception("Upcoming cross-map prefetch extraction mismatch: "+string.Join(",",pfExtracted));
+  // R212r2: L2 overworld grace maps (e.g., m60_08_12_02 = t34_49) must normalize to L0 before distance check (never falsely treated as 60+ tiles away)
+  if(NormalizeTileMapId("m60_08_12_02",new[]{180.06f,272.87f,-196.56f})!="m60_34_49_00")throw new Exception("L2 overworld position normalization mismatch");
+  var l2Steps=new[]{
+   new GuideStep("near.l2","Road to Manor Grace",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+   new GuideStep("far.l2","Caelid L2 Grace",null,"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>()),
+  };
+  var l2MapIndex=new Dictionary<string,string[]>{
+   {"near.l2",new[]{"m60_08_12_02"}},
+   {"far.l2",new[]{"m60_12_09_02"}},
+  };
+  var l2Extracted=ExtractPrefetchMaps("m60_34_48_00",l2Steps,l2MapIndex);
+  if(l2Extracted.Length!=1||l2Extracted[0]!="m60_50_38_00")throw new Exception("L2 overworld prefetch normalization/skip failed: "+string.Join(",",l2Extracted));
   var tmpLangDir=Path.Combine(Path.GetTempPath(),"wg-lang-test-"+Guid.NewGuid().ToString("N"));
   Directory.CreateDirectory(tmpLangDir);
   try{
