@@ -908,6 +908,91 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
             self.assertIn('"inPlaceSentinel":true', (inplace_wg / "user-config.json").read_text(encoding="utf-8"))
             self.assertEqual((inplace_wg / "runtime/progress.json").read_text(encoding="utf-8").strip(), '{"slot":4}')
 
+            # Guard 9 (v0.2.6 review fix): Standalone temp update dir with CORRUPTED/TRUNCATED release-meta.json
+            # beside a valid sibling WitcherGuide/ MUST still detect standalone dir -> find sibling -> fail pre-verify
+            # with clean exit code 6 (NOT raw ConvertFrom-Json crash rc=1!) and leave sibling untouched.
+            corrupt_sib_parent = root / "corrupt-meta-sibling"
+            corrupt_sib_upd = corrupt_sib_parent / "Update-Corrupt"
+            corrupt_sib_wg = corrupt_sib_parent / "WitcherGuide"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(corrupt_sib_upd)
+            (corrupt_sib_upd / "release-meta.json").write_text("{truncated json", encoding="utf-8")
+            (corrupt_sib_wg / "app/nav").mkdir(parents=True)
+            (corrupt_sib_wg / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (corrupt_sib_wg / "app/nav/same.py").write_bytes(same_b)
+            (corrupt_sib_wg / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (corrupt_sib_wg / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+            r_csib = subprocess.run(
+                f'cmd.exe /c ""{corrupt_sib_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"',
+                input=b"\r\n", capture_output=True,
+            )
+            self.assertEqual(
+                r_csib.returncode,
+                6,
+                f"Corrupt release-meta.json with sibling must exit 6 (not 1):\nSTDOUT:\n{r_csib.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_csib.stderr.decode('utf-8', errors='replace')}",
+            )
+            self.assertEqual((corrupt_sib_wg / "app/nav/router.py").read_bytes(), b"old-router-v020")
+
+            # Guard 10 (v0.2.6 review fix): Orphan standalone temp update dir with CORRUPTED release-meta.json
+            # and NO sibling MUST exit cleanly with code 3 (NOT raw ConvertFrom-Json crash rc=1).
+            corrupt_orphan_upd = root / "corrupt-meta-orphan" / "Update-Corrupt"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(corrupt_orphan_upd)
+            (corrupt_orphan_upd / "release-meta.json").write_text("{truncated json", encoding="utf-8")
+            r_corph = subprocess.run(
+                f'cmd.exe /c ""{corrupt_orphan_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"',
+                input=b"\r\n", capture_output=True,
+            )
+            self.assertEqual(
+                r_corph.returncode,
+                3,
+                f"Orphan corrupt release-meta.json must exit 3 (not 1):\nSTDOUT:\n{r_corph.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_corph.stderr.decode('utf-8', errors='replace')}",
+            )
+
+            # Guard 11 (v0.2.6 review fix): Corrupted update-manifest.json MUST exit cleanly with code 2 (NOT rc=1).
+            corrupt_um_upd = root / "corrupt-manifest" / "Update-BadManifest"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(corrupt_um_upd)
+            (corrupt_um_upd / "update-manifest.json").write_text("{bad manifest", encoding="utf-8")
+            r_cum = subprocess.run(
+                f'cmd.exe /c ""{corrupt_um_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"',
+                input=b"\r\n", capture_output=True,
+            )
+            self.assertEqual(
+                r_cum.returncode,
+                2,
+                f"Corrupt update-manifest.json must exit 2 (not 1):\nSTDOUT:\n{r_cum.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_cum.stderr.decode('utf-8', errors='replace')}",
+            )
+
+            # Guard 12 (v0.2.6 review fix): Update extracted into a SUBFOLDER inside WitcherGuide/
+            # (e.g. WitcherGuide/Update-v026/) MUST auto-discover parent WitcherGuide/ and update cleanly.
+            sub_wg = root / "NestedParent" / "WitcherGuide"
+            sub_upd = sub_wg / "Update-v026"
+            (sub_wg / "app/nav").mkdir(parents=True)
+            (sub_wg / "runtime").mkdir(parents=True)
+            (sub_wg / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (sub_wg / "app/nav/same.py").write_bytes(same_b)
+            (sub_wg / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (sub_wg / "app/nav/legacy.py").write_bytes(b"obsolete-v020")
+            (sub_wg / "user-config.json").write_text('{"language":"zh","subSentinel":true}\n', encoding="utf-8")
+            (sub_wg / "runtime/progress.json").write_text('{"slot":5}\n', encoding="utf-8")
+            (sub_wg / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(sub_upd)
+            r_sub = subprocess.run(
+                f'cmd.exe /c ""{sub_upd / "Apply-Update.bat"}" -NonInteractive -SimulatedRunningProcesses none"',
+                capture_output=True,
+            )
+            self.assertEqual(
+                r_sub.returncode,
+                0,
+                f"Nested subfolder auto-parent discovery failed:\nSTDOUT:\n{r_sub.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_sub.stderr.decode('utf-8', errors='replace')}",
+            )
+            self.assertEqual((sub_wg / "WitcherGuide.exe").read_bytes(), b"MZ-WG-V025")
+            self.assertEqual((sub_wg / "app/nav/router.py").read_bytes(), chg_b)
+            self.assertFalse((sub_wg / "app/nav/legacy.py").exists())
+            self.assertIn('"subSentinel":true', (sub_wg / "user-config.json").read_text(encoding="utf-8"))
+
     def test_detached_hud_helper_is_wired_and_passes_privacy_and_allowlist_checks(self):
         import portable_payload as pp
 
