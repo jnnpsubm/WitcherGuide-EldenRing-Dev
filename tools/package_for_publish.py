@@ -21,7 +21,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 TOOLS_DIR = Path(__file__).resolve().parent
 RELEASE_ROOT = TOOLS_DIR.parents[0]
 
-BRAND_RE = re.compile(r"guide-ref|route-ref|guide-ref|route-ref", re.I)
+BRAND_RE = re.compile(r"gamersky|ziyu|游民星空|紫雨", re.I)
 VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$", re.ASCII)
 ILLEGAL_FILENAME_CHARS = frozenset('<>:"|?*')
 ALREADY_COMPRESSED = {".gz", ".npz", ".zip", ".png", ".jpg", ".7z", ".xz", ".webp", ".zst", ".eblk", ".ecmp", ".elkz", ".nvmb"}
@@ -312,12 +312,12 @@ def write_docs_and_checksums(publish_dir: Path, assets_dir: Path, nexus_dir: Pat
     for f in sorted(assets_dir.iterdir()):
         if f.is_file() and f.name != "SHA256SUMS.txt":
             gh_sums.append(f"{sha256_file(f)}  {f.name}")
-    (assets_dir / "SHA256SUMS.txt").write_text("\n".join(gh_sums) + "\n", encoding="utf-8")
+    (assets_dir / "SHA256SUMS.txt").write_text("\n".join(gh_sums) + "\n", encoding="utf-8", newline="\n")
 
     # Nexus .sha256 & BBCodes
     for f in sorted(nexus_dir.glob("*.zip")):
         digest = sha256_file(f)
-        (nexus_dir / f"{f.name}.sha256").write_text(f"{digest}  {f.name}\n", encoding="utf-8")
+        (nexus_dir / f"{f.name}.sha256").write_text(f"{digest}  {f.name}\n", encoding="utf-8", newline="\n")
 
     bb_en = f"""[size=5][b]WitcherGuide for ELDEN RING ({version} - PureGuide Edition)[/b][/size]
 [b]Author:[/b] Floundering Musician
@@ -402,13 +402,12 @@ This installer and package do [b]NOT[/b] include any other mods. For reference o
 def _find_7z_exe() -> str:
     for cand in (
         shutil.which("7z"),
-        r"<worker-hub>\tools\7zip\7z.exe",
         r"C:\Program Files\7-Zip\7z.exe",
         r"C:\Program Files (x86)\7-Zip\7z.exe",
     ):
         if cand and Path(cand).is_file():
             return str(cand)
-    raise FileNotFoundError("7z.exe not found; install 7-Zip or place 7z.exe + 7z.dll under <worker-hub>\\tools\\7zip\\")
+    raise FileNotFoundError("7z.exe not found; install 7-Zip or add 7z.exe to PATH")
 
 
 def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: int = 6) -> tuple[int, str]:
@@ -517,7 +516,7 @@ def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: 
     sha_path = out_7z.with_name(out_7z.name + ".sha256")
     tmp_sha = out_7z.with_name(out_7z.name + ".sha256.tmp")
     try:
-        tmp_sha.write_text(f"{digest} *{out_7z.name}\n", encoding="utf-8")
+        tmp_sha.write_text(f"{digest} *{out_7z.name}\n", encoding="utf-8", newline="\n")
         os.replace(tmp_sha, sha_path)
     finally:
         tmp_sha.unlink(missing_ok=True)
@@ -525,14 +524,327 @@ def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: 
     return n_written, digest
 
 
+def default_update_zip_path(publish_dir: Path, version: str | None) -> Path:
+    """Return canonical versioned cumulative update ZIP path: <publish_dir>/WitcherGuide-Update-<version>.zip."""
+    ver = validate_release_version(version)
+    return publish_dir / f"WitcherGuide-Update-{ver}.zip"
+
+
+def resolve_update_zip_path(publish_dir: Path, version: str | None, out_zip: str | Path | None) -> Path:
+    """Resolve output path for --update-from, defaulting to <publish_dir>/WitcherGuide-Update-<version>.zip."""
+    if out_zip is None:
+        return default_update_zip_path(publish_dir, version)
+    if version is not None:
+        validate_release_version(version)
+    raw = str(out_zip)
+    if not raw or raw != raw.strip():
+        raise ValueError(f"Invalid or unnormalized --out-update-zip path: {raw!r}")
+    p = Path(raw)
+    name = p.name
+    if (
+        not name
+        or name != name.strip()
+        or any(ch in ILLEGAL_FILENAME_CHARS or ord(ch) < 32 for ch in name)
+        or p.suffix.lower() != ".zip"
+        or not p.stem
+        or p.stem != p.stem.strip()
+        or p.stem in (".", "..")
+        or p.stem.endswith(".")
+    ):
+        raise ValueError(f"--out-update-zip must end with .zip and have a normalized legal filename: {raw!r}")
+    return p.resolve()
+
+
+def _is_update_excluded_rel(rel: str) -> bool:
+    logical = rel.replace("\\", "/").lstrip("./").casefold()
+    return (
+        logical == "user-config.json"
+        or logical == "runtime"
+        or logical.startswith("runtime/")
+        or logical == "release-meta.json"
+    )
+
+
+def _normalize_rel_path(rel: str) -> str:
+    norm = rel.replace("\\", "/")
+    if not norm or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"Absolute path forbidden in manifest: {rel!r}")
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unnormalized or traversal path forbidden in manifest: {rel!r}")
+    return norm
+
+
+def load_baseline_manifest(spec: str | Path, publish_dir: Path) -> tuple[str, dict[str, str]]:
+    """Load a baseline release-meta.json sha256 inventory from a version tag, .json, .7z, .zip, or directory."""
+    raw = str(spec).strip()
+    if not raw:
+        raise ValueError("Empty --update-from baseline specification")
+
+    p = Path(raw)
+    label = raw
+    if not p.exists():
+        # Try resolving as a release version tag (e.g. v0.2.2-alpha -> publish/WitcherGuide-v0.2.2-alpha.7z)
+        ver = validate_release_version(raw)
+        label = ver
+        candidates = [
+            publish_dir / f"WitcherGuide-{ver}.7z",
+            publish_dir / "manifests" / f"release-meta-{ver}.json",
+            publish_dir / f"release-meta-{ver}.json",
+            publish_dir / f"WitcherGuide-EldenRing-PureGuide-{ver}.zip",
+        ]
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is None:
+            raise FileNotFoundError(
+                f"Baseline {raw!r} not found as path or under {publish_dir} "
+                f"(checked {[c.name for c in candidates]})"
+            )
+        p = found
+
+    meta_text: str
+    if p.is_dir():
+        mp = p / "release-meta.json"
+        if not mp.is_file():
+            raise FileNotFoundError(f"Baseline directory missing release-meta.json: {p}")
+        meta_text = mp.read_text(encoding="utf-8")
+    elif p.suffix.lower() == ".json":
+        meta_text = p.read_text(encoding="utf-8")
+    elif p.suffix.lower() == ".zip":
+        with zipfile.ZipFile(p, "r") as zf:
+            names = set(zf.namelist())
+            target_member = next((n for n in ("release-meta.json", "WitcherGuide/release-meta.json") if n in names), None)
+            if target_member is None:
+                raise ValueError(f"Baseline ZIP missing release-meta.json: {p}")
+            meta_text = zf.read(target_member).decode("utf-8")
+    elif p.suffix.lower() == ".7z":
+        seven_z = _find_7z_exe()
+        proc = subprocess.run(
+            [seven_z, "e", "-so", str(p), "WitcherGuide/release-meta.json"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            proc = subprocess.run(
+                [seven_z, "e", "-so", str(p), "release-meta.json"],
+                capture_output=True,
+                check=False,
+            )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Failed to read release-meta.json from baseline 7z {p}: {err}")
+        meta_text = proc.stdout.decode("utf-8")
+    else:
+        raise ValueError(f"Unsupported baseline format (expected version tag, .json, .7z, .zip, or dir): {p}")
+
+    doc = json.loads(meta_text)
+    raw_sha = doc.get("sha256")
+    if not isinstance(raw_sha, dict) or not raw_sha:
+        raise ValueError(f"Baseline manifest missing non-empty sha256 map: {p}")
+    norm_sha = {_normalize_rel_path(str(k)): str(v) for k, v in raw_sha.items()}
+    return label, norm_sha
+
+
+def compute_cumulative_update_diff(
+    current_index: dict[str, str],
+    baselines: list[tuple[str, dict[str, str]]],
+) -> tuple[list[str], list[str]]:
+    """Compute cumulative (changed_or_added, removed) relative paths across 1+ baselines.
+
+    - A current file is included if ANY baseline lacks it or has a different SHA-256.
+    - A file is marked removed if ANY baseline had it and the current release no longer has it.
+    - runtime/* and user-config.json are strictly excluded from both lists to preserve user data.
+    """
+    if not baselines:
+        raise ValueError("At least one baseline is required for cumulative update diff")
+    cur_norm = {_normalize_rel_path(k): str(v) for k, v in current_index.items()}
+    changed_or_added: list[str] = []
+    for rel, digest in sorted(cur_norm.items()):
+        if _is_update_excluded_rel(rel):
+            continue
+        if any(base_map.get(rel) != digest for _, base_map in baselines):
+            changed_or_added.append(rel)
+
+    removed_set: set[str] = set()
+    for _, base_map in baselines:
+        for rel in base_map:
+            if _is_update_excluded_rel(rel):
+                continue
+            if rel not in cur_norm:
+                removed_set.add(rel)
+    return changed_or_added, sorted(removed_set)
+
+
+def render_update_cleanup_ps1(version: str, removed_files: list[str]) -> str:
+    """Render an idempotent, path-traversal-safe PowerShell cleanup script for obsolete files."""
+    quoted_items = ",\n".join(f"    '{rel.replace(chr(39), chr(39) * 2)}'" for rel in removed_files)
+    arr_body = f"@(\n{quoted_items}\n)" if removed_files else "@()"
+    return (
+        f"# WitcherGuide Cumulative Update Cleanup ({version})\n"
+        "# Removes obsolete files superseded by this update. Never touches runtime/ or user-config.json.\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path))\n"
+        f"$RemovedFiles = {arr_body}\n"
+        "$Removed = 0\n"
+        "foreach ($Rel in $RemovedFiles) {\n"
+        "    if ([string]::IsNullOrWhiteSpace($Rel)) { continue }\n"
+        "    $Norm = $Rel.Replace('\\', '/')\n"
+        "    if ($Norm.StartsWith('/') -or $Norm -match '^[A-Za-z]:' -or $Norm -split '/' -contains '..') {\n"
+        "        throw \"Refusing unsafe path: $Rel\"\n"
+        "    }\n"
+        "    $Low = $Norm.ToLowerInvariant()\n"
+        "    if ($Low -eq 'user-config.json' -or $Low -eq 'runtime' -or $Low.StartsWith('runtime/')) {\n"
+        "        throw \"Refusing protected user/runtime path: $Rel\"\n"
+        "    }\n"
+        "    $Target = [System.IO.Path]::GetFullPath((Join-Path $Root $Rel))\n"
+        "    if (-not $Target.StartsWith($Root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {\n"
+        "        throw \"Refusing path escaping install root: $Rel\"\n"
+        "    }\n"
+        "    if (Test-Path -LiteralPath $Target -PathType Leaf) {\n"
+        "        Remove-Item -LiteralPath $Target -Force\n"
+        "        $Removed++\n"
+        "        Write-Host \"Removed obsolete file: $Rel\"\n"
+        "    }\n"
+        "}\n"
+        f"Write-Host \"WitcherGuide {version} cleanup complete (removed $Removed obsolete file(s)).\"\n"
+    )
+
+
+def build_cumulative_update_zip(
+    dist_dir: Path,
+    out_zip: Path,
+    version: str,
+    baseline_specs: list[str],
+    publish_dir: Path,
+) -> tuple[int, int, str]:
+    """Build single cumulative update ZIP (WitcherGuide-Update-<version>.zip + .sha256) against 1+ baselines.
+
+    Excludes runtime/ and user-config.json, embeds update-manifest.json and Apply-Update-Cleanup.ps1,
+    and verifies every written member's SHA-256 against dist/release-meta.json.
+    """
+    from portable_payload import raw_game_asset
+
+    ver = validate_release_version(version)
+    meta, _ = check_dist(dist_dir)
+    index = {_normalize_rel_path(k): str(v) for k, v in meta["sha256"].items()}
+    baselines = [load_baseline_manifest(spec, publish_dir) for spec in baseline_specs]
+    changed_files, removed_files = compute_cumulative_update_diff(index, baselines)
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out_zip.with_suffix(".zip.tmp")
+    if tmp_zip.exists():
+        tmp_zip.unlink()
+
+    included_hashes: dict[str, str] = {}
+    dist_resolved = dist_dir.resolve()
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", allowZip64=True) as archive:
+            for rel in changed_files:
+                expected = index[rel]
+                src = (dist_dir / rel).resolve()
+                if not src.is_relative_to(dist_resolved) or not src.is_file():
+                    raise ValueError(f"Missing or outside portable payload: {rel}")
+                logical = rel.casefold()
+                if logical == "dist" or logical.startswith("dist/") or "/dist/" in f"/{logical}/":
+                    raise ValueError(f"Nested dist/ path forbidden in update archive: {rel}")
+                if raw_game_asset(rel):
+                    raise ValueError(f"Raw game resource in release receipt: {rel}")
+                if logical.startswith("mods/") and not logical.startswith("mods/me3-0.13.0/"):
+                    raise ValueError(f"Unapproved mod in release receipt: {rel}")
+                if _is_update_excluded_rel(rel):
+                    raise ValueError(f"Excluded user/runtime path leaked into update archive: {rel}")
+                if logical == "witcherguide.me3" or logical.endswith("/witcherguide.me3"):
+                    raise ValueError(f"Host-path witcherguide.me3 forbidden in update archive: {rel}")
+                if logical == "witcherguide-mod.me3":
+                    me3_text = src.read_text(encoding="utf-8", errors="strict")
+                    if re.search(r"[A-Za-z]:[\\/]", me3_text):
+                        raise ValueError(f"Host absolute path leaked in portable witcherguide-mod.me3: {rel}")
+                    if "start_online = false" not in me3_text or 'path = "app/ground-guide/elden_ground_guide.dll"' not in me3_text:
+                        raise ValueError(f"Invalid portable witcherguide-mod.me3 content: {rel}")
+                if "/" not in logical and logical.endswith(".dll"):
+                    raise ValueError(f"Top-level DLL forbidden in update archive root: {rel}")
+                if "/__pycache__/" in f"/{logical}/" or logical.endswith((".pyc", ".pyo")):
+                    raise ValueError(f"Python bytecode forbidden in update archive: {rel}")
+
+                info = zipfile.ZipInfo.from_file(src, arcname=rel)
+                info.compress_type = zipfile.ZIP_STORED if src.suffix.lower() in ALREADY_COMPRESSED else zipfile.ZIP_DEFLATED
+                h = hashlib.sha256()
+                with src.open("rb") as stream, archive.open(info, "w", force_zip64=True) as member:
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        h.update(chunk)
+                        member.write(chunk)
+                if h.hexdigest() != expected:
+                    raise ValueError(f"Payload changed after extraction: {rel}")
+                included_hashes[rel] = expected
+
+            archive.write(dist_dir / "release-meta.json", "release-meta.json", compress_type=zipfile.ZIP_DEFLATED)
+            update_manifest = {
+                "schemaVersion": 1,
+                "targetVersion": ver,
+                "guideRelease": meta.get("guideRelease"),
+                "upstreamContentManifestSha": meta.get("upstreamContentManifestSha"),
+                "baselines": [label for label, _ in baselines],
+                "excludedPaths": ["runtime/", "user-config.json"],
+                "addedOrChangedCount": len(changed_files),
+                "removedCount": len(removed_files),
+                "files": included_hashes,
+                "removedFiles": removed_files,
+            }
+            archive.writestr(
+                "update-manifest.json",
+                json.dumps(update_manifest, ensure_ascii=False, indent=2) + "\n",
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            archive.writestr(
+                "Apply-Update-Cleanup.ps1",
+                render_update_cleanup_ps1(ver, removed_files),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            readme_txt = (
+                f"WitcherGuide Cumulative Update Package ({ver})\n"
+                f"Supported baselines: {', '.join(label for label, _ in baselines)}\n"
+                f"Changed/added files: {len(changed_files)} | Obsolete files to clean: {len(removed_files)}\n\n"
+                "English:\n"
+                "1. Close WitcherGuide and ELDEN RING.\n"
+                "2. Extract this ZIP directly into your existing WitcherGuide folder and overwrite existing files.\n"
+                "   (Your user-config.json and runtime/ folder are NOT overwritten.)\n"
+                "3. If obsolete files are listed, right-click Apply-Update-Cleanup.ps1 -> Run with PowerShell.\n\n"
+                "简体中文：\n"
+                "1. 先关闭女巫的指引与《艾尔登法环》。\n"
+                "2. 将本压缩包直接解压覆盖到现有的 WitcherGuide 安装目录。\n"
+                "   （本升级包不会覆盖 user-config.json 与 runtime/ 用户数据目录。）\n"
+                "3. 如有待清理旧文件，右键 Apply-Update-Cleanup.ps1 选择「使用 PowerShell 运行」即可完成清理。\n"
+            )
+            archive.writestr("UPDATE-README.txt", readme_txt, compress_type=zipfile.ZIP_DEFLATED)
+        os.replace(tmp_zip, out_zip)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+
+    digest = sha256_file(out_zip)
+    sha_path = out_zip.with_name(out_zip.name + ".sha256")
+    tmp_sha = out_zip.with_name(out_zip.name + ".sha256.tmp")
+    try:
+        tmp_sha.write_text(f"{digest} *{out_zip.name}\n", encoding="utf-8", newline="\n")
+        os.replace(tmp_sha, sha_path)
+    finally:
+        tmp_sha.unlink(missing_ok=True)
+    print(
+        f"UPDATE_ZIP_OK path={out_zip} changed={len(changed_files)} removed={len(removed_files)} "
+        f"bytes={out_zip.stat().st_size} sha256={digest}",
+        flush=True,
+    )
+    return len(changed_files), len(removed_files), digest
+
+
 def main():
     ap = argparse.ArgumentParser(description="Package copyright-clean PureGuide staging artifacts for GitHub & Nexus Mods.")
-    ap.add_argument("--version", default=None, help="Normalized release version tag (required for --package-7z when --out-7z is omitted, e.g. v0.2.0-alpha; default v1.0.0 for full staging).")
+    ap.add_argument("--version", default=None, help="Normalized release version tag (required for --package-7z and --update-from, e.g. v0.2.3-alpha; default v1.0.0 for full staging).")
     ap.add_argument("--dist-dir", default=str(RELEASE_ROOT / "dist"))
     ap.add_argument("--publish-dir", default=str(RELEASE_ROOT / "publish"))
     ap.add_argument("--check-only",action="store_true",help="Validate dist and installer provenance without creating archives.")
     ap.add_argument("--package-7z", action="store_true", help="Build WitcherGuide-<version>.7z (+ .sha256) with top-level WitcherGuide/ (zero dist/ nesting) and exit.")
     ap.add_argument("--out-7z", default=None, help="Explicit output path for --package-7z (defaults to <publish-dir>/WitcherGuide-<version>.7z).")
+    ap.add_argument("--update-from", action="append", default=None, help="Build a single cumulative WitcherGuide-Update-<version>.zip against one or more baseline versions/manifests/archives (repeatable or comma-separated, e.g. --update-from v0.2.0-alpha --update-from v0.2.1-alpha --update-from v0.2.2-alpha).")
+    ap.add_argument("--out-update-zip", default=None, help="Explicit output path for --update-from (defaults to <publish-dir>/WitcherGuide-Update-<version>.zip).")
     args = ap.parse_args()
 
     dist_dir = Path(args.dist_dir).resolve()
@@ -544,9 +856,22 @@ def main():
     github_assets_dir = publish_dir / "github-assets"
     nexus_dir = publish_dir / "nexus"
 
-    if args.package_7z:
-        out_7z = resolve_portable_7z_path(publish_dir, args.version, args.out_7z)
-        build_portable_7z(dist_dir, out_7z)
+    if args.package_7z or args.update_from:
+        if args.package_7z:
+            out_7z = resolve_portable_7z_path(publish_dir, args.version, args.out_7z)
+            build_portable_7z(dist_dir, out_7z)
+        if args.update_from:
+            specs: list[str] = []
+            for raw_item in args.update_from:
+                for part in raw_item.split(","):
+                    part = part.strip()
+                    if part:
+                        specs.append(part)
+            if not specs:
+                raise ValueError("--update-from requires at least one non-empty baseline version or manifest path")
+            ver = validate_release_version(args.version)
+            out_zip = resolve_update_zip_path(publish_dir, ver, args.out_update_zip)
+            build_cumulative_update_zip(dist_dir, out_zip, ver, specs, publish_dir)
         return
     version = validate_release_version(args.version) if args.version is not None else "v1.0.0"
     check_dist(dist_dir)

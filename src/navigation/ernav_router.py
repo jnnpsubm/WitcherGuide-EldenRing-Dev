@@ -540,7 +540,7 @@ def _guides_mtime_sig(names):
 
 
 def load_regions():
-    """Load guide-ref Logical Partitions + Independent Legacy/Mini-Dungeon classifications."""
+    """Load Gamersky Logical Partitions + Independent Legacy/Mini-Dungeon classifications."""
     global _REGIONS_CACHE, _REGIONS_SIG
     sig = _guides_mtime_sig(("ernav-regions.json",))
     if _REGIONS_CACHE is not None and _REGIONS_SIG == sig:
@@ -4018,10 +4018,286 @@ def _get_ow_block(bid, st):
     tf_zone_mask = _torrent_zone_forbid_mask(blk.cx, blk.cy, blk.cz)
     if np.any(tf_zone_mask):
         no_ride = np.asarray(no_ride, dtype=bool) | tf_zone_mask
+    blk, no_ride = _subdivide_ow_block(blk, no_ride)
     cache[bid] = (blk, no_ride)
     while len(cache) > _MAX_CACHED_OW_BLOCKS:
         cache.popitem(last=False)
     return blk, no_ride
+
+
+_OW_SUBDIV_MAX_SIDE = 16.0
+
+
+def _ow_sample_floor_nearest(blk, sx, sy, sz, tol=1.2):
+    """Vectorized nearest floor layer within +-tol of sy; keeps sy where no cell matches."""
+    out = np.asarray(sy, dtype=np.float64).copy()
+    n = len(sx)
+    if n == 0 or blk.bw <= 0 or blk.bh <= 0:
+        return out
+    cf = blk.cells_floor if hasattr(blk, "cells_floor") else blk.cells["floor"]
+    cx_i = np.floor((sx - blk.ox) / blk.cs).astype(np.int32)
+    cz_i = np.floor((sz - blk.oz) / blk.cs).astype(np.int32)
+    inb = (cx_i >= 0) & (cx_i < blk.bw) & (cz_i >= 0) & (cz_i < blk.bh)
+    idx = np.flatnonzero(inb)
+    if not len(idx):
+        return out
+    c = cz_i[idx] * blk.bw + cx_i[idx]
+    k0 = blk.first[c]
+    cnt = blk.first[c + 1] - k0
+    max_layers = int(cnt.max()) if len(cnt) else 0
+    best_d = np.full(len(idx), float(tol) + 1e-6, dtype=np.float64)
+    best_y = out[idx].copy()
+    sy_i = sy[idx]
+    for step in range(max_layers):
+        rem = cnt > step
+        if not np.any(rem):
+            break
+        ir = np.flatnonzero(rem)
+        fy = cf[k0[ir] + step].astype(np.float64)
+        dy = np.abs(fy - sy_i[ir])
+        better = dy < best_d[ir]
+        if np.any(better):
+            ib = ir[better]
+            best_d[ib] = dy[better]
+            best_y[ib] = fy[better]
+    out[idx] = best_y
+    return out
+
+
+def _map_ow_poly_ids(blk, orig_p, px, pz):
+    """Map pre-subdivision polygon indices in blk to subdivided polygon indices via (px, pz)."""
+    p = np.asarray(orig_p, dtype=np.int32)
+    sm = blk.B.get("_sub_map")
+    if sm is None or len(p) == 0:
+        return p
+    sub_start, nx, nz, rx0_o, rz0_o, dx_o, dz_o, orig_n = sm
+    p_cl = np.clip(p, 0, orig_n - 1)
+    nx_p = nx[p_cl]
+    nz_p = nz[p_cl]
+    res = sub_start[p_cl].copy()
+    split_m = (nx_p > 1) | (nz_p > 1)
+    if np.any(split_m):
+        ps = p_cl[split_m]
+        ix = np.clip(
+            np.floor((np.asarray(px[split_m], dtype=np.float64) - rx0_o[ps]) / np.maximum(dx_o[ps], 1e-6)).astype(np.int32),
+            0,
+            nx[ps] - 1,
+        )
+        iz = np.clip(
+            np.floor((np.asarray(pz[split_m], dtype=np.float64) - rz0_o[ps]) / np.maximum(dz_o[ps], 1e-6)).astype(np.int32),
+            0,
+            nz[ps] - 1,
+        )
+        res[split_m] = sub_start[ps] + iz * nx[ps] + ix
+    return res
+
+
+def _subdivide_ow_block(blk, no_ride, max_side: float = _OW_SUBDIV_MAX_SIDE):
+    """In-memory subdivision of overly elongated overworld rectangles (e.g. 0.25m x 250m Liurnia lake strips).
+
+    Zero disk format changes: rebuilds sub-polygon geometry + internal/neighbor adjacency in RAM
+    and stores O(1) vectorized _sub_map so link shards/L fp/tp endpoints map to exact sub-polys.
+    """
+    if blk is None or getattr(blk, "n", 0) <= 0:
+        return blk, no_ride
+    if blk.B.get("_subdivided_max_side") is not None:
+        return blk, no_ride
+    orig_n = int(blk.n)
+    orig_rx0 = np.asarray(blk.rx0, dtype=np.float64)
+    orig_rx1 = np.asarray(blk.rx1, dtype=np.float64)
+    orig_rz0 = np.asarray(blk.rz0, dtype=np.float64)
+    orig_rz1 = np.asarray(blk.rz1, dtype=np.float64)
+    w = orig_rx1 - orig_rx0
+    h = orig_rz1 - orig_rz0
+    nx = np.maximum(1, np.ceil(w / float(max_side) - 1e-6).astype(np.int32))
+    nz = np.maximum(1, np.ceil(h / float(max_side) - 1e-6).astype(np.int32))
+    cnt = nx * nz
+    if not np.any(cnt > 1):
+        blk.B["_subdivided_max_side"] = float(max_side)
+        blk.B["_sub_map"] = None
+        return blk, no_ride
+
+    sub_start = np.empty(orig_n, dtype=np.int32)
+    sub_start[0] = 0
+    if orig_n > 1:
+        np.cumsum(cnt[:-1], out=sub_start[1:])
+    new_n = int(sub_start[-1] + cnt[-1])
+    parent_of = np.repeat(np.arange(orig_n, dtype=np.int32), cnt)
+    loc_idx = np.arange(new_n, dtype=np.int32) - np.repeat(sub_start, cnt)
+    nx_rep = nx[parent_of]
+    nz_rep = nz[parent_of]
+    ix = loc_idx % nx_rep
+    iz = loc_idx // nx_rep
+    dx_orig = w / nx
+    dz_orig = h / nz
+    dx_rep = dx_orig[parent_of]
+    dz_rep = dz_orig[parent_of]
+
+    new_rx0 = orig_rx0[parent_of] + ix * dx_rep
+    new_rx1 = np.where(ix == nx_rep - 1, orig_rx1[parent_of], new_rx0 + dx_rep)
+    new_rz0 = orig_rz0[parent_of] + iz * dz_rep
+    new_rz1 = np.where(iz == nz_rep - 1, orig_rz1[parent_of], new_rz0 + dz_rep)
+    new_cx = 0.5 * (new_rx0 + new_rx1)
+    new_cz = 0.5 * (new_rz0 + new_rz1)
+    new_cy = np.asarray(blk.cy, dtype=np.float64)[parent_of]
+
+    adj_parts = []
+    # 1. Internal grid adjacency within each subdivided rectangle (vectorized)
+    mx_int = np.flatnonzero(ix < nx_rep - 1).astype(np.int32)
+    if len(mx_int):
+        adj_parts.append(np.column_stack((mx_int, mx_int + 1)))
+    mz_int = np.flatnonzero(iz < nz_rep - 1).astype(np.int32)
+    if len(mz_int):
+        adj_parts.append(np.column_stack((mz_int, mz_int + nx_rep[mz_int])))
+
+    # 2. Remap original cross-polygon adjacency
+    A_orig = np.asarray(blk.B.get("adjacency"), dtype=np.int32).reshape(-1, 2)
+    if len(A_orig):
+        u_all = A_orig[:, 0]
+        v_all = A_orig[:, 1]
+        plain = (cnt[u_all] == 1) & (cnt[v_all] == 1)
+        if np.any(plain):
+            adj_parts.append(np.column_stack((sub_start[u_all[plain]], sub_start[v_all[plain]])))
+        if not np.all(plain):
+            ut = u_all[~plain]
+            vt = v_all[~plain]
+            ox0 = np.maximum(orig_rx0[ut], orig_rx0[vt])
+            ox1 = np.minimum(orig_rx1[ut], orig_rx1[vt])
+            oz0 = np.maximum(orig_rz0[ut], orig_rz0[vt])
+            oz1 = np.minimum(orig_rz1[ut], orig_rz1[vt])
+            ox_lo = np.where(ox0 <= ox1, ox0, 0.5 * (ox0 + ox1))
+            ox_hi = np.where(ox0 <= ox1, ox1, ox_lo)
+            oz_lo = np.where(oz0 <= oz1, oz0, 0.5 * (oz0 + oz1))
+            oz_hi = np.where(oz0 <= oz1, oz1, oz_lo)
+
+            def _axis_range(lo_v, hi_v, r0_a, d_a, n_a):
+                inv_d = 1.0 / np.maximum(d_a, 1e-6)
+                i0 = np.clip(np.floor((lo_v - r0_a + 1e-3) * inv_d).astype(np.int32), 0, n_a - 1)
+                i1 = np.clip(np.ceil((hi_v - r0_a - 1e-3) * inv_d).astype(np.int32) - 1, 0, n_a - 1)
+                return np.minimum(i0, i1), np.maximum(i0, i1)
+
+            ix0_u, ix1_u = _axis_range(ox_lo, ox_hi, orig_rx0[ut], dx_orig[ut], nx[ut])
+            iz0_u, iz1_u = _axis_range(oz_lo, oz_hi, orig_rz0[ut], dz_orig[ut], nz[ut])
+            ix0_v, ix1_v = _axis_range(ox_lo, ox_hi, orig_rx0[vt], dx_orig[vt], nx[vt])
+            iz0_v, iz1_v = _axis_range(oz_lo, oz_hi, orig_rz0[vt], dz_orig[vt], nz[vt])
+
+            one2one = (ix0_u == ix1_u) & (iz0_u == iz1_u) & (ix0_v == ix1_v) & (iz0_v == iz1_v)
+            if np.any(one2one):
+                su_1 = sub_start[ut[one2one]] + iz0_u[one2one] * nx[ut[one2one]] + ix0_u[one2one]
+                sv_1 = sub_start[vt[one2one]] + iz0_v[one2one] * nx[vt[one2one]] + ix0_v[one2one]
+                adj_parts.append(np.column_stack((su_1, sv_1)))
+            multi_pos = np.flatnonzero(~one2one)
+            if len(multi_pos):
+                mu_out, mv_out = [], []
+                ss_l = sub_start.tolist()
+                nx_l = nx.tolist()
+                nrx0_l = new_rx0.tolist()
+                nrx1_l = new_rx1.tolist()
+                nrz0_l = new_rz0.tolist()
+                nrz1_l = new_rz1.tolist()
+                ncx_l = new_cx.tolist()
+                ncz_l = new_cz.tolist()
+                for kp in multi_pos.tolist():
+                    uu = int(ut[kp])
+                    vv = int(vt[kp])
+                    ssu, ssv = ss_l[uu], ss_l[vv]
+                    nxu, nxv = nx_l[uu], nx_l[vv]
+                    ixu0, ixu1 = int(ix0_u[kp]), int(ix1_u[kp])
+                    izu0, izu1 = int(iz0_u[kp]), int(iz1_u[kp])
+                    ixv0, ixv1 = int(ix0_v[kp]), int(ix1_v[kp])
+                    izv0, izv1 = int(iz0_v[kp]), int(iz1_v[kp])
+                    us = [ssu + jz * nxu + jx for jz in range(izu0, izu1 + 1) for jx in range(ixu0, ixu1 + 1)]
+                    vs = [ssv + jz * nxv + jx for jz in range(izv0, izv1 + 1) for jx in range(ixv0, ixv1 + 1)]
+                    emitted = False
+                    for su in us:
+                        ux0, ux1, uz0, uz1 = nrx0_l[su], nrx1_l[su], nrz0_l[su], nrz1_l[su]
+                        for sv in vs:
+                            if (ux0 <= nrx1_l[sv] + 0.02 and nrx0_l[sv] <= ux1 + 0.02
+                                    and uz0 <= nrz1_l[sv] + 0.02 and nrz0_l[sv] <= uz1 + 0.02):
+                                mu_out.append(su)
+                                mv_out.append(sv)
+                                emitted = True
+                    if not emitted and us and vs:
+                        best_d2 = 1e30
+                        best_pair = (us[0], vs[0])
+                        for su in us:
+                            cxu, czu = ncx_l[su], ncz_l[su]
+                            for sv in vs:
+                                d2 = (cxu - ncx_l[sv]) ** 2 + (czu - ncz_l[sv]) ** 2
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    best_pair = (su, sv)
+                        mu_out.append(best_pair[0])
+                        mv_out.append(best_pair[1])
+                if mu_out:
+                    adj_parts.append(np.column_stack((np.asarray(mu_out, dtype=np.int32), np.asarray(mv_out, dtype=np.int32))))
+
+    new_adj = np.vstack(adj_parts).astype(np.int32, copy=False) if adj_parts else np.zeros((0, 2), dtype=np.int32)
+    blk.n = new_n
+    blk.cx = new_cx
+    blk.cy = new_cy
+    blk.cz = new_cz
+    blk.rx0 = new_rx0
+    blk.rx1 = new_rx1
+    blk.rz0 = new_rz0
+    blk.rz1 = new_rz1
+    blk.clr = np.asarray(blk.clr)[parent_of]
+    blk.native = np.asarray(blk.native)[parent_of]
+    blk.region_cells = np.asarray(blk.region_cells)[parent_of]
+    old_gate = getattr(blk, "gate", None)
+    if old_gate is not None:
+        old_gi = getattr(blk, "_gate_items", None)
+        if old_gi is not None and len(old_gi) == 0 and not any(g is not None for g in old_gate):
+            blk.gate = [None] * new_n
+            blk._gate_items = []
+        else:
+            new_gate = [old_gate[int(p)] for p in parent_of]
+            blk.gate = new_gate
+            if hasattr(blk, "_gate_items"):
+                blk._gate_items = [(pi, gs) for pi, gs in enumerate(new_gate) if gs and gs != "breakable"]
+    for ck in ("_rect", "_rx0_idx", "_col16", "_dir_adj", "_dir_k_loc", "_door_adj_cache", "_mac_cache"):
+        blk.B.pop(ck, None)
+    blk.B["adjacency"] = new_adj
+    blk.B["_subdivided_max_side"] = float(max_side)
+    blk.B["_sub_map"] = (sub_start, nx, nz, orig_rx0, orig_rz0, dx_orig, dz_orig, orig_n)
+    new_no_ride = np.asarray(no_ride, dtype=bool)[parent_of]
+    return blk, new_no_ride
+
+
+def _ow_points_hit_solid_wall(blk, sx, sy, sz, floor_tol=0.95, wall_lo=1.5, wall_hi=14.0):
+    """Vectorized check: True when (sx, sy, sz) has no walkable floor within +-floor_tol
+    AND the column is either empty (solid obstacle) or has solid structure overhead in [y+wall_lo, y+wall_hi].
+    Used to reject short flat native_walk links piercing solid masonry abutments/walls (e.g. Gate Town Bridge).
+    """
+    n = len(sx)
+    if n == 0 or blk.bw <= 0 or blk.bh <= 0:
+        return np.zeros(n, dtype=bool)
+    cf = blk.cells_floor if hasattr(blk, "cells_floor") else blk.cells["floor"]
+    cx_i = np.floor((sx - blk.ox) / blk.cs).astype(np.int32)
+    cz_i = np.floor((sz - blk.oz) / blk.cs).astype(np.int32)
+    inb = (cx_i >= 0) & (cx_i < blk.bw) & (cz_i >= 0) & (cz_i < blk.bh)
+    hit_wall = np.zeros(n, dtype=bool)
+    idx = np.flatnonzero(inb)
+    if not len(idx):
+        return hit_wall
+    c = cz_i[idx] * blk.bw + cx_i[idx]
+    k0 = blk.first[c]
+    cnt = blk.first[c + 1] - k0
+    max_layers = int(cnt.max()) if len(cnt) else 0
+    has_floor = np.zeros(len(idx), dtype=bool)
+    has_over = np.zeros(len(idx), dtype=bool)
+    sy_i = sy[idx]
+    for step in range(max_layers):
+        rem = cnt > step
+        if not np.any(rem):
+            break
+        ir = np.flatnonzero(rem)
+        fy = cf[k0[ir] + step]
+        dy = fy - sy_i[ir]
+        has_floor[ir] |= np.abs(dy) <= floor_tol
+        has_over[ir] |= (dy >= wall_lo) & (dy <= wall_hi)
+    hit_wall[idx] = (~has_floor) & ((cnt == 0) | has_over)
+    return hit_wall
 
 
 def _ow_points_have_floor(blk, sx, sy, sz, tol=0.85):
@@ -4121,12 +4397,40 @@ def _get_blk_dir_adj(blk, br):
     if da is None or len(da) < 6:
         A = np.asarray(blk.B["adjacency"], dtype=np.int64).reshape(-1, 2)
         if len(A):
+            u_a, v_a = A[:, 0], A[:, 1]
             d_n = np.sqrt(
-                (blk.cx[A[:, 0]] - blk.cx[A[:, 1]]) ** 2
-                + (blk.cy[A[:, 0]] - blk.cy[A[:, 1]]) ** 2
-                + (blk.cz[A[:, 0]] - blk.cz[A[:, 1]]) ** 2
+                (blk.cx[u_a] - blk.cx[v_a]) ** 2
+                + (blk.cy[u_a] - blk.cy[v_a]) ** 2
+                + (blk.cz[u_a] - blk.cz[v_a]) ** 2
             )
-            d_n = d_n * (1.0 + (br.CLR_COST[blk.clr[A[:, 0]]] + br.CLR_COST[blk.clr[A[:, 1]]]) / 2.0)
+            # Only apply portal-interval projection to flat needle-strip pairs (|dy|<=0.05m and aspect>=4.0)
+            # so flat water/plain needle strips (e.g. Liurnia lake) lose artificial centroid offset
+            # without under-pricing staggered 3D tiered ruins (e.g. Rauh Ruins 6ae6a216).
+            ox0_a = np.maximum(blk.rx0[u_a], blk.rx0[v_a])
+            ox1_a = np.minimum(blk.rx1[u_a], blk.rx1[v_a])
+            oz0_a = np.maximum(blk.rz0[u_a], blk.rz0[v_a])
+            oz1_a = np.minimum(blk.rz1[u_a], blk.rz1[v_a])
+            wx_all = np.maximum(0.25, blk.rx1 - blk.rx0)
+            wz_all = np.maximum(0.25, blk.rz1 - blk.rz0)
+            long_all = np.maximum(wx_all, wz_all)
+            needle_all = (long_all >= 12.0) & ((long_all / np.minimum(wx_all, wz_all)) >= 6.0)
+            touch_a = (
+                (ox0_a <= ox1_a + 0.05) & (oz0_a <= oz1_a + 0.05)
+                & (np.abs(blk.cy[u_a] - blk.cy[v_a]) <= 0.02)
+                & (needle_all[u_a] | needle_all[v_a])
+            )
+            if np.any(touch_a):
+                dx_p = (
+                    np.maximum(0.0, np.maximum(ox0_a - blk.cx[u_a], blk.cx[u_a] - ox1_a))
+                    + np.maximum(0.0, np.maximum(ox0_a - blk.cx[v_a], blk.cx[v_a] - ox1_a))
+                )
+                dz_p = (
+                    np.maximum(0.0, np.maximum(oz0_a - blk.cz[u_a], blk.cz[u_a] - oz1_a))
+                    + np.maximum(0.0, np.maximum(oz0_a - blk.cz[v_a], blk.cz[v_a] - oz1_a))
+                )
+                d_port = np.sqrt(dx_p * dx_p + (blk.cy[u_a] - blk.cy[v_a]) ** 2 + dz_p * dz_p)
+                d_n = np.where(touch_a, np.maximum(0.05, d_port), d_n)
+            d_n = d_n * (1.0 + (br.CLR_COST[blk.clr[u_a]] + br.CLR_COST[blk.clr[v_a]]) / 2.0)
             du = np.concatenate([A[:, 0], A[:, 1]])
             dv = np.concatenate([A[:, 1], A[:, 0]])
             dw = np.concatenate([d_n, d_n])
@@ -4516,21 +4820,29 @@ def plan_ernav_overworld(
                     s = b_obj.B.get("schema")
                 return s == "ernav-block-3"
 
+            def _mark_orig_polys(m_al, b_obj, orig_list):
+                if not orig_list:
+                    return
+                sm = b_obj.B.get("_sub_map")
+                if sm is None:
+                    valid_p = [p_i for p_i in orig_list if 0 <= p_i < b_obj.n]
+                    if valid_p:
+                        m_al[valid_p] = True
+                else:
+                    sub_start, nx_s, nz_s, _, _, _, _, orig_n = sm
+                    for p_i in orig_list:
+                        if 0 <= p_i < orig_n:
+                            s0 = int(sub_start[p_i])
+                            c0 = int(nx_s[p_i]) * int(nz_s[p_i])
+                            m_al[s0:s0 + c0] = True
+
             def _blk_allowed_mask(b_obj):
                 if _is_block3(b_obj):
                     return np.ones(b_obj.n, bool)
                 m_al = b_obj.native.copy()
                 if not _is_dev_strict():
-                    fl_idx = st["fby"].get(b_obj.id)
-                    if fl_idx:
-                        valid_fl = [p_i for p_i in fl_idx if 0 <= p_i < b_obj.n]
-                        if valid_fl:
-                            m_al[valid_fl] = True
-                    vi_idx = st["vby"].get(b_obj.id)
-                    if vi_idx:
-                        valid_vi = [p_i for p_i in vi_idx if 0 <= p_i < b_obj.n]
-                        if valid_vi:
-                            m_al[valid_vi] = True
+                    _mark_orig_polys(m_al, b_obj, st["fby"].get(b_obj.id))
+                    _mark_orig_polys(m_al, b_obj, st["vby"].get(b_obj.id))
                 return m_al
 
             blk_allowed = [_blk_allowed_mask(blk) for blk, _ in loaded]
@@ -4975,7 +5287,7 @@ def plan_ernav_overworld(
                         continue
                     ux_c, uz_c = (p1_e[0] - p0_e[0]) / len_c, (p1_e[2] - p0_e[2]) / len_c
                     mx_c, my_c, mz_c = 0.5 * (p0_e[0] + p1_e[0]), 0.5 * (p0_e[1] + p1_e[1]), 0.5 * (p0_e[2] + p1_e[2])
-                    rad_h = 8.8 if is_wgap else min(7.2, max(2.6, 0.55 * len_c + 1.4))
+                    rad_h = 8.8 if is_wgap else min(7.2, max(4.6 if abs_dy >= 1.5 else 2.6, 0.55 * len_c + 1.4))
                     rad_v = 1.25 if is_wgap else min(3.6, max(1.5, 0.55 * abs_dy + 0.9))
                     active_step_cls.append((is_wgap, p0_e, p1_e, dy_step, abs_dy, len_c, ux_c, uz_c, mx_c, my_c, mz_c, rad_h, rad_v))
                 if active_step_cls:
@@ -5092,8 +5404,8 @@ def plan_ernav_overworld(
                                     emx, emz = 0.5 * (cx[su_c] + cx[dv_c]), 0.5 * (cz[su_c] + cz[dv_c])
                                     s_proj = (emx - p0_e[0]) * ux_c + (emz - p0_e[2]) * uz_c
                                     lat_e = np.abs(-(emx - p0_e[0]) * uz_c + (emz - p0_e[2]) * ux_c)
-                                    pad_s = min(1.2, 0.35 * len_c + 0.15)
-                                    max_lat = min(2.8, max(1.4, 0.42 * len_c + 0.6))
+                                    pad_s = min(2.4, max(0.35 * len_c + 0.15, 0.6 * abs_dy)) if abs_dy >= 1.5 else min(1.2, 0.35 * len_c + 0.15)
+                                    max_lat = min(5.2, max(3.8, 0.75 * len_c + 1.0)) if abs_dy >= 1.5 else min(2.8, max(1.4, 0.42 * len_c + 0.6))
                                     hit_step = (s_proj >= -pad_s) & (s_proj <= len_c + pad_s) & (lat_e <= max_lat) & (dv_e <= rad_v) & (fwd_e > 0.02) & (dy_e * dy_step > 0.0) & (np.abs(dy_e) >= 0.03)
                                     if np.any(hit_step):
                                         rate_y = 38.0 / max(0.5, abs_dy) + 4.0
@@ -5208,6 +5520,7 @@ def plan_ernav_overworld(
                     if len(_ep_cache) >= 8:
                         _ep_cache.pop(next(iter(_ep_cache)))
                     _ep_cache[_ep_key] = (cb_i.copy(), cp_i.copy())
+                _cap_blk_by_id = {sub_bids[i_b]: loaded[i_b][0] for i_b in range(len(loaded))}
                 for k, cl in enumerate(cur_links):
                     vf = N_base + 2 * k
                     vt = N_base + 2 * k + 1
@@ -5217,16 +5530,39 @@ def plan_ernav_overworld(
                     cx[vt], cy[vt], cz[vt] = p1_er[0], p1_er[1], p1_er[2]
                     rect[vf] = [p0_er[0], p0_er[2], p0_er[0], p0_er[2]]
                     rect[vt] = [p1_er[0], p1_er[2], p1_er[0], p1_er[2]]
+
+                    b_f, q_f = int(cb_i[2 * k]), int(cp_i[2 * k])
+                    b_t, q_t = int(cb_i[2 * k + 1]), int(cp_i[2 * k + 1])
+                    is_cap_only = str(cl.get("id") or "").startswith("cap.")
+                    # R208 (Tickets 20261205-235241-59e6e2ed / 20261124-152626-0b4eb2e0):
+                    # Auto-generated seam-audit zero-gap cap.* step_jump links can bridge into phantom
+                    # navmesh pockets buried inside solid masonry walls (e.g. Frenzied Flame Tower wall
+                    # cap.m60_38_48_00.1108-1136 where cellmap has no walkable floor and 13-16m overhead masonry).
+                    # Reject when BOTH endpoints sit inside solid masonry; never touches field-walked links.
+                    if is_cap_only:
+                        _sk_cap = set(cl.get("seg_kinds") or ())
+                        if cl.get("kind"):
+                            _sk_cap.add(str(cl.get("kind")))
+                        _dh_cap = math.hypot(p1_er[0] - p0_er[0], p1_er[2] - p0_er[2])
+                        _dy_cap = abs(p1_er[1] - p0_er[1])
+                        if (_sk_cap & {"step_jump", "mount_jump", "drop"}) and _dh_cap <= 0.5 and _dy_cap <= 2.5:
+                            _blk_f = loaded[b_f][0] if b_f >= 0 else _cap_blk_by_id.get(f"t{int(math.floor(p0_er[0] / 256.0))}_{int(math.floor(p0_er[2] / 256.0))}")
+                            _blk_t = loaded[b_t][0] if b_t >= 0 else _cap_blk_by_id.get(f"t{int(math.floor(p1_er[0] / 256.0))}_{int(math.floor(p1_er[2] / 256.0))}")
+                            _hit_f = bool(_ow_points_hit_solid_wall(_blk_f, np.array([p0_er[0]], dtype=np.float64), np.array([p0_er[1]], dtype=np.float64), np.array([p0_er[2]], dtype=np.float64), wall_hi=22.0)[0]) if _blk_f is not None else False
+                            _hit_t = bool(_ow_points_hit_solid_wall(_blk_t, np.array([p1_er[0]], dtype=np.float64), np.array([p1_er[1]], dtype=np.float64), np.array([p1_er[2]], dtype=np.float64), wall_hi=22.0)[0]) if _blk_t is not None else False
+                            if _hit_f and _hit_t:
+                                allowed_poly[vf] = False
+                                allowed_poly[vt] = False
+                                cur_pu_pv.append((-1, -1))
+                                continue
+
                     allowed_poly[vf] = True
                     allowed_poly[vt] = True
                     gate_ok[vf] = True
                     gate_ok[vt] = True
 
-                    b_f, q_f = int(cb_i[2 * k]), int(cp_i[2 * k])
-                    b_t, q_t = int(cb_i[2 * k + 1]), int(cp_i[2 * k + 1])
                     pu = int(off[b_f] + q_f) if b_f >= 0 else _resolve_on_rev_nodes(p0_er)
                     pv = int(off[b_t] + q_t) if b_t >= 0 else _resolve_on_rev_nodes(p1_er)
-                    is_cap_only = str(cl.get("id") or "").startswith("cap.")
                     def _multi_attach_cands(b_idx: int, q_main: int, pt_er_c, p_main: int) -> list[int]:
                         cands_out = [p_main] if p_main >= 0 else []
                         if b_idx >= 0 and q_main >= 0:
@@ -5661,7 +5997,7 @@ def plan_ernav_overworld(
             bad_ow_types = [i for i, t_n in enumerate(types) if t_n.startswith(("y_", "field_"))] if _is_dev_strict() else []
             cand_ow_code = statuses.index("candidate") if "candidate" in statuses else -1
             exempt_ow_drop_types = [i for i, t_n in enumerate(types) if t_n in ("spiritspring", "torrent_spring_drop", "ladder", "lift", "waygate", "collapse_floor")]
-            ordinary_drop_type = np.asarray([t in ("drop", "torrent_drop") for t in types], dtype=bool)
+            ordinary_drop_type = np.asarray([t in ("drop", "torrent_drop", "native_drop") for t in types], dtype=bool)
             n_ty_lut = max(1, len(types))
             n_st_lut = max(1, len(statuses))
             bad_st_mask = np.zeros(n_st_lut, dtype=bool)
@@ -5698,8 +6034,24 @@ def plan_ernav_overworld(
                     m_s = l_tb_s >= 0
                     if not np.any(m_s):
                         continue
-                    fn_s = off32[li] + sh["fp"][m_s].astype(np.int32)
-                    tn_s = off32[l_tb_s[m_s]] + sh["tp"][m_s].astype(np.int32)
+                    fp_raw_s = sh["fp"][m_s].astype(np.int32)
+                    tp_raw_s = sh["tp"][m_s].astype(np.int32)
+                    tb_loc_s = l_tb_s[m_s]
+                    blk_src_s = loaded[li][0]
+                    if blk_src_s.B.get("_sub_map") is not None:
+                        fp_raw_s = _map_ow_poly_ids(blk_src_s, fp_raw_s, sh["ax"][m_s], sh["az"][m_s])
+                    if any(loaded[int(ti_u)][0].B.get("_sub_map") is not None for ti_u in np.unique(tb_loc_s)):
+                        bx_ms = sh["bx"][m_s]
+                        bz_ms = sh["bz"][m_s]
+                        tp_mapped_s = tp_raw_s.copy()
+                        for ti_u in np.unique(tb_loc_s):
+                            blk_dst_s = loaded[int(ti_u)][0]
+                            if blk_dst_s.B.get("_sub_map") is not None:
+                                dm_u = tb_loc_s == ti_u
+                                tp_mapped_s[dm_u] = _map_ow_poly_ids(blk_dst_s, tp_raw_s[dm_u], bx_ms[dm_u], bz_ms[dm_u])
+                        tp_raw_s = tp_mapped_s
+                    fn_s = off32[li] + fp_raw_s
+                    tn_s = off32[tb_loc_s] + tp_raw_s
                     ty_s = sh["type"][m_s]
                     st_s = sh["status"][m_s]
                     cond_s = sh["cond"][m_s]
@@ -5737,6 +6089,8 @@ def plan_ernav_overworld(
                     if has_max_drop and non_walk_non_spring_codes:
                         dr_s = dr_ty_mask[ty_s]
                         keep_s &= ~(dr_s & (sh["dz"][m_s] < -float(max_drop)))
+                    # R208 P0-1: Hard lethal-fall cap (>15.05m) on all ordinary baked overworld drops even when policy=None.
+                    keep_s &= ~(ordinary_drop_type[ty_s] & (sh["dz"][m_s] < -15.05))
                     if not np.any(keep_s):
                         continue
                     idx_m = np.flatnonzero(m_s)[keep_s]
@@ -5776,8 +6130,31 @@ def plan_ernav_overworld(
                 in_sub = (l_fb >= 0) & (l_tb >= 0)
                 sub_idx = np.flatnonzero(in_sub)
 
-                fn = off[l_fb[sub_idx]] + L["fp"][sub_idx]
-                tn = off[l_tb[sub_idx]] + L["tp"][sub_idx]
+                fb_loc_l = l_fb[sub_idx]
+                tb_loc_l = l_tb[sub_idx]
+                fp_raw_l = L["fp"][sub_idx].astype(np.int32)
+                tp_raw_l = L["tp"][sub_idx].astype(np.int32)
+                if any(b_l.B.get("_sub_map") is not None for b_l, _ in loaded):
+                    ax_sub_l = L["ax"][sub_idx]
+                    az_sub_l = L["az"][sub_idx]
+                    bx_sub_l = L["bx"][sub_idx]
+                    bz_sub_l = L["bz"][sub_idx]
+                    fp_mapped_l = fp_raw_l.copy()
+                    tp_mapped_l = tp_raw_l.copy()
+                    for ti_u in range(len(loaded)):
+                        blk_u = loaded[ti_u][0]
+                        if blk_u.B.get("_sub_map") is None:
+                            continue
+                        dm_f = fb_loc_l == ti_u
+                        if np.any(dm_f):
+                            fp_mapped_l[dm_f] = _map_ow_poly_ids(blk_u, fp_raw_l[dm_f], ax_sub_l[dm_f], az_sub_l[dm_f])
+                        dm_t = tb_loc_l == ti_u
+                        if np.any(dm_t):
+                            tp_mapped_l[dm_t] = _map_ow_poly_ids(blk_u, tp_raw_l[dm_t], bx_sub_l[dm_t], bz_sub_l[dm_t])
+                    fp_raw_l = fp_mapped_l
+                    tp_raw_l = tp_mapped_l
+                fn = off[fb_loc_l] + fp_raw_l
+                tn = off[tb_loc_l] + tp_raw_l
                 ty = L["type"][sub_idx]
                 st_arr = L["status"][sub_idx]
                 cond_arr = L["cond"][sub_idx]
@@ -5815,6 +6192,8 @@ def plan_ernav_overworld(
                 if has_max_drop and non_walk_non_spring_codes:
                     dropish = np.isin(ty, non_walk_non_spring_codes)
                     keep &= ~(dropish & (L["dz"][sub_idx] < -float(max_drop)))
+                # R208 P0-1: Hard lethal-fall cap (>15.05m) on all ordinary baked overworld drops even when policy=None.
+                keep &= ~(ordinary_drop_type[ty] & (L["dz"][sub_idx] < -15.05))
 
                 kept_sub = sub_idx[keep]
                 orig_idx_k = kept_sub.astype(np.int32)
@@ -5953,8 +6332,80 @@ def plan_ernav_overworld(
                         has_via_nw = np.zeros(len(nw_cand0), dtype=bool)
                     dh_nw0 = np.hypot(bx_k[nw_cand0] - ax_k[nw_cand0], bz_k[nw_cand0] - az_k[nw_cand0])
                     nw_cand = nw_cand0[(~has_via_nw) & (dh_nw0 >= 2.2) & (dh_nw0 <= 9.0)]
+                    # R208 (Ticket 20261205-192005-d7c9714f): also reject short (<2.2m) flat interior native_walk
+                    # links whose endpoints or midpoint pierce a solid masonry wall/bridge abutment.
+                    # Exclude tile-seam border stitches (within 1.5m of a 256m block edge where adjacent tiles can have cnt==0 border cells).
+                    _ax_mod = np.mod(ax_k[nw_cand0], 256.0)
+                    _az_mod = np.mod(az_k[nw_cand0], 256.0)
+                    _bx_mod = np.mod(bx_k[nw_cand0], 256.0)
+                    _bz_mod = np.mod(bz_k[nw_cand0], 256.0)
+                    _near_tile_seam = (
+                        (_ax_mod < 1.5) | (_ax_mod > 254.5) | (_az_mod < 1.5) | (_az_mod > 254.5)
+                        | (_bx_mod < 1.5) | (_bx_mod > 254.5) | (_bz_mod < 1.5) | (_bz_mod > 254.5)
+                    )
+                    nw_short = nw_cand0[(~has_via_nw) & (~_near_tile_seam) & (dh_nw0 >= 0.20) & (dh_nw0 < 2.2) & (np.abs(by_k[nw_cand0] - ay_k[nw_cand0]) <= 0.9)]
                 else:
                     nw_cand = np.empty(0, dtype=np.int64)
+                    nw_short = np.empty(0, dtype=np.int64)
+                if len(nw_short):
+                    nws_orig = orig_idx_k[nw_short]
+                    need_s_sz = max(0, int(nws_orig.max())) + 1
+                    nws_state = st.get("_nw_short_wall_state")
+                    if nws_state is None:
+                        nws_state = np.zeros(max(need_s_sz, 524288), dtype=np.int8)
+                        st["_nw_short_wall_state"] = nws_state
+                    elif len(nws_state) < need_s_sz:
+                        nws_new = np.zeros(max(need_s_sz + 65536, len(nws_state) * 2), dtype=np.int8)
+                        nws_new[:len(nws_state)] = nws_state
+                        nws_state = nws_new
+                        st["_nw_short_wall_state"] = nws_state
+                    nws_vals = nws_state[nws_orig]
+                    nws_valid = nws_vals >= 0
+                    unk_s_pos = np.flatnonzero(nws_vals == 0)
+                    if len(unk_s_pos):
+                        us_cand = nw_short[unk_s_pos]
+                        ax_s = ax_k[us_cand].astype(np.float64)
+                        ay_s = ay_k[us_cand].astype(np.float64)
+                        az_s = az_k[us_cand].astype(np.float64)
+                        bx_s_a = bx_k[us_cand].astype(np.float64)
+                        by_s_a = by_k[us_cand].astype(np.float64)
+                        bz_s_a = bz_k[us_cand].astype(np.float64)
+                        mx_s = 0.5 * (ax_s + bx_s_a)
+                        my_s = 0.5 * (ay_s + by_s_a)
+                        mz_s = 0.5 * (az_s + bz_s_a)
+                        tx_sa, tz_sa = np.floor(ax_s / 256.0).astype(np.int32), np.floor(az_s / 256.0).astype(np.int32)
+                        tx_sb, tz_sb = np.floor(bx_s_a / 256.0).astype(np.int32), np.floor(bz_s_a / 256.0).astype(np.int32)
+                        tx_sm, tz_sm = np.floor(mx_s / 256.0).astype(np.int32), np.floor(mz_s / 256.0).astype(np.int32)
+                        cov_a = np.zeros(len(us_cand), dtype=bool)
+                        cov_b = np.zeros(len(us_cand), dtype=bool)
+                        cov_m = np.zeros(len(us_cand), dtype=bool)
+                        bad_a = np.zeros(len(us_cand), dtype=bool)
+                        bad_b = np.zeros(len(us_cand), dtype=bool)
+                        bad_m = np.zeros(len(us_cand), dtype=bool)
+                        for b_id, b_obj in loaded_by_id.items():
+                            bxs, bzs = b_id[1:].split("_")
+                            bxi, bzi = int(bxs), int(bzs)
+                            ma = (tx_sa == bxi) & (tz_sa == bzi)
+                            if np.any(ma):
+                                cov_a |= ma
+                                bad_a[ma] |= _ow_points_hit_solid_wall(b_obj, ax_s[ma], ay_s[ma], az_s[ma])
+                            mb = (tx_sb == bxi) & (tz_sb == bzi)
+                            if np.any(mb):
+                                cov_b |= mb
+                                bad_b[mb] |= _ow_points_hit_solid_wall(b_obj, bx_s_a[mb], by_s_a[mb], bz_s_a[mb])
+                            mm = (tx_sm == bxi) & (tz_sm == bzi)
+                            if np.any(mm):
+                                cov_m |= mm
+                                bad_m[mm] |= _ow_points_hit_solid_wall(b_obj, mx_s[mm], my_s[mm], mz_s[mm])
+                        bad_w = (bad_a.astype(np.int8) + bad_b.astype(np.int8) + bad_m.astype(np.int8)) >= 2
+                        all_cov_s = cov_a & cov_b & cov_m
+                        if np.any(all_cov_s):
+                            nws_state[nws_orig[unk_s_pos[all_cov_s]]] = np.where(bad_w[all_cov_s], -1, 1).astype(np.int8)
+                        nws_valid[unk_s_pos] = ~bad_w
+                    if not np.all(nws_valid):
+                        if keep_fn_all is None:
+                            keep_fn_all = np.ones(len(fn_k), dtype=bool)
+                        keep_fn_all[nw_short[~nws_valid]] = False
                 if len(nw_cand):
                     nw_orig = orig_idx_k[nw_cand]
                     need_sz = max(0, int(nw_orig.max())) + 1
@@ -7186,13 +7637,36 @@ def plan_ernav_overworld(
 
                     if need_portal_fallback and len(run) > 2:
                         wp_list = [(np.asarray(run[0][0], float), y_init)]
-                        for l_r, r_r, y_r in run[1:-1]:
+                        n_run_f = len(run)
+                        for idx_r, (l_r, r_r, y_r) in enumerate(run[1:-1], start=1):
                             px_prev, pz_prev = float(wp_list[-1][0][0]), float(wp_list[-1][0][1])
                             py_prev = wp_list[-1][1]
-                            best_tp = 0.5 * (l_r + r_r)
+                            seg_r = r_r - l_r
+                            seg_len2 = float(seg_r[0] * seg_r[0] + seg_r[1] * seg_r[1])
+                            frac_cands = []
+                            if seg_len2 > 0.12:
+                                lk_i = min(n_run_f - 1, idx_r + 10)
+                                p_ah = 0.5 * (run[lk_i][0] + run[lk_i][1])
+                                dx_pa = float(p_ah[0]) - px_prev
+                                dz_pa = float(p_ah[1]) - pz_prev
+                                det_pa = dx_pa * float(seg_r[1]) - dz_pa * float(seg_r[0])
+                                if abs(det_pa) > 1e-6:
+                                    dlx = float(l_r[0]) - px_prev
+                                    dlz = float(l_r[1]) - pz_prev
+                                    t_line = (dlz * dx_pa - dlx * dz_pa) / det_pa
+                                    t_line = min(0.98, max(0.02, t_line))
+                                    frac_cands.append(t_line)
+                                t_proj = ((px_prev - float(l_r[0])) * float(seg_r[0]) + (pz_prev - float(l_r[1])) * float(seg_r[1])) / seg_len2
+                                t_proj = min(0.98, max(0.02, t_proj))
+                                if not frac_cands or abs(t_proj - frac_cands[0]) > 0.03:
+                                    frac_cands.append(t_proj)
+                            for fb_f in (0.5, 0.25, 0.75, 0.1, 0.9):
+                                if all(abs(fb_f - fc) > 0.03 for fc in frac_cands):
+                                    frac_cands.append(fb_f)
+                            best_tp = l_r + seg_r * frac_cands[0]
                             best_ty = float(y_r)
-                            for frac_p in (0.5, 0.25, 0.75, 0.1, 0.9):
-                                cand_tp = l_r + (r_r - l_r) * frac_p
+                            for frac_p in frac_cands:
+                                cand_tp = l_r + seg_r * frac_p
                                 fy_tp = _sample_ow_floor(float(cand_tp[0]), float(y_r), float(cand_tp[1]), up=0.95, down=0.95)
                                 cy_tp = float(fy_tp) if fy_tp is not None else float(y_r)
                                 if (not near_ow_doors or _seg_er_clear(px_prev, py_prev, pz_prev, cand_tp[0], cy_tp, cand_tp[1])):
@@ -7203,14 +7677,18 @@ def plan_ernav_overworld(
                                         break
                             wp_list.append((np.asarray(best_tp, float), best_ty))
                         wp_list.append((np.asarray(end2, float), float(endy)))
-                        # Greedy 3D-floor-verified & door-clear string-pulling
+                        # Greedy 3D-floor-verified & door-clear string-pulling (physical-distance + step lookahead)
                         sp_pts = [wp_list[0]]
                         cur_wp = 0
                         cur_wy = wp_list[0][1]
                         while cur_wp < len(wp_list) - 1:
                             nxt_wp = cur_wp + 1
                             nxt_wy = wp_list[nxt_wp][1]
+                            cur_wx, cur_wz = float(wp_list[cur_wp][0][0]), float(wp_list[cur_wp][0][1])
                             hi_j = min(len(wp_list) - 1, cur_wp + 36)
+                            max_hi_j = min(len(wp_list) - 1, cur_wp + 128)
+                            while hi_j < max_hi_j and math.hypot(float(wp_list[hi_j][0][0]) - cur_wx, float(wp_list[hi_j][0][1]) - cur_wz) < 24.0:
+                                hi_j += 1
                             for j_wp in range(hi_j, cur_wp + 1, -1):
                                 ax_w, az_w = float(wp_list[cur_wp][0][0]), float(wp_list[cur_wp][0][1])
                                 bx_w, bz_w = float(wp_list[j_wp][0][0]), float(wp_list[j_wp][0][1])

@@ -492,6 +492,53 @@ internal static class InstallerCore
         }
     }
 
+    public static string QuoteWin32Arg(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return "\"\"";
+        var needsQuotes = false;
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch) || ch == '"')
+            {
+                needsQuotes = true;
+                break;
+            }
+        }
+        if (!needsQuotes) return value;
+        var sb = new StringBuilder(value.Length + 8);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var ch in value)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0)
+            sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    public static string BuildMe3LaunchArguments(string profilePath, string gameExePath) =>
+        $"launch --profile {QuoteWin32Arg(profilePath)} --exe {QuoteWin32Arg(gameExePath)}";
+
     public static int RunDiagnosticsSelfTest()
     {
         var fakeSteam = string.Concat("7656", "1198", "012345678");
@@ -535,6 +582,10 @@ internal static class InstallerCore
         {
             try { Directory.Delete(tmpDir, true); } catch { }
         }
+        var me3Args = BuildMe3LaunchArguments(@"C:\My Games\WitcherGuide\runtime\witcherguide.me3", @"C:\ELDEN RING\Game\eldenring.exe");
+        var expectedMe3Args = "launch --profile \"C:\\My Games\\WitcherGuide\\runtime\\witcherguide.me3\" --exe \"C:\\ELDEN RING\\Game\\eldenring.exe\"";
+        if (!string.Equals(me3Args, expectedMe3Args, StringComparison.Ordinal))
+            throw new Exception($"BuildMe3LaunchArguments mismatch: got {me3Args}");
         Console.WriteLine("LAUNCHER_DIAGNOSTICS_TEST_OK");
         return 0;
     }

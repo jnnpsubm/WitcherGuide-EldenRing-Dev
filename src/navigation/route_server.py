@@ -25,7 +25,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]/'data/navmesh'
 # Their native XYZ coordinate frames are identical; keep output in the player's block.
 # Maps streamed in one shared coordinate frame (planned as one graph). m10/m34_10: Stormveil <-> Divine Tower of Limgrave bridge,
 # the passive recorder shows identical XYZ across the stream switch (2026-10-20 10:37:31 and 10:38:48, user feedback 18:38).
-SHARED_FRAMES=(('m12_02_00_00','m12_07_00_00'),('m10_00_00_00','m34_10_00_00'),('m11_00_00_00','m35_00_00_00','m34_14_00_00'),('m21_00_00_00','m21_01_00_00','m21_02_00_00'))  # m21_00/m21_01 (+ m21_02 Claude 2026-11-08, route-ref p13.a: same map points) (Claude 2026-11-06, route-ref p12): one frame (map points u = x + 5298.25 for both; the rampart lift lift:21001515 of m21_00 tops out 1.28 m from the m21_01 mesh)
+SHARED_FRAMES=(('m12_02_00_00','m12_07_00_00'),('m10_00_00_00','m34_10_00_00'),('m11_00_00_00','m35_00_00_00','m34_14_00_00'),('m21_00_00_00','m21_01_00_00','m21_02_00_00'))  # m21_00/m21_01 (+ m21_02 Claude 2026-11-08, 紫雨 p13.a: same map points) (Claude 2026-11-06, 紫雨 p12): one frame (map points u = x + 5298.25 for both; the rampart lift lift:21001515 of m21_00 tops out 1.28 m from the m21_01 mesh)
   # m11_00/m35_00/m34_14: WorldMapLegacyConvParam identity rows (Claude 2026-10-29, ticket 20261029-223313; m34_14 2026-10-30, ticket 20261030-111522)
 # Claude 2026-11-01 (ticket 20261101-211027): the Ashen Capital m11_05 has the same identity frame as the sewers m35_00 (the slot-3 fall
 # through the well 13:09:46Z crosses m11_05 -> m35_00 with continuous coordinates), but it is a variant of m11_00 and must never be loaded
@@ -34,7 +34,7 @@ CROSS_ONLY_FRAMES=(('m11_05_00_00','m35_00_00_00'),('m11_05_00_00','m34_14_00_00
 _SIOFRA_PAIRS={(x,y) for g in SHARED_FRAMES+CROSS_ONLY_FRAMES for x in g for y in g}
 _BOX_PAIRS={(x,y) for g in SHARED_FRAMES for x in g for y in g}
 def same_siofra_frame(a,b):return (a,b) in _SIOFRA_PAIRS
-# Claude 2026-11-06 (route-ref p12, 保藏库（一楼） 72111): the grace stands where m21_00 and m21_01 meet, and a player at it in the m21_00 frame was
+# Claude 2026-11-06 (紫雨 p12, 保藏库（一楼） 72111): the grace stands where m21_00 and m21_01 meet, and a player at it in the m21_00 frame was
 # sent to warp to it; an arrival box of one map holds the same place in every map of its SHARED_FRAMES group (one coordinate frame)
 def in_box_frame(world,box_map):return world==box_map or (world,box_map) in _BOX_PAIRS
 _JSON_CACHE={}
@@ -44,7 +44,7 @@ def _json_cached(path,encoding='utf-8-sig'):
   if len(_JSON_CACHE)>64:_JSON_CACHE.clear()
   _JSON_CACHE[k]=json.loads(path.read_text(encoding=encoding))
  return _JSON_CACHE[k]
-# Claude 2026-11-06 (route-ref p12: from the m21_00 side the storehouse floor patches of m21_01 were not loaded, 72111 -> 21017020
+# Claude 2026-11-06 (紫雨 p12: from the m21_00 side the storehouse floor patches of m21_01 were not loaded, 72111 -> 21017020
 # endpoint_off_navmesh): the groups listed here also load the source-reviewed patches of every map of the group, not only the native
 # meshes; tried on this one pair first (CLAUDE.md 5), the older groups keep their per-map patches
 SHARED_PATCH_FRAMES=(('m21_00_00_00','m21_01_00_00','m21_02_00_00'),)
@@ -592,7 +592,7 @@ def plan_once(req, native_gap_recovery=None):
     # for the dungeon's exit, so the test below measures the exit (30 m away), not the goal (1.3 km beyond it); a hand-over that names the
     # interior maps it serves (exitWarp: maps + evidence of how far the goal lies beyond that exit) is offered there however near the exit is
     exit_warp=req.get('targetKind')=='exit' and world in (handoff.get('exitWarp') or {}).get('maps',[]) and bool((handoff.get('exitWarp') or {}).get('evidence'))
-    # Claude 2026-11-06 (route-ref p12 物种保藏库: the video warps 7F <-> 1F for Freyja / Ansbach; the floors are stacked, 67 m apart in plan and
+    # Claude 2026-11-06 (紫雨 p12 物种保藏库: the video warps 7F <-> 1F for Freyja / Ansbach; the floors are stacked, 67 m apart in plan and
     # a long climb apart on foot): a hand-over carrying walkRadiusExempt evidence is offered outside its arrival box however near in plan
     near_ok=bool((handoff.get('walkRadiusExempt') or {}).get('evidence'))
     if not one_way and not exit_warp and not near_ok and world==tw and math.hypot(float(start[0])-float(target[0]),float(start[2])-float(target[2]))<=HANDOFF_WALK_RADIUS:continue
@@ -717,6 +717,12 @@ def plan_once(req, native_gap_recovery=None):
     p=link['points'];kinds=link.get('segmentKinds',[link['kind']]*(len(p)-1))
     if len(p)<2 or len(p)>64 or any(len(v)!=3 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in p) or math.dist(p[0],link['from'])>.01 or math.dist(p[-1],link['to'])>.01 or len(kinds)!=len(p)-1 or any(k not in ('walk_gap','jump','step_jump','mount_jump','drop_move','drop') for k in kinds):raise ValueError('Authored passage trace is invalid')
     if link['bidirectional']:raise ValueError('Multi-segment return requires a separately authored direction')
+   if str(world).startswith(('m60','m61')):
+    _pts_g=link['points'] if link.get('points') else [link['from'],link['to']]
+    _sk_g=link.get('segmentKinds',[link['kind']]*(len(_pts_g)-1))
+    if any(k in ('drop','drop_move','mount_jump') for k in _sk_g):
+     import ernav_stages as _es_drop_guard
+     if not _es_drop_guard._curated_drop_segment_safe(world,link,_pts_g,_sk_g,{str(x) for x in (req.get('openEntranceFlags') or ())}):continue
    penalty=link.get('difficultyPenalty',0)
    if not isinstance(penalty,(int,float)) or not math.isfinite(penalty) or not 0<=penalty<=1000:raise ValueError('Invalid traversal difficulty cost')
    validation=link.get('validation',{});review=link.get('capabilityReview',{})
@@ -826,7 +832,7 @@ def plan_once(req, native_gap_recovery=None):
   if not _one_way_b and lift.get('state') not in ('a','b','moving') and not (lift.get('state')=='unknown' and __import__('lift_traces').two_way(lift.get('id'),req.get('openEntranceFlags',[]))):continue
   lw,a=normalize(lift['map'],lift['from']);_,b=normalize(lift['map'],lift['to'])
   # Claude 2026-11-02 (fix_ashen_east_frame.py): in a cross-map plan of a CROSS_ONLY_FRAMES pair the other map's lifts count too
-  # Claude 2026-11-06 (route-ref p12 catch-up from the storehouse m21_01 to the main gate door in m21_00: the planner went without the m21_00 rampart
+  # Claude 2026-11-06 (紫雨 p12 catch-up from the storehouse m21_01 to the main gate door in m21_00: the planner went without the m21_00 rampart
   # lift lift:21001515 and the leg fell to the collision fallback): a SHARED_PATCH_FRAMES pair is one place, so its lifts count both ways
   if lw!=world and not (tw!=world and any(lw in g and world in g for g in CROSS_ONLY_FRAMES)) and not any(lw in g and world in g for g in SHARED_PATCH_FRAMES):continue
   # Claude 2026-10-20 (user 17:05): the two call landings of a lift are usually on opposite sides of the cage (Stormveil 10001510:
@@ -1005,6 +1011,11 @@ def _try_midlink_rejoin(req,world,start,target,plan_once_fn):
   if (link.get('kind')=='spring' or link.get('requiresTorrent') or link.get('requiresMounted')) and (req.get('torrentUnavailable') or link.get('torrentForbidden') or _ow_torrent_zone_forbidden(world,link.get('from'))):continue
   pts=link.get('points')
   if not isinstance(pts,list) or len(pts)<4:continue
+  if str(world).startswith(('m60','m61')):
+   _sk_ml=list(link.get('segmentKinds') or [lkind]*(len(pts)-1))
+   if len(_sk_ml)!=len(pts)-1 or any(k in ('drop','drop_move','mount_jump') for k in _sk_ml):
+    import ernav_stages as _es_drop_guard
+    if not _es_drop_guard._curated_drop_segment_safe(world,link,pts,_sk_ml,{str(x) for x in open_flags}):continue
   # Find closest point along intermediate polyline pts[0..len-2]
   s_arr=np.asarray(start,float)
   for i in range(len(pts)-1):

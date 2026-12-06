@@ -1390,6 +1390,41 @@ fn frame_inner(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Statu
     s
 }
 
+fn bootstrap_engine_hooks<T, E1, E2, FWait, FBooted, FInstallDx12, FTask, FLog>(
+    wait_system_init: FWait,
+    check_world_booted: FBooted,
+    install_dx12: FInstallDx12,
+    wait_task_runner: FTask,
+    mut log_msg: FLog,
+) -> Option<T>
+where
+    E1: std::fmt::Debug,
+    E2: std::fmt::Debug,
+    FWait: FnOnce() -> Result<(), E1>,
+    FBooted: FnOnce() -> bool,
+    FInstallDx12: FnOnce(bool),
+    FTask: FnOnce() -> Result<T, E2>,
+    FLog: FnMut(&str),
+{
+    // CRITICAL: Never invoke any `from-singleton` (`*::instance()`) before
+    // `wait_for_system_init` finishes. Early injectors (`winmm.dll` / Seamless Co-op)
+    // load before CRT/DLRF reflection initializes; calling `WorldChrMan::instance()`
+    // early permanently caches an empty DLRF singleton map and breaks `CSTaskImp`.
+    if let Err(e) = wait_system_init() {
+        log_msg(&format!("system init unavailable: {e:?}"));
+        return None;
+    }
+    let already_booted = check_world_booted();
+    install_dx12(already_booted);
+    match wait_task_runner() {
+        Ok(task) => Some(task),
+        Err(e) => {
+            log_msg(&format!("task runner unavailable: {e:?}"));
+            None
+        }
+    }
+}
+
 fn start(root:PathBuf) {
     log(&root,"starting build-gated native backend");
     let Ok(exe)=std::env::current_exe()else{return;};
@@ -1407,12 +1442,16 @@ fn start(root:PathBuf) {
             }));
         });
     }
-    let already_booted = unsafe { WorldChrMan::instance().is_ok() };
-    dx12_renderer::install_async(root.clone(), already_booted, || unsafe { WorldChrMan::instance().is_ok() });
     let input=Arc::new(RwLock::new(None));let status=Arc::new(Mutex::new(Status::default()));
     {let input=input.clone();let root=root.clone();std::thread::spawn(move||pipe_reader(input,root));}
     {let status=status.clone();let root=root.clone();std::thread::spawn(move||loop{if let Ok(s)=status.lock(){if let Ok(bytes)=serde_json::to_vec_pretty(&*s){let temp=root.join("native-status.tmp");if fs::write(&temp,bytes).is_ok(){let _=fs::rename(temp,root.join("native-status.json"));}}}std::thread::sleep(Duration::from_millis(500));});}
-    let Ok(task)=CSTaskImp::wait_for_instance(Duration::from_secs(90))else{log(&root,"task runner unavailable");return;};
+    let Some(task)=bootstrap_engine_hooks(
+        ||eldenring::util::system::wait_for_system_init(&fromsoftware_shared::Program::current(),Duration::from_secs(90)),
+        ||unsafe{WorldChrMan::instance().is_ok()},
+        |already_booted|dx12_renderer::install_async(root.clone(),already_booted,||unsafe{WorldChrMan::instance().is_ok()}),
+        ||CSTaskImp::wait_for_instance(Duration::from_secs(90)),
+        |msg|log(&root,msg),
+    )else{return;};
     let mut runtime=Runtime::default();
     let handle=task.run_recurring(move|_:&FD4TaskData|{
         let start=Instant::now();
@@ -1711,4 +1750,122 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
   }
   std::fs::write(output,serde_json::to_vec_pretty(&out).unwrap()).unwrap();
  }
+}
+
+#[cfg(test)]
+mod startup_order_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use eldenring::util::system::SystemInitError;
+
+    #[test]
+    fn bootstrap_waits_for_system_init_before_any_singleton_or_dx12_install() {
+        for expected_booted in [false, true] {
+            let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+            let mut dx12_booted = None;
+            let mut logs: Vec<String> = Vec::new();
+            let res = bootstrap_engine_hooks(
+                || {
+                    events.borrow_mut().push("wait_system_init");
+                    Ok::<(), SystemInitError>(())
+                },
+                || {
+                    events.borrow_mut().push("check_world_booted");
+                    expected_booted
+                },
+                |already_booted| {
+                    events.borrow_mut().push("install_dx12");
+                    dx12_booted = Some(already_booted);
+                },
+                || {
+                    events.borrow_mut().push("wait_task_runner");
+                    Ok::<u32, SystemInitError>(42)
+                },
+                |msg| logs.push(msg.to_string()),
+            );
+            assert_eq!(res, Some(42));
+            assert_eq!(dx12_booted, Some(expected_booted));
+            assert!(logs.is_empty(), "unexpected logs: {logs:?}");
+            assert_eq!(
+                *events.borrow(),
+                vec!["wait_system_init", "check_world_booted", "install_dx12", "wait_task_runner"]
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_aborts_on_system_init_error_without_querying_singletons_or_dx12() {
+        for err in [SystemInitError::Timeout, SystemInitError::InvalidRva] {
+            let mut logs: Vec<String> = Vec::new();
+            let err_dbg = format!("{err:?}");
+            let res: Option<u32> = bootstrap_engine_hooks(
+                || Err(err),
+                || panic!("WorldChrMan::instance() must not be called when system init fails"),
+                |_| panic!("dx12_renderer::install_async must not be called when system init fails"),
+                || -> Result<u32, SystemInitError> {
+                    panic!("CSTaskImp::wait_for_instance must not be called when system init fails")
+                },
+                |msg| logs.push(msg.to_string()),
+            );
+            assert_eq!(res, None);
+            assert_eq!(logs, vec![format!("system init unavailable: {err_dbg}")]);
+        }
+    }
+
+    #[test]
+    fn bootstrap_logs_detailed_error_when_task_runner_unavailable() {
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let mut logs: Vec<String> = Vec::new();
+        let res: Option<u32> = bootstrap_engine_hooks(
+            || {
+                events.borrow_mut().push("wait_system_init");
+                Ok::<(), SystemInitError>(())
+            },
+            || {
+                events.borrow_mut().push("check_world_booted");
+                false
+            },
+            |_| {
+                events.borrow_mut().push("install_dx12");
+            },
+            || {
+                events.borrow_mut().push("wait_task_runner");
+                Err(SystemInitError::InvalidRva)
+            },
+            |msg| logs.push(msg.to_string()),
+        );
+        assert_eq!(res, None);
+        assert_eq!(
+            *events.borrow(),
+            vec!["wait_system_init", "check_world_booted", "install_dx12", "wait_task_runner"]
+        );
+        assert_eq!(logs, vec!["task runner unavailable: InvalidRva".to_string()]);
+    }
+
+    #[test]
+    fn start_and_early_iat_respect_system_init_before_singleton_invariant() {
+        let lib_src = include_str!("lib.rs");
+        let start_idx = lib_src.find("fn start(root:PathBuf)").expect("fn start missing");
+        let dllmain_idx = lib_src[start_idx..].find("pub unsafe extern \"system\" fn DllMain").expect("DllMain missing") + start_idx;
+        let start_body = &lib_src[start_idx..dllmain_idx];
+        let wait_pos = start_body.find("wait_for_system_init").expect("wait_for_system_init missing in start()");
+        let world_pos = start_body.find("WorldChrMan::instance()").expect("WorldChrMan::instance() missing in start()");
+        let dx12_pos = start_body.find("dx12_renderer::install_async").expect("install_async missing in start()");
+        let task_pos = start_body.find("CSTaskImp::wait_for_instance").expect("wait_for_instance missing in start()");
+        let hud_pos = start_body.find("hud_launcher::maybe_auto_launch_hud").expect("hud_launcher missing in start()");
+        let pipe_pos = start_body.find("pipe_reader").expect("pipe_reader missing in start()");
+        assert!(hud_pos < wait_pos, "HUD auto-launch must still start before waiting for system init");
+        assert!(pipe_pos < wait_pos, "pipe_reader must still start before waiting for system init");
+        assert!(wait_pos < world_pos, "wait_for_system_init MUST precede WorldChrMan::instance()");
+        assert!(wait_pos < dx12_pos, "wait_for_system_init MUST precede dx12_renderer::install_async");
+        assert!(dx12_pos < task_pos, "install_async should precede CSTaskImp::wait_for_instance");
+
+        let dx12_src = include_str!("dx12_renderer.rs");
+        let iat_idx = dx12_src.find("pub fn install_iat_early(").expect("install_iat_early missing");
+        let next_fn = dx12_src[iat_idx + 1..].find("\nunsafe extern").expect("end of install_iat_early") + iat_idx + 1;
+        let iat_body = &dx12_src[iat_idx..next_fn];
+        assert!(!iat_body.contains("::instance"), "install_iat_early must never call ::instance()");
+        assert!(!iat_body.contains("from_singleton"), "install_iat_early must never touch from_singleton");
+        assert!(!iat_body.contains("FromStatic"), "install_iat_early must never touch FromStatic");
+    }
 }

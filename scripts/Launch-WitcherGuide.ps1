@@ -117,17 +117,43 @@ $Me3Exe = Join-Path $PayloadRoot 'mods\me3-0.13.0\bin\me3.exe'
 $HudExe = Join-Path $PayloadRoot 'app\hud-bin\GuideTestHud.exe'
 $HotkeysExe = Join-Path $PayloadRoot 'app\save-hotkeys\EldenSaveHotkeys.exe'
 
+function Format-Win32Argument {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Build-Me3LaunchArguments {
+    param(
+        [Parameter(Mandatory)][string]$ProfilePath,
+        [Parameter(Mandatory)][string]$GameExePath
+    )
+    return @(
+        'launch',
+        '--profile',
+        (Format-Win32Argument $ProfilePath),
+        '--exe',
+        (Format-Win32Argument $GameExePath)
+    )
+}
+
 $EnabledList = @($Selection.Keys | Where-Object { $Selection[$_] } | Sort-Object)
+$Me3LaunchArgs = Build-Me3LaunchArguments -ProfilePath $ProfilePath -GameExePath $ExePath
 $Plan = [ordered]@{
     language        = $Lang
     offlineOnly     = $true
     eacBypassed     = $true
     gameDir         = $DetectedGameDir
+    gameExe         = $ExePath
     payloadRoot     = $PayloadRoot
     steamBuildMatch = $HashMatched
     me3Exe          = $Me3Exe
     me3Present      = (Test-Path -LiteralPath $Me3Exe)
     me3Profile      = $ProfilePath
+    me3LaunchArgs   = $Me3LaunchArgs
     hudExe          = $HudExe
     hudEnabled      = $GuidePlan.runHud
     guideFeatures   = $GuidePlan
@@ -264,7 +290,7 @@ if ((Is-Enabled 'save_hotkeys') -and (Test-Path -LiteralPath $HotkeysExe)) {
 
 # 6. Pre-validate profile & launch Elden Ring offline via ME3 with OS file-backed logs (never breaks pipes on exit)
 Write-Host (Select-GuideText $Lang "正在通过 ME3 离线启动《艾尔登法环》（已自动禁用 EAC）..." "Launching ELDEN RING offline via ME3 (EAC disabled)...")
-$checkPsi = [Diagnostics.ProcessStartInfo]::new($Me3Exe, ('profile show --file "' + $ProfilePath + '"'))
+$checkPsi = [Diagnostics.ProcessStartInfo]::new($Me3Exe, ('profile show --file ' + (Format-Win32Argument $ProfilePath)))
 $checkPsi.WorkingDirectory = $DetectedGameDir
 $checkPsi.UseShellExecute = $false
 $checkPsi.CreateNoWindow = $true
@@ -283,8 +309,8 @@ if ($checkProc.HasExited -and $checkProc.ExitCode -ne 0) {
 if (-not (Test-Path -LiteralPath $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null }
 $me3OutLog = Join-Path $LogsDir 'me3-stdout.log'
 $me3ErrLog = Join-Path $LogsDir 'me3-stderr.log'
-$me3Proc = Start-Process -FilePath $Me3Exe -ArgumentList @('launch', '--profile', $ProfilePath) -WorkingDirectory $DetectedGameDir -RedirectStandardOutput $me3OutLog -RedirectStandardError $me3ErrLog -NoNewWindow -PassThru
-Write-LauncherLog "Started me3.exe pid=$($me3Proc.Id) stdoutLog=$me3OutLog stderrLog=$me3ErrLog"
+$me3Proc = Start-Process -FilePath $Me3Exe -ArgumentList $Me3LaunchArgs -WorkingDirectory $DetectedGameDir -RedirectStandardOutput $me3OutLog -RedirectStandardError $me3ErrLog -NoNewWindow -PassThru
+Write-LauncherLog "Started me3.exe pid=$($me3Proc.Id) args=$($Me3LaunchArgs -join ' ') stdoutLog=$me3OutLog stderrLog=$me3ErrLog"
 function Read-SharedLogTail([string]$Path) {
     try {
         if (-not (Test-Path -LiteralPath $Path)) { return '' }

@@ -576,6 +576,28 @@ def _get_mesh_base_cache(mesh) -> dict:
                 ox1_w = np.minimum(blk_m.rx1[su_w], blk_m.rx1[dv_w])
                 oz0_w = np.maximum(blk_m.rz0[su_w], blk_m.rz0[dv_w])
                 oz1_w = np.minimum(blk_m.rz1[su_w], blk_m.rz1[dv_w])
+                # R208: exact portal-interval walk distance prevents elongated strip centers
+                # from inflating transverse crossings while keeping all sill/clearance guards intact.
+                wx_su = blk_m.rx1[su_w] - blk_m.rx0[su_w]
+                wz_su = blk_m.rz1[su_w] - blk_m.rz0[su_w]
+                wx_dv = blk_m.rx1[dv_w] - blk_m.rx0[dv_w]
+                wz_dv = blk_m.rz1[dv_w] - blk_m.rz0[dv_w]
+                elong_su = (np.maximum(wx_su, wz_su) >= 4.0) & (np.maximum(wx_su, wz_su) >= 4.0 * np.maximum(0.1, np.minimum(wx_su, wz_su)))
+                elong_dv = (np.maximum(wx_dv, wz_dv) >= 4.0) & (np.maximum(wx_dv, wz_dv) >= 4.0 * np.maximum(0.1, np.minimum(wx_dv, wz_dv)))
+                touch_w = (ox0_w <= ox1_w + 0.05) & (oz0_w <= oz1_w + 0.05) & (elong_su | elong_dv) & (np.abs(w_dcy) <= 0.35)
+                if np.any(touch_w):
+                    cx_su, cx_dv = blk_m.cx[su_w], blk_m.cx[dv_w]
+                    cz_su, cz_dv = blk_m.cz[su_w], blk_m.cz[dv_w]
+                    dx_pw = (
+                        np.maximum(0.0, np.maximum(ox0_w - cx_su, cx_su - ox1_w))
+                        + np.maximum(0.0, np.maximum(ox0_w - cx_dv, cx_dv - ox1_w))
+                    )
+                    dz_pw = (
+                        np.maximum(0.0, np.maximum(oz0_w - cz_su, cz_su - oz1_w))
+                        + np.maximum(0.0, np.maximum(oz0_w - cz_dv, cz_dv - oz1_w))
+                    )
+                    d_port_w = np.sqrt(dx_pw * dx_pw + w_dcy.astype(np.float64) ** 2 + dz_pw * dz_pw)
+                    cost_full[:nwalk] = np.where(touch_w, np.maximum(0.05, d_port_w), cost_full[:nwalk])
                 corner_only_step = (ox1_w <= ox0_w + 0.01) & (oz1_w <= oz0_w + 0.01) & (np.abs(w_dcy) >= 0.35)
                 narrow_portal_step = (
                     (np.maximum(ox1_w - ox0_w, oz1_w - oz0_w) <= 0.26)
@@ -3412,6 +3434,53 @@ def _get_ow_capability_tile_index(expected_world: str, lo_x: int, hi_x: int, lo_
     return out
 
 
+def _curated_drop_segment_safe(expected_world: str, link: dict, pw: list, sk: list, open_str: set[str]) -> bool:
+    """Hard safety gate for overworld curated drop/drop_move/mount_jump links (>15.0m lethal cap).
+
+    Any single drop/drop_move/mount_jump segment > 15.0m without fieldVerified=True MUST have
+    explicit protectedFall AND every waypoint geometrically inside an unlocked
+    spiritspring-sources.json MountJumpFall / LockedMountJumpFall cylinder.
+    """
+    if len(pw) < 2:
+        return True
+    if len(sk) == len(pw) - 1:
+        max_seg_drop = max(
+            (float(pw[si][1]) - float(pw[si + 1][1]) for si, ks in enumerate(sk) if ks in ("drop", "drop_move", "mount_jump")),
+            default=0.0,
+        )
+    else:
+        max_seg_drop = max(
+            (float(pw[si][1]) - float(pw[si + 1][1]) for si in range(len(pw) - 1)),
+            default=0.0,
+        )
+    if max_seg_drop <= 15.0:
+        return True
+    if link.get("fieldVerified") is True:
+        return True
+    if not link.get("protectedFall"):
+        return False
+    world_prefix = str(expected_world or "")[:3]
+    if world_prefix not in ("m60", "m61"):
+        return False
+    open_norm = {str(x) for x in (open_str or ())}
+    import ernav_router as _er_ss
+    zones = _er_ss._get_spiritspring_fall_zones(world_prefix)
+    for z in zones:
+        uflag = int(z.get("unlockFlag") or 0)
+        if uflag > 0 and str(uflag) not in open_norm:
+            continue
+        sx, sy, sz = float(z["sx"]), float(z["sy"]), float(z["sz"])
+        rad, hgt = float(z["radius"]), float(z["height"])
+        y_lo, y_hi = sy - 4.0, sy + hgt + 0.5
+        if all(
+            (math.hypot((float(p[0]) + 128.0) - sx, (float(p[2]) + 128.0) - sz) <= rad)
+            and (y_lo <= float(p[1]) <= y_hi)
+            for p in pw
+        ):
+            return True
+    return False
+
+
 def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, hi_x: int, lo_z: int, hi_z: int, open_flags: set, *, preview_door_flags: set[str] | None = None) -> list[dict]:
     """Return eligible released traversal-links, auto-bridges, verified walks, capability-links, and ladders in expected_world."""
     import route_server as rs
@@ -3497,7 +3566,10 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
             dirs.append((True, [pts_w[1], pts_w[0]], [lkind]))
 
         diff_pen = float(link.get("difficultyPenalty") or 0.0)
+        req_gid = str(req.get("goalId") or "")
         for rev, pw, sk in dirs:
+            if any(ks in ("drop", "drop_move", "mount_jump") for ks in sk) and not _curated_drop_segment_safe(expected_world, link, pw, sk, open_str):
+                continue
             eff_row = {
                 "kind": sk[0] if len(sk) == 1 else lkind,
                 "from": pw[0],
@@ -3516,7 +3588,7 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
                     (float(pw[si][1]) - float(pw[si + 1][1]) for si, ks in enumerate(sk) if ks in ("drop", "drop_move")),
                     default=0.0,
                 )
-                if max_seg_drop_ow > 12.0 and not (gids and goal_id and goal_id in gids):
+                if max_seg_drop_ow > 12.0 and not (gids and req_gid and req_gid in gids):
                     continue
                 if max_seg_drop_ow > 5.0:
                     eff_c += 160.0 if max_seg_drop_ow > 8.0 else 80.0
@@ -3997,6 +4069,9 @@ def _try_ernav_authored_passage_continuation(req: dict, world: str, start_w: lis
         kinds = link.get("segmentKinds") or []
         if not (0.0 < radius <= 0.25) or len(kinds) != len(points) - 1:
             continue
+        if str(world).startswith(("m60", "m61")) and any(ks in ("drop", "drop_move", "mount_jump") for ks in kinds):
+            if not _curated_drop_segment_safe(world, link, points, kinds, open_flags):
+                continue
         for index in (proof.get("indices") or ()):
             if not (0 < index < len(points) - 1) or kinds[index] not in ("walk_gap", "step_jump", "jump", "mount_jump", "drop", "drop_move"):
                 continue
@@ -4296,6 +4371,10 @@ def _try_ernav_midlink_rejoin(req: dict, world: str, start_w: list[float], targe
         pts = link.get("points")
         if not isinstance(pts, list) or len(pts) < 4:
             continue
+        sk_td = list(link.get("segmentKinds") or [lkind] * (len(pts) - 1))
+        if str(world).startswith(("m60", "m61")) and (len(sk_td) != len(pts) - 1 or any(ks in ("drop", "drop_move", "mount_jump") for ks in sk_td)):
+            if not _curated_drop_segment_safe(world, link, pts, sk_td, open_flags):
+                continue
         for i in range(len(pts) - 1):
             p0 = np.asarray(pts[i], dtype=np.float64)
             p1 = np.asarray(pts[i + 1], dtype=np.float64)
