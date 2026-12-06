@@ -542,7 +542,10 @@ class PackageForPublishVersionTests(unittest.TestCase):
             root = Path(td)
             probe_py = root / "argv_probe.py"
             probe_py.write_text(
-                "import json, sys\nprint(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
+                "import json, sys\n"
+                "if hasattr(sys.stdout, 'reconfigure'):\n"
+                "    sys.stdout.reconfigure(encoding='utf-8')\n"
+                "print(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
                 encoding="utf-8",
             )
             out_log = root / "probe-out.txt"
@@ -790,6 +793,44 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
             r_corrupt = run_apply(sim, [])
             self.assertEqual(r_corrupt.returncode, 6, f"Expected exit 6 on SHA256 mismatch:\n{r_corrupt.stdout}\n{r_corrupt.stderr}")
             self.assertEqual((sim / "app/nav/router.py").read_bytes(), chg_b, "Corrupted update must not overwrite existing healthy file")
+
+            # Guard 5: Real Apply-Update.bat execution via cmd.exe (catches cmd.exe parenthesis parse bugs like rc=255!)
+            bat_upd_dir = root / "更新 包 (v0.2.5)"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                zf.extractall(bat_upd_dir)
+            bat_file = bat_upd_dir / "Apply-Update.bat"
+            sim_bat_parent = root / "测试 游戏 目录"
+            sim_bat = sim_bat_parent / "WitcherGuide"
+            (sim_bat / "app/nav").mkdir(parents=True)
+            (sim_bat / "runtime").mkdir(parents=True)
+            (sim_bat / "WitcherGuide.exe").write_bytes(b"MZ-WG-V020")
+            (sim_bat / "app/nav/same.py").write_bytes(same_b)
+            (sim_bat / "app/nav/router.py").write_bytes(b"old-router-v020")
+            (sim_bat / "app/nav/legacy.py").write_bytes(b"obsolete-v020")
+            (sim_bat / "user-config.json").write_text('{"language":"zh","batSentinel":true}\n', encoding="utf-8")
+            (sim_bat / "runtime/progress.json").write_text('{"slot":2}\n', encoding="utf-8")
+            (sim_bat / "release-meta.json").write_text(json.dumps(b020_meta, ensure_ascii=False), encoding="utf-8")
+
+            # Pass clean environment with no running-proc simulation by wrapping via non-matching proc list
+            bat_cmd_ok = f'cmd.exe /c ""{bat_file}" -TargetDir "{sim_bat}" -NonInteractive -SimulatedRunningProcesses none"'
+            r_bat_ok = subprocess.run(bat_cmd_ok, capture_output=True)
+            bat_out_ok = r_bat_ok.stdout.decode("utf-8", errors="replace")
+            bat_err_ok = r_bat_ok.stderr.decode("utf-8", errors="replace")
+            self.assertEqual(r_bat_ok.returncode, 0, f"Apply-Update.bat happy path failed:\nSTDOUT:\n{bat_out_ok}\nSTDERR:\n{bat_err_ok}")
+            self.assertIn("升级成功", bat_out_ok)
+            self.assertIn("v0.2.0-alpha -> v0.2.5-alpha", bat_out_ok)
+            self.assertEqual((sim_bat / "app/nav/router.py").read_bytes(), chg_b)
+            self.assertFalse((sim_bat / "app/nav/legacy.py").exists())
+            self.assertIn('"batSentinel":true', (sim_bat / "user-config.json").read_text(encoding="utf-8"))
+
+            # Error path via Apply-Update.bat must propagate exit code 3 (never crash with cmd.exe parse error 255)
+            bat_cmd_err = f'cmd.exe /c ""{bat_file}" -TargetDir "{wrong_dir}" -NonInteractive -SimulatedRunningProcesses none"'
+            r_bat_err = subprocess.run(bat_cmd_err, input=b"\r\n", capture_output=True)
+            self.assertEqual(
+                r_bat_err.returncode,
+                3,
+                f"Apply-Update.bat error path must return 3 (not 255):\nSTDOUT:\n{r_bat_err.stdout.decode('utf-8', errors='replace')}\nSTDERR:\n{r_bat_err.stderr.decode('utf-8', errors='replace')}",
+            )
 
 
 if __name__ == "__main__":

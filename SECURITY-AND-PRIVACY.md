@@ -2,8 +2,8 @@
 
 - **Full Portable Archive:** `WitcherGuide-v0.2.5-alpha.7z` (`2,756,932,394` bytes / `2.5676 GiB`)
   - **SHA256:** `8db5e25b6c37c18ce9f4708eafdeda346a89d3323ccbff115ce4d520a928f0f9`
-- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.4-alpha` → `v0.2.5-alpha`):** `WitcherGuide-Update-v0.2.5-alpha.zip` (`232,265,039` bytes / `221.5 MiB`)
-  - **SHA256:** `cec822330464d65c6dfda7e7eca64e80d8dcd1bedd3a4292bb01b261dd0af246`
+- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.4-alpha` → `v0.2.5-alpha`):** `WitcherGuide-Update-v0.2.5-alpha.zip` (`232,265,133` bytes / `221.5 MiB`)
+  - **SHA256:** `7a649606b64b377bf11b6f6dd721f5500e7966776e7e4fca0a5aec3caa226514`
   - **Zero unsigned updater `.exe`:** Uses plaintext auditable `Apply-Update.bat` + `Apply-Update.ps1` + `update-manifest.json` with pre-write and post-write SHA-256 verification.
 - **Upstream Content Release:** `agy-round213r2-dev-caria-roof-cache-14tickets-qa1422-p1-20261206` (`70903cb72cbb5a325548a452cfe8fa2d90b1dd25b3b76a1882582f4f6f839072`)
 
