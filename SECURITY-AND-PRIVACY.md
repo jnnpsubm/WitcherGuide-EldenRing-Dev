@@ -2,8 +2,8 @@
 
 - **Full Portable Archive:** `WitcherGuide-v0.2.7-alpha.7z` (`2,757,197,195` bytes / `2.5678 GiB`)
   - **SHA256:** `a94394ee2d10dd9df84d9880f26599a337fc3964a995a2024e86c5e1bc0c7a92`
-- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.6-alpha` → `v0.2.7-alpha`):** `WitcherGuide-Update-v0.2.7-alpha.zip` (`340,255,914` bytes / `324.5 MiB`, 55 files)
-  - **SHA256:** `f09d252654f77f74e9d5d68a9830401d9a6c182dbd55cc93dad1eacb811782cf`
+- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.6-alpha` → `v0.2.7-alpha`):** `WitcherGuide-Update-v0.2.7-alpha.zip` (`340,256,004` bytes / `324.5 MiB`, 55 files)
+  - **SHA256:** `dba3c889d0d821b7a654028cca7fb9d97ce54c694b60fd088e08d932d2f83f9f`
   - **Zero unsigned updater `.exe`:** Uses plaintext auditable `Apply-Update.bat` + `Apply-Update.ps1` + `update-manifest.json` with pre-write and post-write SHA-256 verification, standalone temp-folder detection (`Test-IsStandaloneUpdateDir`), hard-blocking (`exit 5`) ONLY for `eldenring.exe`, and automatic closing of WitcherGuide's own companion processes (`EldenSaveHotkeys`, `GuideTestHud`, `MemoryProbe`, `WitcherGuide`, `WitcherGuide-Settings`) once the game is closed.
 - **Upstream Content Release:** `agy-round216-dev-7portable-tickets-tray-updater-20261207` (`87ea3224484afff6c65744227b7d084284a2701a9ace6de767c3807cd47994c7`)
 

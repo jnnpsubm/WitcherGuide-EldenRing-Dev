@@ -1130,11 +1130,33 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
                 self.assertEqual(r_blk.returncode, 5, f"Expected exit 5 for {sim_proc}:\n{r_blk.stdout}\n{r_blk.stderr}")
                 self.assertEqual((sim / "app/nav/router.py").read_bytes(), b"old-router-v026")
 
-            # 2) REAL auto-close of a windowless background companion process (no main window, like tray EldenSaveHotkeys.exe)
-            # Copy standalone native ping.exe (never a venv python.exe launcher stub) so Get-Process sees 'WgDummyTrayTest'.
+            # 2) REAL auto-close of a windowless background companion process whose EXACT executable
+            # inside the target install folder is being overwritten (mirrors tray EldenSaveHotkeys.exe).
             import os
-            dummy_exe = root / "WgDummyTrayTest.exe"
+            dummy_exe = sim / "WgDummyTrayTest.exe"
             shutil.copy2(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ping.exe", dummy_exe)
+            new_dummy_b = b"MZ-WG-V027-OVERWRITTEN-TRAY-BIN"
+            (extracted / "WgDummyTrayTest.exe").write_bytes(new_dummy_b)
+            um_path = extracted / "update-manifest.json"
+            um_doc = json.loads(um_path.read_text(encoding="utf-8"))
+            um_doc["files"]["WgDummyTrayTest.exe"] = _sha256_bytes(new_dummy_b)
+            um_path.write_text(json.dumps(um_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            # 2a) Unclosable protected/elevated process MUST exit 5 with ZERO false-positive "closed" stdout
+            r_elev = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1),
+                    "-TargetDir", str(sim),
+                    "-NonInteractive",
+                    "-CompanionProcessNames", "Registry",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_elev.returncode, 5, f"Expected exit 5 for unclosable Registry:\n{r_elev.stdout}\n{r_elev.stderr}")
+            self.assertNotIn("已自动关闭向导辅助进程", r_elev.stdout)
+            self.assertNotIn("Automatically closed companion process(es)", r_elev.stdout)
+            self.assertEqual((sim / "app/nav/router.py").read_bytes(), b"old-router-v026")
 
             create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             dummy_proc = subprocess.Popen(
@@ -1162,6 +1184,7 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
                 self.assertIn("已自动关闭向导辅助进程：WgDummyTrayTest", r_auto.stdout)
                 self.assertIn("Automatically closed companion process(es): WgDummyTrayTest", r_auto.stdout)
                 self.assertIsNotNone(dummy_proc.poll(), "Windowless companion process should have been terminated by Apply-Update.ps1")
+                self.assertEqual(dummy_exe.read_bytes(), new_dummy_b, "Previously locked companion EXE must be cleanly overwritten")
                 self.assertEqual((sim / "app/nav/router.py").read_bytes(), chg_b)
                 self.assertEqual((sim / "WitcherGuide.exe").read_bytes(), b"MZ-WG-V027")
             finally:

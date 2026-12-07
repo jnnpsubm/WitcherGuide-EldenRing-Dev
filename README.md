@@ -76,7 +76,7 @@
 - Build from source / 源码编译指南：**[BUILD.md](BUILD.md)**
 - Binary-to-source SHA256 mapping & offline guarantee / 二进制校验与离线安全说明：**[SECURITY-AND-PRIVACY.md](SECURITY-AND-PRIVACY.md)**
 - **SHA256 Checksums (`v0.2.7-alpha`):**
-  - `WitcherGuide-Update-v0.2.7-alpha.zip` (`340,255,914` bytes): `f09d252654f77f74e9d5d68a9830401d9a6c182dbd55cc93dad1eacb811782cf`
+  - `WitcherGuide-Update-v0.2.7-alpha.zip` (`340,256,004` bytes): `dba3c889d0d821b7a654028cca7fb9d97ce54c694b60fd088e08d932d2f83f9f`
   - `WitcherGuide-v0.2.7-alpha.7z` (`2,757,197,195` bytes): `a94394ee2d10dd9df84d9880f26599a337fc3964a995a2024e86c5e1bc0c7a92`
   - Base full archive `WitcherGuide-v0.2.2-alpha.7z.001`: `f78b025e03aeedf60f13826de075d51f600991c5422d13ac38daadc8118adcf6`
   - Base full archive `WitcherGuide-v0.2.2-alpha.7z.002`: `5b6cdae6c1e4ec238b73f20215ee3a4bd11bccbff1c9e92d8e2d848004f00d19`
