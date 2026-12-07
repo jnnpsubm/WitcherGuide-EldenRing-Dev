@@ -720,8 +720,8 @@ def plan_once(req, native_gap_recovery=None):
    if str(world).startswith(('m60','m61')):
     _pts_g=link['points'] if link.get('points') else [link['from'],link['to']]
     _sk_g=link.get('segmentKinds',[link['kind']]*(len(_pts_g)-1))
-    if any(k in ('drop','drop_move','mount_jump') for k in _sk_g):
-     import ernav_stages as _es_drop_guard
+    import ernav_stages as _es_drop_guard
+    if any(k not in _es_drop_guard._CURATED_DROP_EXEMPT_KINDS for k in _sk_g):
      if not _es_drop_guard._curated_drop_segment_safe(world,link,_pts_g,_sk_g,{str(x) for x in (req.get('openEntranceFlags') or ())}):continue
    penalty=link.get('difficultyPenalty',0)
    if not isinstance(penalty,(int,float)) or not math.isfinite(penalty) or not 0<=penalty<=1000:raise ValueError('Invalid traversal difficulty cost')
@@ -1014,8 +1014,8 @@ def _try_midlink_rejoin(req,world,start,target,plan_once_fn):
   if not isinstance(pts,list) or len(pts)<4:continue
   if str(world).startswith(('m60','m61')):
    _sk_ml=list(link.get('segmentKinds') or [lkind]*(len(pts)-1))
-   if len(_sk_ml)!=len(pts)-1 or any(k in ('drop','drop_move','mount_jump') for k in _sk_ml):
-    import ernav_stages as _es_drop_guard
+   import ernav_stages as _es_drop_guard
+   if len(_sk_ml)!=len(pts)-1 or any(k not in _es_drop_guard._CURATED_DROP_EXEMPT_KINDS for k in _sk_ml):
     if not _es_drop_guard._curated_drop_segment_safe(world,link,pts,_sk_ml,{str(x) for x in open_flags}):continue
   # Find closest point along intermediate polyline pts[0..len-2]
   s_arr=np.asarray(start,float)
@@ -1057,9 +1057,11 @@ def _try_midlink_rejoin(req,world,start,target,plan_once_fn):
   if math.dist(full_pts[-1],pf)>=0.05:full_pts.append(pf)
  if len(full_pts)<2 or math.dist(full_pts[-1],target)>2.0:return None
  act=dict(kind=link.get('kind','walk_gap'),id=link['id'],source=link['id'],**{'from':prefix[0],'to':prefix[-1]})
+ if link.get('instruction'):act['instruction']=link['instruction']
+ if link.get('damageExpected') is True:act['damageExpected']=True
  return dict(state='ready',topology='native_adjacency_and_defined_links',automaticTraversalLinks=0,
              map=world,target=[float(target[0]),float(target[1]),float(target[2])],
-             points=full_pts,actions=[act,*tail_acts],operation=None,midlinkRejoin=link['id'])
+             points=full_pts,actions=[act,*tail_acts],operation=link.get('instruction') or None,midlinkRejoin=link['id'])
 
 def _plan(req):
  checkpoint()
@@ -1268,6 +1270,7 @@ def _lift_unlock_target_override(req):
 
 
 _DAMAGE_WARNING_CUES=('掉血','掉一截血','掉少量血','掉三到五成血','掉约','摔落伤害','跌落伤害','长尾猫护符','补满血','保持血量','fall damage')
+_DAMAGE_DEFAULT_INSTRUCTION='前方路段可能掉血，请保持满血并留意落脚。'
 def _damage_link_instructions():
  reg=ROOT.parent/'guides/traversal-links.json'
  if not reg.exists():return {}
@@ -1275,28 +1278,35 @@ def _damage_link_instructions():
  out={}
  for l in data.get('links') or ():
   lid=str(l.get('id') or '').strip()
+  if not lid:continue
   inst=str(l.get('instruction') or '').strip()
-  if not lid or not inst:continue
-  if l.get('damageExpected') is True or any(cue in inst for cue in _DAMAGE_WARNING_CUES):
+  if l.get('damageExpected') is True:
+   out[lid]=inst or _DAMAGE_DEFAULT_INSTRUCTION
+  elif inst and any(cue in inst for cue in _DAMAGE_WARNING_CUES):
    out[lid]=inst
  return out
 def _damage_expected_operation(result):
- """QA P1-4: promote any damageExpected / fall-damage-warning traversal-link instruction to top-level operation regardless of regionalLink."""
+ """QA P1-4 / R215: promote any damageExpected / fall-damage-warning traversal-link to top-level operation & action damageExpected flag."""
  if not isinstance(result,dict):return None
  actions=result.get('actions') or ()
  if not actions:return None
  dmg_map=None
+ first_op=None
  for a in actions:
   if not isinstance(a,dict):continue
   inst=str(a.get('instruction') or '').strip()
-  if inst and (a.get('damageExpected') is True or any(cue in inst for cue in _DAMAGE_WARNING_CUES)):
-   return inst
+  if a.get('damageExpected') is True or (inst and any(cue in inst for cue in _DAMAGE_WARNING_CUES)):
+   a['damageExpected']=True
+   if not first_op:first_op=inst or _DAMAGE_DEFAULT_INSTRUCTION
+   continue
   if dmg_map is None:dmg_map=_damage_link_instructions()
   for cand in (str(a.get('id') or ''),str(a.get('source') or ''),str(a.get('id') or '').rsplit(':',1)[0]):
    if cand and cand in dmg_map:
+    a['damageExpected']=True
     if not inst:a['instruction']=dmg_map[cand]
-    return dmg_map[cand]
- return None
+    if not first_op:first_op=dmg_map[cand]
+    break
+ return first_op
 def plan(req):
  arrival=_arrival_interaction_stage(req)
  if arrival is not None:return arrival
@@ -1340,9 +1350,11 @@ def plan(req):
      pts_r=list(pts_r)+[list(_lift_plate_pt)]
      result=dict(result,points=pts_r,target=list(_lift_plate_pt))
   result=dict(result,operation=_lift_op_hint)
- if result.get('state')=='ready' and not result.get('operation'):
+ if result.get('state')=='ready':
   _dmg_op=_damage_expected_operation(result)
-  if _dmg_op:result=dict(result,operation=_dmg_op)
+  if _dmg_op:
+   result=dict(result,damageExpected=True)
+   if not result.get('operation'):result['operation']=_dmg_op
  if result.get('state')=='ready' and result.get('geometrySource') in ('baked','supplemented'):
   # A staged or cross-world route may have inherited the tail's metadata.
   from ernav_router import _wire_points_hash

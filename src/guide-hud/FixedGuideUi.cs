@@ -145,6 +145,7 @@ sealed partial class Hud {
   if(!showFixedOverview&&decision.step?.plan?.mode=="all_geometry_true"&&sample.TryGetProperty("geometry",out var geometry)){var points=decision.step.plan.target.Split(',');var acquired=points.Count(id=>geometry.TryGetProperty(id,out var value)&&value.ValueKind==JsonValueKind.True);hint.Text=UiI18n.StepTitle(decision.step)+UiI18n.T($" · 已确认 {acquired}/{points.Length} 处\n",$" · Confirmed {acquired}/{points.Length}\n")+UiI18n.StepFullInstruction(decision.step);}
   UpdatePreparation(sample);
   navigationStatus.Text=worldMarkers?.NavigationStatus??UiI18n.T("导航：尚未初始化","Nav: Initializing");navigationStatus.ToolTip=worldMarkers?.RouteHint;
+  UpdateDamageExpectedBanner();
   UpdateSummonBanner(showFixedOverview?null:decision.step,sample);
   var agOut=decision.kind=="active"?AcademyGateApproach.ResolveOutside(decision.step?.id,sample):null;
   graceReference.Text=showFixedOverview||inRemoteWorld?"":rodPhase!=null?RoderikaRoundtableApproach.GraceAdvice(rodPhase,sample):agOut!=null?AcademyGateApproach.GraceAdvice(agOut,sample):NearestGraceAdvice.Text(decision.step,sample,nearestGraces,activeTravelGrace);graceReference.Visibility=graceReference.Text.Length==0?Visibility.Collapsed:Visibility.Visible;

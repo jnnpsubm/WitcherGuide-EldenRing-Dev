@@ -3553,32 +3553,109 @@ def _get_ow_capability_tile_index(expected_world: str, lo_x: int, hi_x: int, lo_
     return out
 
 
-def _curated_drop_segment_safe(expected_world: str, link: dict, pw: list, sk: list, open_str: set[str]) -> bool:
-    """Hard safety gate for overworld curated drop/drop_move/mount_jump links (>15.0m lethal cap).
+_CURATED_DROP_EXEMPT_KINDS = ("spring", "ladder", "lift", "lift_a", "lift_b", "waygate", "teleport")
 
-    Any single drop/drop_move/mount_jump segment > 15.0m without fieldVerified=True MUST have
-    explicit protectedFall AND every waypoint geometrically inside an unlocked
-    spiritspring-sources.json MountJumpFall / LockedMountJumpFall cylinder.
+
+def _curated_drop_segment_safe(expected_world: str, link: dict, pw: list, sk: list, open_str: set[str]) -> bool:
+    """Hard safety gate for overworld curated links (>15.0m single-seg / >15.05m steep cliff / unsupported cliff).
+
+    Covers ALL non-exempt segment kinds including walk_gap, drop, drop_move, step_jump, jump, and mount_jump:
+    1) Any single non-exempt segment drop > 15.0m OR continuous steep cliff descent (dy > 0.25m, slope >= 1.0) > 15.05m
+       is rejected unless explicitly exempt:
+       - 2-point explicit drop/drop_move with fieldVerified=True (e.g. pilgrimage.north-pillars.4); NEVER exempts
+         walk_gap, step_jump, jump, mount_jump, or multi-point steep cliff descents.
+       - Explicit protectedFall with EVERY waypoint geometrically inside an unlocked spiritspring-sources.json
+         MountJumpFall / LockedMountJumpFall cylinder.
+    2) Multi-point overworld walk_gap/field_walk links (len(pw) >= 4) with >15.05m vertical drop are also verified
+       against loaded overworld tile floor support via _unsupported_supplemental_walk so unsupported cliff plunges
+       (e.g. Redmane cliff backway) cannot bypass the lethal-drop redline.
     """
     if len(pw) < 2:
         return True
-    if len(sk) == len(pw) - 1:
-        max_seg_drop = max(
-            (float(pw[si][1]) - float(pw[si + 1][1]) for si, ks in enumerate(sk) if ks in ("drop", "drop_move", "mount_jump")),
-            default=0.0,
-        )
-    else:
-        max_seg_drop = max(
-            (float(pw[si][1]) - float(pw[si + 1][1]) for si in range(len(pw) - 1)),
-            default=0.0,
-        )
-    if max_seg_drop <= 15.0:
+    has_sk = len(sk) == len(pw) - 1
+    max_seg_drop = 0.0
+    max_steep_drop = 0.0
+    cur_steep_drop = 0.0
+    max_seg_kind = ""
+    lethal_landing_indices: list[int] = []
+    for si in range(len(pw) - 1):
+        ks = sk[si] if has_sk else str(link.get("kind") or "walk_gap")
+        if ks in _CURATED_DROP_EXEMPT_KINDS:
+            if cur_steep_drop > 15.05:
+                lethal_landing_indices.append(si)
+            cur_steep_drop = 0.0
+            continue
+        p0, p1 = pw[si], pw[si + 1]
+        dy = float(p0[1]) - float(p1[1])
+        if dy > max_seg_drop:
+            max_seg_drop = dy
+            max_seg_kind = ks
+        if dy > 15.0:
+            lethal_landing_indices.append(si + 1)
+        dh = math.hypot(float(p1[0]) - float(p0[0]), float(p1[2]) - float(p0[2]))
+        if dy > 0.25 and dy >= 1.0 * dh:
+            cur_steep_drop += dy
+            if cur_steep_drop > max_steep_drop:
+                max_steep_drop = cur_steep_drop
+        else:
+            if cur_steep_drop > 15.05:
+                lethal_landing_indices.append(si)
+            cur_steep_drop = 0.0
+    if cur_steep_drop > 15.05:
+        lethal_landing_indices.append(len(pw) - 1)
+
+    world_prefix = str(expected_world or "")[:3]
+    # Check unsupported cliff-floor spans on multi-point overworld walk/mixed links (len >= 3) spanning >15.05m vertically
+    if max_seg_drop <= 15.0 and max_steep_drop <= 15.05:
+        if len(pw) >= 3 and world_prefix in ("m60", "m61") and not link.get("protectedFall"):
+            ys = [float(p[1]) for p in pw]
+            if (max(ys) - min(ys)) > 15.05:
+                try:
+                    import ernav_router as _er_sw
+                    st_ow = _er_sw._load_overworld_static(world_prefix)
+                    if st_ow is not None:
+                        pts_er = [[float(p[0]) + 128.0, float(p[1]), float(p[2]) + 128.0] for p in pw]
+                        tids = {f"t{int(math.floor(p[0] / 256.0))}_{int(math.floor(p[2] / 256.0))}" for p in pts_er}
+                        blks = {}
+                        for tid in tids:
+                            bo = _er_sw._get_ow_block(tid, st_ow)
+                            if isinstance(bo, tuple):
+                                bo = bo[0]
+                            if bo is not None:
+                                blks[tid] = bo
+                        if blks and _er_sw._unsupported_supplemental_walk(pts_er, blks, 15.05):
+                            return False
+                except Exception:
+                    pass
         return True
-    if link.get("fieldVerified") is True:
+
+    # Field-verified spiritspring cushion drops jump from an adjacent bridge/ledge into an unlocked
+    # MountJumpFall / LockedMountJumpFall cylinder: verify EVERY >15m drop/steep landing waypoint (and end) lies inside a cylinder.
+    if link.get("fieldVerified") is True and link.get("protectedFall") and world_prefix in ("m60", "m61"):
+        open_norm_fv = {str(x) for x in (open_str or ())}
+        import ernav_router as _er_ss_fv
+        check_idxs = sorted(set(lethal_landing_indices) | {len(pw) - 1})
+        if all(
+            _er_ss_fv._torrent_spring_drop_allowed(
+                world_prefix,
+                float(pw[ci][0]) + 128.0,
+                float(pw[ci][1]),
+                float(pw[ci][2]) + 128.0,
+                open_flags=open_norm_fv,
+            )[0]
+            for ci in check_idxs
+        ):
+            return True
+    # Only a 2-point explicit fieldVerified drop/drop_move may use the legacy fieldVerified exemption;
+    # walk_gap, step_jump, jump, mount_jump, and multi-point steep cliff plunges are NEVER exempted.
+    if (
+        link.get("fieldVerified") is True
+        and len(pw) == 2
+        and max_seg_kind in ("drop", "drop_move")
+    ):
         return True
     if not link.get("protectedFall"):
         return False
-    world_prefix = str(expected_world or "")[:3]
     if world_prefix not in ("m60", "m61"):
         return False
     open_norm = {str(x) for x in (open_str or ())}
@@ -3687,7 +3764,7 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
         diff_pen = float(link.get("difficultyPenalty") or 0.0)
         req_gid = str(req.get("goalId") or "")
         for rev, pw, sk in dirs:
-            if any(ks in ("drop", "drop_move", "mount_jump") for ks in sk) and not _curated_drop_segment_safe(expected_world, link, pw, sk, open_str):
+            if any(ks not in _CURATED_DROP_EXEMPT_KINDS for ks in sk) and not _curated_drop_segment_safe(expected_world, link, pw, sk, open_str):
                 continue
             eff_row = {
                 "kind": sk[0] if len(sk) == 1 else lkind,
@@ -4491,7 +4568,7 @@ def _try_ernav_midlink_rejoin(req: dict, world: str, start_w: list[float], targe
         if not isinstance(pts, list) or len(pts) < 4:
             continue
         sk_td = list(link.get("segmentKinds") or [lkind] * (len(pts) - 1))
-        if str(world).startswith(("m60", "m61")) and (len(sk_td) != len(pts) - 1 or any(ks in ("drop", "drop_move", "mount_jump") for ks in sk_td)):
+        if str(world).startswith(("m60", "m61")) and (len(sk_td) != len(pts) - 1 or any(ks not in _CURATED_DROP_EXEMPT_KINDS for ks in sk_td)):
             if not _curated_drop_segment_safe(world, link, pts, sk_td, open_flags):
                 continue
         for i in range(len(pts) - 1):
@@ -4553,6 +4630,10 @@ def _try_ernav_midlink_rejoin(req: dict, world: str, start_w: list[float], targe
         "to": prefix[-1],
         "nonRule": not str(link["id"]).startswith(_GENERIC_PREFIXES),
     }
+    if link.get("instruction"):
+        act["instruction"] = link["instruction"]
+    if link.get("damageExpected") is True:
+        act["damageExpected"] = True
     return {
         "state": "ready",
         "automaticTraversalLinks": 0,
@@ -4560,7 +4641,7 @@ def _try_ernav_midlink_rejoin(req: dict, world: str, start_w: list[float], targe
         "target": [float(v) for v in target_w],
         "points": full_pts,
         "actions": [act, *tail_acts],
-        "operation": None,
+        "operation": link.get("instruction") or None,
         "midlinkRejoin": link["id"],
     }
 

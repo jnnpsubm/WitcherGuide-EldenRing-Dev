@@ -401,13 +401,14 @@ This installer and package do [b]NOT[/b] include any other mods. For reference o
 
 def _find_7z_exe() -> str:
     for cand in (
+        os.environ.get("SEVENZIP_EXE"),
         shutil.which("7z"),
         r"C:\Program Files\7-Zip\7z.exe",
         r"C:\Program Files (x86)\7-Zip\7z.exe",
     ):
         if cand and Path(cand).is_file():
             return str(cand)
-    raise FileNotFoundError("7z.exe not found; install 7-Zip or add 7z.exe to PATH")
+    raise FileNotFoundError("7z.exe not found; install 7-Zip or set SEVENZIP_EXE")
 
 
 def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: int = 6) -> tuple[int, str]:
@@ -739,18 +740,22 @@ def render_apply_update_ps1(version: str) -> str:
 
     Enforces all four mandatory checks:
       1. Target directory is a valid WitcherGuide portable install and base version is in supported range.
-      2. eldenring.exe and GuideTestHud.exe are closed.
+      2. Hard-blocks (exit 5) if eldenring.exe is running (never kills the game), and once closed
+         automatically closes WitcherGuide companion processes (EldenSaveHotkeys, GuideTestHud,
+         MemoryProbe, WitcherGuide, WitcherGuide-Settings) before copying any file.
       3. Preserves runtime/ and user-config.json while applying payload files and removing obsolete files.
       4. Verifies SHA-256 of every updated file and reports old -> new version.
     """
     return (
         f"# WitcherGuide Cumulative Update Applier ({version}) - Option A Plaintext Script\n"
-        "# Validates install folder & base version, checks running processes, preserves runtime/ & user-config.json,\n"
-        "# cleans obsolete files, and verifies SHA-256 checksums.\n"
+        "# Validates install folder & base version, blocks if ELDEN RING is running, auto-closes\n"
+        "# companion tray/HUD processes, preserves runtime/ & user-config.json, cleans obsolete files,\n"
+        "# and verifies SHA-256 checksums.\n"
         "param(\n"
         "    [string]$TargetDir = '',\n"
         "    [switch]$NonInteractive,\n"
-        "    [string[]]$SimulatedRunningProcesses = $null\n"
+        "    [string[]]$SimulatedRunningProcesses = $null,\n"
+        "    [string[]]$CompanionProcessNames = @('EldenSaveHotkeys', 'GuideTestHud', 'MemoryProbe', 'WitcherGuide', 'WitcherGuide-Settings')\n"
         ")\n"
         "$ErrorActionPreference = 'Stop'\n"
         "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n"
@@ -918,19 +923,60 @@ def render_apply_update_ps1(version: str) -> str:
         "    exit 4\n"
         "}\n"
         "\n"
-        "# 3. Check that eldenring.exe, GuideTestHud.exe, WitcherGuide.exe, and MemoryProbe.exe are closed\n"
-        "$BlockedProcs = @('eldenring', 'GuideTestHud', 'WitcherGuide', 'MemoryProbe')\n"
-        "$Running = @()\n"
+        "# 3. Hard-block ONLY for eldenring.exe (never force-kill the player's game); once closed,\n"
+        "# automatically close WitcherGuide's own companion processes (including tray-only EldenSaveHotkeys.exe).\n"
+        "$GameBlocked = $false\n"
         "if ($null -ne $SimulatedRunningProcesses) {\n"
-        "    $Running = @($SimulatedRunningProcesses | Where-Object { $BlockedProcs -contains $_ })\n"
+        "    if ($SimulatedRunningProcesses -contains 'eldenring') { $GameBlocked = $true }\n"
         "} else {\n"
-        "    foreach ($pn in $BlockedProcs) {\n"
-        "        if (Get-Process -Name $pn -ErrorAction SilentlyContinue) { $Running += $pn }\n"
+        "    if (Get-Process -Name 'eldenring' -ErrorAction SilentlyContinue) { $GameBlocked = $true }\n"
+        "}\n"
+        "if ($GameBlocked) {\n"
+        "    Show-Alert '检测到《艾尔登法环》（eldenring.exe）仍在运行。请先完全关闭游戏后再重试更新。' 'ELDEN RING (eldenring.exe) is still running. Please close the game completely and try again.' -IsError\n"
+        "    exit 5\n"
+        "}\n"
+        "$ClosedCompanions = New-Object 'System.Collections.Generic.List[string]'\n"
+        "$SurvivingCompanions = New-Object 'System.Collections.Generic.List[string]'\n"
+        "if ($null -ne $SimulatedRunningProcesses) {\n"
+        "    foreach ($cn in $CompanionProcessNames) {\n"
+        "        if ($SimulatedRunningProcesses -contains $cn) { [void]$SurvivingCompanions.Add($cn) }\n"
+        "    }\n"
+        "} else {\n"
+        "    foreach ($cn in $CompanionProcessNames) {\n"
+        "        $procs = @(Get-Process -Name $cn -ErrorAction SilentlyContinue)\n"
+        "        if ($procs.Count -eq 0) { continue }\n"
+        "        $closedThis = $false\n"
+        "        foreach ($p in $procs) {\n"
+        "            if ($p.Id -eq $PID) { continue }\n"
+        "            try {\n"
+        "                if ($p.CloseMainWindow()) {\n"
+        "                    [void]$p.WaitForExit(3000)\n"
+        "                }\n"
+        "            } catch {}\n"
+        "            try {\n"
+        "                if (-not $p.HasExited) {\n"
+        "                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue\n"
+        "                    [void]$p.WaitForExit(3000)\n"
+        "                }\n"
+        "            } catch {}\n"
+        "            try {\n"
+        "                if ($p.HasExited) { $closedThis = $true }\n"
+        "            } catch { $closedThis = $true }\n"
+        "        }\n"
+        "        if ($closedThis) { [void]$ClosedCompanions.Add($cn) }\n"
+        "    }\n"
+        "    if ($ClosedCompanions.Count -gt 0) {\n"
+        "        $ClosedList = ($ClosedCompanions -join ', ')\n"
+        "        Write-Host \"已自动关闭向导辅助进程：$ClosedList / Automatically closed companion process(es): $ClosedList\"\n"
+        "    }\n"
+        "    foreach ($cn in $CompanionProcessNames) {\n"
+        "        $still = @(Get-Process -Name $cn -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })\n"
+        "        if ($still.Count -gt 0) { [void]$SurvivingCompanions.Add($cn) }\n"
         "    }\n"
         "}\n"
-        "if ($Running.Count -gt 0) {\n"
-        "    $List = ($Running -join ', ')\n"
-        "    Show-Alert \"检测到以下程序仍在运行：$List。请先完全关闭《艾尔登法环》与女巫的指引相关程序后重试。\" \"Cannot update while running: $List. Please close ELDEN RING, WitcherGuide, GuideTestHud, and MemoryProbe first, then try again.\" -IsError\n"
+        "if ($SurvivingCompanions.Count -gt 0) {\n"
+        "    $List = ($SurvivingCompanions -join ', ')\n"
+        "    Show-Alert \"以下向导辅助进程无法自动关闭（可能以管理员权限运行）：$List。请手动关闭后重试。\" \"Could not automatically close companion process(es) (may be elevated): $List. Please close them manually and try again.\" -IsError\n"
         "    exit 5\n"
         "}\n"
         "\n"
@@ -1173,14 +1219,16 @@ def build_cumulative_update_zip(
                 f"Supported baselines: {', '.join(compatible_labels)}\n"
                 f"Changed/added files: {len(changed_files)} | Obsolete files to clean: {len(removed_files)}\n\n"
                 "English:\n"
-                "1. Close WitcherGuide (GuideTestHud.exe / WitcherGuide.exe) and ELDEN RING.\n"
+                "1. Close ELDEN RING completely. Once ELDEN RING is closed, Apply-Update.bat automatically closes the tray\n"
+                "   Save Hotkeys manager (EldenSaveHotkeys.exe), HUD (GuideTestHud.exe), and other WitcherGuide companion tools.\n"
                 "2. Option 1 (Recommended): Extract this ZIP into a temporary folder and double-click Apply-Update.bat\n"
                 "   (auto-detects a sibling/parent WitcherGuide folder or prompts you to select it; preserves runtime/\n"
                 "    and user-config.json, removes obsolete files, and verifies SHA-256 checksums before and after copying).\n"
                 "3. Option 2 (Direct In-Place Overwrite): Extract this ZIP directly into your existing WitcherGuide/\n"
                 "   folder (replace all files) and double-click Apply-Update.bat inside WitcherGuide/ to verify SHA-256.\n\n"
                 "简体中文：\n"
-                "1. 先关闭女巫的指引（GuideTestHud.exe / WitcherGuide.exe）与《艾尔登法环》。\n"
+                "1. 先完全关闭《艾尔登法环》。确认游戏已关闭后，Apply-Update.bat 会自动关闭后台托盘存档快捷键工具\n"
+                "   （EldenSaveHotkeys.exe）、攻略 HUD（GuideTestHud.exe）及其他向导辅助进程，无需手动退出托盘。\n"
                 "2. 方式一（推荐）：将本升级包解压到任意临时文件夹，双击运行 Apply-Update.bat（自动识别同级/上级\n"
                 "   WitcherGuide 目录或弹窗选择；保留 runtime/ 与 user-config.json，覆盖前后校验 SHA-256）。\n"
                 "3. 方式二（直接原地覆盖）：将本升级包直接解压覆盖到现有 WitcherGuide/ 根目录（全部替换），\n"

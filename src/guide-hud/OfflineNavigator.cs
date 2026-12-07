@@ -8,9 +8,11 @@ using System.Threading.Tasks;
 using System.Security.Cryptography;
 using System.Text;
 namespace GuideTestHud;
-sealed record OfflineAction(float[] from,float[] to,string kind,string? interaction=null,string? instruction=null,bool nonRule=false); // nonRule: Claude 2026-10-20, source has no generic rule id -> orange arrows
+sealed record OfflineAction(float[] from,float[] to,string kind,string? interaction=null,string? instruction=null,bool nonRule=false,bool damageExpected=false); // nonRule: Claude 2026-10-20, source has no generic rule id -> orange arrows
 sealed record RecoveryGrace(string flag,string title,string map,float[] position);
-sealed record OfflineRoute(string goalId,string map,float[] target,float[][] points,long revision,double searchMs,OfflineAction[] actions,string? operation=null,float[]? stageArrival=null,string? engine=null,string? ernavRegion=null,string? geometrySource=null);
+sealed record OfflineRoute(string goalId,string map,float[] target,float[][] points,long revision,double searchMs,OfflineAction[] actions,string? operation=null,float[]? stageArrival=null,string? engine=null,string? ernavRegion=null,string? geometrySource=null,bool damageExpected=false){
+ public bool HasDamageExpected=>damageExpected||(actions!=null&&actions.Any(a=>a.damageExpected));
+}
 // A persistent local worker owns the static graph. No graph search runs on the
 // UI thread or the game's physics thread; only complete replies are published.
 sealed class OfflineNavigator:IDisposable {
@@ -41,6 +43,18 @@ sealed class OfflineNavigator:IDisposable {
  public (string goalId,string flag,string name)? TravelGrace{get;private set;}
  public System.Collections.Generic.IEnumerable<(string flag,string name)> VerifiedHandoffGraces(string goalId)=>handoffs.GraceHintsForGoal(goalId);
  public string? ActionHint{get{lock(gate)return route==null||observedStart==null?null:NearbyActionHint(route,observedMap,observedStart);}}
+ internal static bool ShouldShowDamageExpected(bool pathDots,bool remoteWorld,bool videoRoute,string? offlineState)=>pathDots&&!remoteWorld&&!videoRoute&&(offlineState is "ready" or "planning");
+ internal static string? DamageExpectedBannerText(OfflineRoute? route,bool english){
+  if(route==null||!route.HasDamageExpected)return null;
+  var baseText=english?"⚠ Fall damage expected ahead — heal before dropping":"⚠ 前方路段可能掉血（请满血/备血瓶）";
+  var detail=route.actions.FirstOrDefault(a=>a.damageExpected&&!string.IsNullOrWhiteSpace(a.instruction))?.instruction;
+  if(string.IsNullOrWhiteSpace(detail)&&!string.IsNullOrWhiteSpace(route.operation))detail=route.operation;
+  if(!string.IsNullOrWhiteSpace(detail)){
+   var tr=english?(UiI18n.TranslateOperationHint(detail)??null):detail.Trim();
+   if(!string.IsNullOrWhiteSpace(tr))return baseText+" · "+tr;
+  }
+  return baseText;
+ }
  internal static string? NearbyActionHint(OfflineRoute route,string map,float[] position){
   var (world,p)=WorldPosition(map,position);if(world!=route.map)return null;
   var action=route.actions.Where(a=>!string.IsNullOrWhiteSpace(a.instruction)||a.kind=="mount_jump").OrderBy(a=>Math.Min(Distance(a.from,p),Distance(a.to,p))).FirstOrDefault();
@@ -285,7 +299,8 @@ sealed class OfflineNavigator:IDisposable {
   var eng=r.TryGetProperty("engine",out var engProp)&&engProp.ValueKind==JsonValueKind.String?engProp.GetString():null;
   var reg=r.TryGetProperty("ernavRegion",out var regProp)&&regProp.ValueKind==JsonValueKind.String?regProp.GetString():null;
   var geometry=r.TryGetProperty("geometrySource",out var source)&&source.ValueKind==JsonValueKind.String?source.GetString():null;
-  return new(goal,map,target!,points,revision,searchMs,actions,r.TryGetProperty("operation",out var op)?op.GetString():null,arrival,eng,reg,geometry);
+  var dmgExpected=(r.TryGetProperty("damageExpected",out var dmgEl)&&dmgEl.ValueKind==JsonValueKind.True)||actions.Any(a=>a.damageExpected);
+  return new(goal,map,target!,points,revision,searchMs,actions,r.TryGetProperty("operation",out var op)?op.GetString():null,arrival,eng,reg,geometry,dmgExpected);
  }
  internal static void ValidateResponses(string file){
   using var data=JsonDocument.Parse(File.ReadAllText(file));int count=0;
@@ -391,6 +406,17 @@ sealed class OfflineNavigator:IDisposable {
   if(ObserveDeathRespawn(ref deathLatch,null)||!deathLatch)throw new Exception("Missing HP cleared sawDeath latch");
   if(!ObserveDeathRespawn(ref deathLatch,2100)||deathLatch)throw new Exception("First alive frame after death did not fire respawn reset");
   if(ObserveDeathRespawn(ref deathLatch,2100)||deathLatch)throw new Exception("Second alive frame re-fired respawn reset");
+  // R215 (QA-0222 P0-3): damageExpected consumption (top-level & per-action) and bilingual HUD warning banner
+  using var safeDoc=JsonDocument.Parse("{\"state\":\"ready\",\"map\":\"m60_00_00_00\",\"target\":[1,0,0],\"points\":[[0,0,0],[1,0,0]],\"searchMs\":1.0,\"actions\":[]}");
+  var safeParsed=ParseReady(safeDoc.RootElement,"safe",10);
+  if(safeParsed.HasDamageExpected||DamageExpectedBannerText(safeParsed,false)!=null||DamageExpectedBannerText(safeParsed,true)!=null)throw new Exception("Safe route must not trigger damageExpected warning");
+  using var topDmgDoc=JsonDocument.Parse("{\"state\":\"ready\",\"map\":\"m60_00_00_00\",\"target\":[1,0,0],\"points\":[[0,0,0],[1,0,0]],\"searchMs\":1.0,\"actions\":[],\"damageExpected\":true,\"operation\":\"沿悬崖逐级跳落，注意血量\"}");
+  var topDmgParsed=ParseReady(topDmgDoc.RootElement,"dmg_top",11);
+  if(!topDmgParsed.HasDamageExpected||!(DamageExpectedBannerText(topDmgParsed,false)?.Contains("掉血")??false)||!(DamageExpectedBannerText(topDmgParsed,false)?.Contains("沿悬崖逐级跳落")??false)||!(DamageExpectedBannerText(topDmgParsed,true)?.Contains("Fall damage")??false))throw new Exception("Top-level damageExpected warning failed");
+  using var actDmgDoc=JsonDocument.Parse("{\"state\":\"ready\",\"map\":\"m60_00_00_00\",\"target\":[1,0,0],\"points\":[[0,0,0],[1,0,0]],\"searchMs\":1.0,\"actions\":[{\"from\":[0,15,0],\"to\":[1,2,0],\"kind\":\"drop_move\",\"damageExpected\":true,\"instruction\":\"首部落差约13.6米\"}]}");
+  var actDmgParsed=ParseReady(actDmgDoc.RootElement,"dmg_act",12);
+  if(!actDmgParsed.HasDamageExpected||!actDmgParsed.actions[0].damageExpected||!(DamageExpectedBannerText(actDmgParsed,false)?.Contains("首部落差约13.6米")??false)||!(DamageExpectedBannerText(actDmgParsed,true)?.Contains("Fall damage")??false))throw new Exception("Action-level damageExpected warning failed");
+  if(!ShouldShowDamageExpected(true,false,false,"ready")||!ShouldShowDamageExpected(true,false,false,"planning")||ShouldShowDamageExpected(false,false,false,"ready")||ShouldShowDamageExpected(true,true,false,"ready")||ShouldShowDamageExpected(true,false,true,"ready")||ShouldShowDamageExpected(true,false,false,"travel_handoff")||ShouldShowDamageExpected(true,false,false,"no_active_target"))throw new Exception("ShouldShowDamageExpected gate logic failed");
  }
  public void Dispose(){disposed=true;try{process?.Kill(entireProcessTree:true);}catch{}process?.Dispose();}
 }

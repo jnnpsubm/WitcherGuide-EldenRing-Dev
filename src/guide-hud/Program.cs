@@ -40,7 +40,7 @@ static class Program {
   if(args.Contains("--map-view-probe")){try{using var reader=new MapViewMemory();File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,view=reader.ReadView()}));}catch(Exception ex){File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{error=ex.Message}));}return;}
   if(args.Contains("--test-goods-held")){GoodsHeld.Tests();return;}
 if(args.Contains("--verify-i18n")){var rootAt=Array.IndexOf(args,"--data-root");var dataRoot=rootAt>=0?Path.GetFullPath(args[rootAt+1]):Hud.Root;Environment.ExitCode=UiI18n.VerifyI18n(dataRoot);return;}
-  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
+  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
   if(args.Contains("--research-current")){var current=new ChatGoal();current.Refresh();if(!current.HasGoal)throw new Exception("No current goal");var context=DetectorResearch.Prepare(current.Text);File.WriteAllText(Path.Combine(Hud.Root,"current-detector-research.json"),context);return;}
   try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_process_started",value=new{pid=Environment.ProcessId,args}})+Environment.NewLine);}catch{} // Claude 2026-10-21: trace silent start failures
   using var mutex=new System.Threading.Mutex(true,"Local\\EldenGuideTestHud",out var first);if(!first&&waitingPrev){for(var w=0;w<25&&!first;w++){System.Threading.Thread.Sleep(200);try{first=mutex.WaitOne(0,false);}catch(System.Threading.AbandonedMutexException){first=true;}}}
@@ -114,21 +114,73 @@ sealed partial class Hud:Window {
  readonly Button registryButton=new(){Content="区域清单",Padding=new Thickness(10,5,10,5),FontSize=12};
  bool updatingRouteMode;
  const string TestedHash="1A3547101327F65D0C76DA2F9190AC0AA66871EA42BAE2AECC61E11A8B597891";
- readonly TextBlock state=new(),stats=new(),hint=new(),note=new();readonly TextBlock navigationStatus=new(){FontSize=11.5,Foreground=new SolidColorBrush(Color.FromRgb(138,205,244)),TextWrapping=TextWrapping.Wrap,MaxHeight=68,TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,3,0,4)};readonly Button next=new(),restart=new();readonly Route route=new();readonly ChatGoal chatGoal=new();readonly Backend backend=new();readonly Acceptance acceptance=new();readonly Learning learning=new();bool requestingNext;string latestStats="",attemptedContract="",requestLabel="",learningStartedFor="";JsonElement latestSample;
- static (string badge,string tooltip) LoadReleaseVersionBadge(string root){
+ readonly TextBlock state=new(),stats=new(),hint=new(),note=new();readonly TextBlock navigationStatus=new(){FontSize=11.5,Foreground=new SolidColorBrush(Color.FromRgb(138,205,244)),TextWrapping=TextWrapping.Wrap,MaxHeight=68,TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,3,0,4)};readonly TextBlock damageExpectedText=new(){FontSize=11.5,FontWeight=FontWeights.SemiBold,Foreground=new SolidColorBrush(Color.FromRgb(255,214,138)),TextWrapping=TextWrapping.Wrap};readonly Border damageExpectedBanner=new(){Background=new SolidColorBrush(Color.FromArgb(170,92,42,12)),BorderBrush=new SolidColorBrush(Color.FromArgb(200,245,158,11)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(5),Padding=new Thickness(8,4,8,4),Margin=new Thickness(0,0,0,5),Visibility=Visibility.Collapsed};readonly Button next=new(),restart=new();readonly Route route=new();readonly ChatGoal chatGoal=new();readonly Backend backend=new();readonly Acceptance acceptance=new();readonly Learning learning=new();bool requestingNext;string latestStats="",attemptedContract="",requestLabel="",learningStartedFor="";JsonElement latestSample;
+ internal static (string badge,string tooltip) LoadReleaseVersionBadge(string root){
   try{
+   static string ReadJsonProp(JsonElement el,string k)=>el.TryGetProperty(k,out var v)&&v.ValueKind==JsonValueKind.String?(v.GetString()??"").Trim():"";
+   string name="",pub="",relVer="";
    var p=Path.Combine(root,"data/guides/content-release.json");
    if(File.Exists(p)){
     using var d=JsonDocument.Parse(File.ReadAllText(p));
-    var name=d.RootElement.TryGetProperty("name",out var nEl)?nEl.GetString()??"":"";
-    var pub=d.RootElement.TryGetProperty("publishedAt",out var pEl)?pEl.GetString()??"":(d.RootElement.TryGetProperty("at",out var aEl)?aEl.GetString()??"":"");
-    var m=System.Text.RegularExpressions.Regex.Match(name,@"round(\d+)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    var shortBadge=m.Success?"R"+m.Groups[1].Value:(name.Length>12?name[..12]:(string.IsNullOrWhiteSpace(name)?"v1.0":name));
-    var tip=string.IsNullOrWhiteSpace(name)?shortBadge:(string.IsNullOrWhiteSpace(pub)?name:$"{name}\n{pub}");
+    name=ReadJsonProp(d.RootElement,"name");
+    pub=ReadJsonProp(d.RootElement,"publishedAt");
+    if(string.IsNullOrWhiteSpace(pub))pub=ReadJsonProp(d.RootElement,"at");
+    relVer=ReadJsonProp(d.RootElement,"releaseVersion");
+    if(string.IsNullOrWhiteSpace(relVer))relVer=ReadJsonProp(d.RootElement,"version");
+   }
+   if(string.IsNullOrWhiteSpace(relVer)){
+    var mp=Path.Combine(root,"..","release-meta.json");
+    if(File.Exists(mp)){
+     try{
+      using var md=JsonDocument.Parse(File.ReadAllText(mp));
+      relVer=ReadJsonProp(md.RootElement,"version");
+      if(string.IsNullOrWhiteSpace(relVer))relVer=ReadJsonProp(md.RootElement,"releaseVersion");
+     }catch{}
+    }
+   }
+   var m=System.Text.RegularExpressions.Regex.Match(name,@"round(\d+(?:r\d+)?)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+   var roundBadge=m.Success?"R"+m.Groups[1].Value:"";
+   if(!string.IsNullOrWhiteSpace(relVer)&&!string.IsNullOrWhiteSpace(roundBadge)){
+    var header=$"{relVer} ({roundBadge})";
+    var tip=string.IsNullOrWhiteSpace(name)?header:(string.IsNullOrWhiteSpace(pub)?$"{header}\n{name}":$"{header}\n{name}\n{pub}");
+    return ($"{relVer} · {roundBadge}",tip);
+   }
+   if(!string.IsNullOrWhiteSpace(relVer)){
+    var tip=string.IsNullOrWhiteSpace(name)?relVer:(string.IsNullOrWhiteSpace(pub)?$"{relVer}\n{name}":$"{relVer}\n{name}\n{pub}");
+    return (relVer,tip);
+   }
+   if(!string.IsNullOrWhiteSpace(roundBadge)){
+    var tip=string.IsNullOrWhiteSpace(pub)?name:$"{name}\n{pub}";
+    return (roundBadge,tip);
+   }
+   if(!string.IsNullOrWhiteSpace(name)){
+    var shortBadge=name.Length>12?name[..12]:name;
+    var tip=string.IsNullOrWhiteSpace(pub)?name:$"{name}\n{pub}";
     return (shortBadge,tip);
    }
   }catch{}
   return ("v1.0","WitcherGuide Elden Ring");
+ }
+ public static void ReleaseVersionBadgeTests(){
+  var tmp=Path.Combine(Path.GetTempPath(),"wg-verbadge-"+Guid.NewGuid().ToString("N"));
+  try{
+   // 1) Portable root: ../release-meta.json has version + content-release.json has round216
+   var p1=Path.Combine(tmp,"case1");var app1=Path.Combine(p1,"app");Directory.CreateDirectory(Path.Combine(app1,"data/guides"));
+   File.WriteAllText(Path.Combine(p1,"release-meta.json"),"{\"version\":\"v0.2.7-alpha\"}");
+   File.WriteAllText(Path.Combine(app1,"data/guides/content-release.json"),"{\"name\":\"agy-round216-dev-portable-abc\",\"at\":\"2026-12-07T02:00:00Z\"}");
+   var (b1,t1)=LoadReleaseVersionBadge(app1);
+   if(b1!="v0.2.7-alpha · R216"||!t1.StartsWith("v0.2.7-alpha (R216)\n"))throw new Exception($"ReleaseVersionBadge case1 failed: badge='{b1}' tip='{t1}'");
+   // 2) content-release.json directly carries releaseVersion + round216r2
+   var app2=Path.Combine(tmp,"case2","app");Directory.CreateDirectory(Path.Combine(app2,"data/guides"));
+   File.WriteAllText(Path.Combine(app2,"data/guides/content-release.json"),"{\"name\":\"agy-round216r2-dev\",\"releaseVersion\":\"v0.2.7-alpha\",\"publishedAt\":\"2026-12-07T02:00:00Z\"}");
+   var (b2,t2)=LoadReleaseVersionBadge(app2);
+   if(b2!="v0.2.7-alpha · R216r2"||!t2.Contains("v0.2.7-alpha (R216r2)"))throw new Exception($"ReleaseVersionBadge case2 failed: badge='{b2}' tip='{t2}'");
+   // 3) Pure dev workspace fallback (no releaseVersion, no ../release-meta.json)
+   var app3=Path.Combine(tmp,"case3","app");Directory.CreateDirectory(Path.Combine(app3,"data/guides"));
+   File.WriteAllText(Path.Combine(app3,"data/guides/content-release.json"),"{\"name\":\"agy-round216-dev-test\",\"at\":\"2026-12-07T02:00:00Z\"}");
+   var (b3,_)=LoadReleaseVersionBadge(app3);
+   if(b3!="R216")throw new Exception($"ReleaseVersionBadge case3 failed: badge='{b3}'");
+  }finally{try{Directory.Delete(tmp,true);}catch{}}
  }
  TrajectoryRecorder? trajectory;
  Process? probe;bool running,validated,closing,aligned,paused;DateTime lastSample=DateTime.MinValue,lastUnavailable=DateTime.MinValue;bool lastUnavailableHudHidden;int samples,changes;string map="";bool? oldGrace,oldBoss,oldReward;
@@ -179,6 +231,8 @@ sealed partial class Hud:Window {
   var routeModeBox=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};routeModeBox.Children.Add(routeModeLabel);routeModeBox.Children.Add(routeModePicker);navigationButtons.Children.Add(routeModeBox);grid.Children.Add(navigationButtons);
   AddIssueBridgeUi(grid);
   grid.Children.Add(navigationStatus);
+  damageExpectedBanner.Child=damageExpectedText;
+  grid.Children.Add(damageExpectedBanner);
   var goalCard=new Border{Background=new SolidColorBrush(Color.FromArgb(42,28,39,51)),BorderBrush=new SolidColorBrush(Color.FromArgb(88,200,168,108)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),Padding=new Thickness(9,7,9,7),Margin=new Thickness(0,2,0,6)};
   var list=new StackPanel();list.Children.Add(completedRows);list.Children.Add(choiceRows);
   hint.Text="等待有效状态快照。";hint.TextWrapping=TextWrapping.Wrap;hint.LineHeight=22;hint.MaxWidth=342;hint.MaxHeight=92;hint.TextTrimming=TextTrimming.CharacterEllipsis;
@@ -220,7 +274,7 @@ sealed partial class Hud:Window {
   };
   SizeChanged+=(_,_)=>ClampPositionToGameScreen();
   DpiChanged+=(_,_)=>ClampPositionToGameScreen();
-  bool overlaysInitialized=false;Loaded+=async(_,_)=>{ClampPositionToGameScreen();if(overlaysInitialized)return;overlaysInitialized=true;try{guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_unavailable",new{error=ex.Message});}try{worldMarkers=new WorldMarkerBridge();UpdateWorldToggle();if(worldMarkers!=null){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}}catch(Exception ex){Log("world_markers_unavailable",new{error=ex.Message});}if(!idle)await StartProbe();else{state.Text=UiI18n.T("读取已暂停","Paused");hint.Text=UiI18n.T("点击“开始读取”继续自动推进。","Click Start to resume.");}};
+  bool overlaysInitialized=false;Loaded+=async(_,_)=>{ClampPositionToGameScreen();if(overlaysInitialized)return;overlaysInitialized=true;try{guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_unavailable",new{error=ex.Message});}try{worldMarkers=new WorldMarkerBridge();UpdateWorldToggle();if(worldMarkers!=null){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}UpdateDamageExpectedBanner();}catch(Exception ex){Log("world_markers_unavailable",new{error=ex.Message});}if(!idle)await StartProbe();else{state.Text=UiI18n.T("读取已暂停","Paused");hint.Text=UiI18n.T("点击“开始读取”继续自动推进。","Click Start to resume.");}};
   var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};timer.Tick+=(_,_)=>{
    ClampPositionToGameScreen();
    if(running&&lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds>3){aligned=false;state.Text=UiI18n.T("状态过期，暂不推进","Stale snapshot · Paused");next.IsEnabled=false;hint.Text=UiI18n.T("等待下一次可信快照。","Waiting for fresh snapshot.");UpdatePreparation(default);}
@@ -228,6 +282,7 @@ sealed partial class Hud:Window {
    RenderBufferStatus();
    UpdateWorldToggle();
    if(worldMarkers!=null&&(!worldMarkers.ShowDisconnectedGrace||!running||lastSample==DateTime.MinValue||(DateTime.UtcNow-lastSample).TotalSeconds>2)){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}
+   UpdateDamageExpectedBanner();
    worldMarkers?.EnsureBackend();
   };timer.Start();
   var menuVisibility=new MenuVisibility();bool autoHidden=false;WriteHudVisibility(false,"startup");
@@ -279,7 +334,13 @@ sealed partial class Hud:Window {
   updatingRouteMode=false;
   UpdateWorldToggle();
   if(worldMarkers!=null)navigationStatus.Text=worldMarkers.NavigationStatus;
+  UpdateDamageExpectedBanner();
   fixedUiKey="";
+ }
+ void UpdateDamageExpectedBanner(){
+  var warn=worldMarkers?.DamageExpectedWarning;
+  if(!string.IsNullOrWhiteSpace(warn)){damageExpectedText.Text=warn;damageExpectedBanner.Visibility=Visibility.Visible;}
+  else{damageExpectedText.Text="";damageExpectedBanner.Visibility=Visibility.Collapsed;}
  }
  void UpdateWorldToggle(){bool en=WorldMarkerBridge.IsEnglishUi();var opts=CurrentRouteModeOptions;var mode=worldMarkers?.RouteDisplayMode??"off";var targetOpt=opts.FirstOrDefault(o=>o.mode==mode)??opts[0];if(!ReferenceEquals(routeModePicker.SelectedItem,targetOpt)){updatingRouteMode=true;routeModePicker.SelectedItem=targetOpt;updatingRouteMode=false;}routeModePicker.ToolTip=en?"Path guidance style: Off / Cyan Arrows / Grace Guidance / Grace (Particles) / Starry Grace (Experimental).":"通路指引模式：关闭 / 青色箭头 / 赐福模式 / 赐福（全粒子）（保底稳定版）/ 星辰导虫（实验）（原版赐福金丝主脉 + 黄金星空微尘与十字星芒 + 荒野导虫式追光潮汐流，强方向性；切换后实时生效）。";worldToggle.Content=en?(worldMarkers?.Settings.enabled!=true?"Ground: Off":!worldMarkers.Connected?"Ground: Wait":worldMarkers.CurrentTerrainAllowed?"Ground: On":"Ground: Auto"):(worldMarkers?.Settings.enabled!=true?"地面：关":!worldMarkers.Connected?"地面：未连接":worldMarkers.CurrentTerrainAllowed?"地面：开":"地面：自动");worldToggle.ToolTip=worldMarkers?.Connected==true?(en?"3D ground guidance for dungeons, caves, and marked complex DLC areas.":"地面指引优先用于地下城、洞窟和已标注的DLC复杂地形，普通野外自动停画。当前提供近处目标落点；沿路方向箭头还需逐段核对通路。"):(en?"Click to connect 3D ground marker overlay to the offline game.":"点击开启后会连接当前离线游戏的地面标记组件。")+(string.IsNullOrWhiteSpace(worldMarkers?.LastError)?"":"\n"+worldMarkers.LastError);}
  async Task RequestNext(bool automatic=false,bool recovery=false){

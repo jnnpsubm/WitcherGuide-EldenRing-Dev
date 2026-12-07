@@ -4351,10 +4351,41 @@ def plan_ernav_corridor(
 
 
 def _unsupported_supplemental_walk(points, blocks, limit):
-    """Test consecutive unsupported vertical range, including runs crossing an intermediate waypoint."""
+    """Test single-segment drop, continuous steep cliff descent, and consecutive unsupported vertical range."""
     vertices = np.asarray(points, dtype=np.float64)
-    if float(np.ptp(vertices[:, 1])) <= limit:
+    if len(vertices) < 2 or float(np.ptp(vertices[:, 1])) <= limit:
         return False
+    # 1. Hard single-segment drop cap & continuous steep cliff-descent cap (slope >= 1.0, dy > 0.25m).
+    steep_drop = 0.0
+    for a, b in zip(vertices, vertices[1:]):
+        dy = float(a[1]) - float(b[1])
+        if dy > limit:
+            return True
+        dh = math.hypot(float(b[0]) - float(a[0]), float(b[2]) - float(a[2]))
+        if dy > 0.25 and dy >= 1.0 * dh:
+            steep_drop += dy
+            if steep_drop > limit:
+                return True
+        else:
+            steep_drop = 0.0
+    # 2. Raw waypoint unsupported floor span (prevents 0.25m interpolation grazing a tiny side wall trim
+    #    from breaking a continuous >limit unsupported cliff descent such as Redmane cliff backway).
+    if blocks:
+        wp_tx = np.floor(vertices[:, 0] / 256).astype(np.int32)
+        wp_tz = np.floor(vertices[:, 2] / 256).astype(np.int32)
+        wp_missing = np.zeros(len(vertices), dtype=bool)
+        for name, block in blocks.items():
+            bx, bz = map(int, name[1:].split("_"))
+            mask_w = (wp_tx == bx) & (wp_tz == bz)
+            if mask_w.any():
+                pts_w = vertices[mask_w]
+                wp_missing[mask_w] = ~_ow_points_have_floor(block, pts_w[:, 0], pts_w[:, 1], pts_w[:, 2], tol=0.85)
+        wp_edges = np.flatnonzero(np.diff(np.r_[False, wp_missing, False]))
+        for wb, we in zip(wp_edges[::2], wp_edges[1::2]):
+            seg_ys = vertices[wb:we, 1]
+            if len(seg_ys) and float(seg_ys.max() - seg_ys.min()) > limit:
+                return True
+    # 3. Dense 0.25m sampled unsupported floor span across segments.
     previous = None
     for a, b in zip(vertices, vertices[1:]):
         delta = b - a
@@ -4513,6 +4544,15 @@ def _torrent_jump_limits(nb, fallback):
         if math.isfinite(up) and math.isfinite(gap) and up > 0 and gap > 0:
             return up, gap
     return 0.0, 0.0
+
+
+# R216 (Ticket 20261206-214028-debbdde6): Giant stationary NPCs not baked into static map collision
+# whose solid bodies block direct walking routes past them. Skipped when start or target lies inside
+# the cylinder so routing TO the NPC itself (e.g. npc.great-jar.arsenal) stays completely unaffected.
+_STATIONARY_GIANT_NPC_EXCLUSIONS = (
+    # Great Jar (m60_47_41_00, entity 1047410700, c4492) in front of Caelid Colosseum:
+    ("m60_00_00_00", 12022.592, 145.064, 10617.071, 7.2, -3.0, 14.0),
+)
 
 
 def _filter_torrent_jumps(keep, selected, data, indices, destinations, clearance, limits, is_candidate=None):
@@ -6942,6 +6982,24 @@ def plan_ernav_overworld(
                             if bn_id not in goals_s_set:
                                 gate_ok[bn_id] = False
 
+            for _gn_w, _gn_x, _gn_y, _gn_z, _gn_r, _gn_ylo, _gn_yhi in _STATIONARY_GIANT_NPC_EXCLUSIONS:
+                if world != _gn_w:
+                    continue
+                if math.hypot(float(start_w[0]) - _gn_x, float(start_w[2]) - _gn_z) <= _gn_r - 1.0:
+                    continue
+                if math.hypot(float(target_w[0]) - _gn_x, float(target_w[2]) - _gn_z) <= _gn_r + 0.5:
+                    continue
+                _gn_ex, _gn_ez = _gn_x + 128.0, _gn_z + 128.0
+                _clx = np.clip(_gn_ex, rect[:, 0], rect[:, 2])
+                _clz = np.clip(_gn_ez, rect[:, 1], rect[:, 3])
+                _hit_gn = ((_clx - _gn_ex) ** 2 + (_clz - _gn_ez) ** 2 < (_gn_r * _gn_r)) & (cy >= _gn_y + _gn_ylo) & (cy <= _gn_y + _gn_yhi)
+                if np.any(_hit_gn):
+                    if 0 <= s_node < len(_hit_gn):
+                        _hit_gn[s_node] = False
+                    for _gn_g in goals:
+                        if 0 <= _gn_g < len(_hit_gn):
+                            _hit_gn[_gn_g] = False
+                    gate_ok &= ~_hit_gn
             if 0 <= s_node < N_poly and not orig_allowed_poly[s_node]:
                 primary_flood_seeds.add(s_node)
             allowed_poly[s_node] = True
@@ -6992,8 +7050,12 @@ def plan_ernav_overworld(
             bad_ow_statuses = [i for i, s_n in enumerate(statuses) if s_n in ("y_release", "y_video_observed")] if _is_dev_strict() else []
             bad_ow_types = [i for i, t_n in enumerate(types) if t_n.startswith(("y_", "field_"))] if _is_dev_strict() else []
             cand_ow_code = statuses.index("candidate") if "candidate" in statuses else -1
-            exempt_ow_drop_types = [i for i, t_n in enumerate(types) if t_n in ("spiritspring", "torrent_spring_drop", "ladder", "lift", "waygate", "collapse_floor")]
+            exempt_ow_drop_types = [i for i, t_n in enumerate(types) if t_n in ("spiritspring", "y_spring", "torrent_spring_drop", "ladder", "lift", "waygate", "collapse_floor")]
             ordinary_drop_type = np.asarray([t in ("drop", "torrent_drop", "native_drop") for t in types], dtype=bool)
+            hard_drop_cap_type = np.asarray(
+                [t not in ("spiritspring", "y_spring", "torrent_spring_drop", "ladder", "lift", "waygate", "collapse_floor") for t in types],
+                dtype=bool,
+            )
             n_ty_lut = max(1, len(types))
             n_st_lut = max(1, len(statuses))
             bad_st_mask = np.zeros(n_st_lut, dtype=bool)
@@ -7099,8 +7161,8 @@ def plan_ernav_overworld(
                     if has_max_drop and non_walk_non_spring_codes:
                         dr_s = dr_ty_mask[ty_s]
                         keep_s &= ~(dr_s & (sh["dz"][m_s] < -float(max_drop)))
-                    # R208 P0-1: Hard lethal-fall cap (>15.05m) on all ordinary baked overworld drops even when policy=None.
-                    keep_s &= ~(ordinary_drop_type[ty_s] & (sh["dz"][m_s] < -15.05))
+                    # R208 P0-1 / R215 QA-0222 P0-1: Hard lethal-fall cap (>15.05m) on ALL non-exempt baked overworld drops/jumps (incl. drop_move, step_jump, jump) even when policy=None.
+                    keep_s &= ~(hard_drop_cap_type[ty_s] & (sh["dz"][m_s] < -15.05))
                     if not np.any(keep_s):
                         continue
                     idx_m = np.flatnonzero(m_s)[keep_s]
@@ -7215,8 +7277,8 @@ def plan_ernav_overworld(
                 if has_max_drop and non_walk_non_spring_codes:
                     dropish = np.isin(ty, non_walk_non_spring_codes)
                     keep &= ~(dropish & (L["dz"][sub_idx] < -float(max_drop)))
-                # R208 P0-1: Hard lethal-fall cap (>15.05m) on all ordinary baked overworld drops even when policy=None.
-                keep &= ~(ordinary_drop_type[ty] & (L["dz"][sub_idx] < -15.05))
+                # R208 P0-1 / R215 QA-0222 P0-1: Hard lethal-fall cap (>15.05m) on ALL non-exempt baked overworld drops/jumps (incl. drop_move, step_jump, jump) even when policy=None.
+                keep &= ~(hard_drop_cap_type[ty] & (L["dz"][sub_idx] < -15.05))
 
                 kept_sub = sub_idx[keep]
                 orig_idx_k = kept_sub.astype(np.int32)
@@ -7660,8 +7722,16 @@ def plan_ernav_overworld(
                     cand_tj_mask = mb_ty_mask[ty_k] & (st_k == cand_ow_code)
                     if np.any(cand_tj_mask):
                         dz_up_tj = np.maximum(0.0, by_k[cand_tj_mask].astype(np.float64) - ay_k[cand_tj_mask].astype(np.float64))
-                        pen_up_tj = np.where(dz_up_tj > 2.2, 18.0 * ((dz_up_tj - 2.2) ** 2), 0.0)
-                        pen[cand_tj_mask] += pen_up_tj
+                        dx_tj = bx_k[cand_tj_mask].astype(np.float64) - ax_k[cand_tj_mask].astype(np.float64)
+                        dz_h_tj = bz_k[cand_tj_mask].astype(np.float64) - az_k[cand_tj_mask].astype(np.float64)
+                        dxz_sq_tj = dx_tj * dx_tj + dz_h_tj * dz_h_tj
+                        # R216 (Ticket 20261206-210216-5118ff74): Soft-penalize sheer near-vertical candidate mount wall
+                        # climbs (dz > 1.5m with horizontal run < 0.75m, >63-deg slope, e.g. Sellia 19864883/19864898)
+                        # and >2.0m upward candidate mount jumps so natural ramps/tree-roots win whenever an alternative
+                        # exists, without severing connectivity where a steep jump is the sole passage.
+                        pen_sheer_tj = np.where((dz_up_tj > 1.5) & (dxz_sq_tj < 0.75 * 0.75), 250.0, 0.0)
+                        pen_up_tj = np.where(dz_up_tj > 2.0, 20.0 + 45.0 * ((dz_up_tj - 2.0) ** 2), 0.0)
+                        pen[cand_tj_mask] += pen_sheer_tj + pen_up_tj
                 if _is_dev_strict() or all_b3:
                     if cand_ow_code >= 0:
                         cand_jump_mask = is_non_spring_jump_drop & (st_k == cand_ow_code)

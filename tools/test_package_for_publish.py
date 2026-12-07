@@ -1038,6 +1038,137 @@ if ($p3.ExitCode -ne 0) {{ throw "bs probe exited $($p3.ExitCode)" }}
             self.assertEqual(n_files, 4)
             self.assertTrue(out_7z.is_file())
 
+    def test_apply_update_auto_closes_windowless_companion_and_hard_blocks_eldenring(self):
+        import shutil
+        import zipfile
+
+        with tempfile.TemporaryDirectory(prefix="wg-pfp-tray-") as td:
+            root = Path(td)
+            dist = root / "dist"
+            pub = root / "publish"
+            (dist / "app/nav").mkdir(parents=True)
+            (dist / "runtime/cache").mkdir(parents=True)
+            pub.mkdir()
+
+            same_b = b"same-content"
+            chg_b = b"new-router-v027"
+            keep_b = b""
+            (dist / "WitcherGuide.exe").write_bytes(b"MZ-WG-V027")
+            (dist / "app/nav/same.py").write_bytes(same_b)
+            (dist / "app/nav/router.py").write_bytes(chg_b)
+            (dist / "runtime/cache/.keep").write_bytes(keep_b)
+
+            cur_meta = {
+                "product": "女巫的指引 (WitcherGuide)",
+                "version": "v0.2.7-alpha",
+                "guideRelease": "agy-round216-dev",
+                "portableContentRelease": "agy-round216-dev-portable-abc",
+                "upstreamContentManifestSha": "sha216",
+                "packagerSha": "pack216",
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(b"MZ-WG-V027"),
+                    "app/nav/same.py": _sha256_bytes(same_b),
+                    "app/nav/router.py": _sha256_bytes(chg_b),
+                    "runtime/cache/.keep": _sha256_bytes(keep_b),
+                },
+            }
+            (dist / "release-meta.json").write_text(json.dumps(cur_meta, ensure_ascii=False), encoding="utf-8")
+            manifest = {"categories": [{"id": "guide_core"}], "items": [{"id": "guide_hud", "category": "guide_core", "required": True}]}
+
+            b026_meta = {
+                "product": "女巫的指引 (WitcherGuide)",
+                "version": "v0.2.6-alpha",
+                "guideRelease": "agy-round214-dev",
+                "portableContentRelease": "agy-round214-dev-portable-026",
+                "upstreamContentManifestSha": "sha214",
+                "packagerSha": "pack026",
+                "sha256": {
+                    "WitcherGuide.exe": _sha256_bytes(b"MZ-WG-V026"),
+                    "app/nav/same.py": _sha256_bytes(same_b),
+                    "app/nav/router.py": _sha256_bytes(b"old-router-v026"),
+                    "runtime/cache/.keep": _sha256_bytes(keep_b),
+                },
+            }
+            (pub / "release-meta-v0.2.6-alpha.json").write_text(json.dumps(b026_meta, ensure_ascii=False), encoding="utf-8")
+
+            out_zip = pfp.resolve_update_zip_path(pub, "v0.2.7-alpha", None)
+            with mock.patch.object(pfp, "check_dist", return_value=(cur_meta, manifest)):
+                pfp.build_cumulative_update_zip(dist, out_zip, "v0.2.7-alpha", ["v0.2.6-alpha"], pub)
+
+            extracted = root / "upd-v027"
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                readme_text = zf.read("UPDATE-README.txt").decode("utf-8")
+                self.assertIn("EldenSaveHotkeys.exe", readme_text)
+                zf.extractall(extracted)
+
+            ps1 = extracted / "Apply-Update.ps1"
+            ps1_text = ps1.read_text(encoding="utf-8-sig")
+            for proc_name in ("EldenSaveHotkeys", "GuideTestHud", "MemoryProbe", "WitcherGuide", "WitcherGuide-Settings"):
+                self.assertIn(f"'{proc_name}'", ps1_text)
+
+            sim = root / "WitcherGuide"
+            (sim / "app/nav").mkdir(parents=True)
+            (sim / "runtime").mkdir(parents=True)
+            (sim / "WitcherGuide.exe").write_bytes(b"MZ-WG-V026")
+            (sim / "app/nav/same.py").write_bytes(same_b)
+            (sim / "app/nav/router.py").write_bytes(b"old-router-v026")
+            (sim / "user-config.json").write_text('{"language":"zh"}\n', encoding="utf-8")
+            (sim / "release-meta.json").write_text(json.dumps(b026_meta, ensure_ascii=False), encoding="utf-8")
+
+            # 1) Hard-block eldenring (exit 5) and simulated unclosable tray companion (exit 5)
+            for sim_proc in ("eldenring", "EldenSaveHotkeys", "WitcherGuide-Settings"):
+                r_blk = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", str(ps1),
+                        "-TargetDir", str(sim),
+                        "-NonInteractive",
+                        "-SimulatedRunningProcesses", sim_proc,
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(r_blk.returncode, 5, f"Expected exit 5 for {sim_proc}:\n{r_blk.stdout}\n{r_blk.stderr}")
+                self.assertEqual((sim / "app/nav/router.py").read_bytes(), b"old-router-v026")
+
+            # 2) REAL auto-close of a windowless background companion process (no main window, like tray EldenSaveHotkeys.exe)
+            # Copy standalone native ping.exe (never a venv python.exe launcher stub) so Get-Process sees 'WgDummyTrayTest'.
+            import os
+            dummy_exe = root / "WgDummyTrayTest.exe"
+            shutil.copy2(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "ping.exe", dummy_exe)
+
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            dummy_proc = subprocess.Popen(
+                [str(dummy_exe), "127.0.0.1", "-n", "60"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=create_no_window,
+            )
+            try:
+                self.assertIsNone(dummy_proc.poll(), "Dummy windowless companion should be running")
+                r_auto = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", str(ps1),
+                        "-TargetDir", str(sim),
+                        "-NonInteractive",
+                        "-CompanionProcessNames", "WgDummyTrayTest",
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(
+                    r_auto.returncode, 0,
+                    f"Real auto-close companion update failed:\nSTDOUT:\n{r_auto.stdout}\nSTDERR:\n{r_auto.stderr}",
+                )
+                self.assertIn("已自动关闭向导辅助进程：WgDummyTrayTest", r_auto.stdout)
+                self.assertIn("Automatically closed companion process(es): WgDummyTrayTest", r_auto.stdout)
+                self.assertIsNotNone(dummy_proc.poll(), "Windowless companion process should have been terminated by Apply-Update.ps1")
+                self.assertEqual((sim / "app/nav/router.py").read_bytes(), chg_b)
+                self.assertEqual((sim / "WitcherGuide.exe").read_bytes(), b"MZ-WG-V027")
+            finally:
+                if dummy_proc.poll() is None:
+                    dummy_proc.kill()
+                    dummy_proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

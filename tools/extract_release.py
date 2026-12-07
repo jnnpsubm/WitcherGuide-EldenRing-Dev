@@ -159,7 +159,7 @@ def packager_sha():
     return h.hexdigest()
 
 
-def portable_content_stamp(stage,stamped,recipe,ready,lite_mode=False):
+def portable_content_stamp(stage,stamped,recipe,ready,lite_mode=False,release_version=None):
     source=json.loads(stamped)
     app=stage/"app"
     files={}
@@ -180,6 +180,8 @@ def portable_content_stamp(stage,stamped,recipe,ready,lite_mode=False):
         files[f.relative_to(app).as_posix()]=sha256_file(f)
     doc=dict(at=source.get("at"),name=source["name"]+"-portable-"+recipe[:10],files=files,ready=ready,upstreamReady=source.get("ready"),
              upstreamName=source["name"],upstreamManifestSha=hashlib.sha256(stamped).hexdigest())
+    if release_version:
+        doc["releaseVersion"] = release_version
     # Keep the portable provenance check without shipping absolute developer paths from externalAssets.
     public_stamp={key:source[key] for key in ("name","at","ready","files") if key in source}
     public_stamp["upstreamManifestSha"]=doc["upstreamManifestSha"]
@@ -206,7 +208,9 @@ def extract(cleanup):
     ap.add_argument("--package-lite-exe", action="store_true", help="Build single-file SFX WitcherGuide-Lite-Setup.exe (with WGLITE01 ZIP trailer).")
     ap.add_argument("--lite-exe-out", default=str(WORKSPACE_ROOT / "publish/group-beta/WitcherGuide-Lite-Setup.exe"), help="Output path for single-file lite installer EXE.")
     ap.add_argument("--runtime-seed", type=pathlib.Path, default=DIST_ROOT, help="Previous certified portable dist providing legacy ERNav helpers/metadata.")
+    ap.add_argument("--release-version", default=None, help="Optional public release version tag (e.g. v0.2.7-alpha) stamped into release-meta.json and portable content-release.json.")
     args = ap.parse_args()
+    release_version = (args.release_version or "").strip() or None
 
     lite_mode = bool(args.lite_game_derived)
     os.environ["WG_SLIM_MODE"] = "none" if lite_mode else args.slim_mode
@@ -385,7 +389,7 @@ def extract(cleanup):
     build_portable_hud(DEV_ER_ROOT, RELEASE_ROOT, stage / "app/hud-bin", released_source)
     build_hotkeys(DEV_ER_ROOT, RELEASE_ROOT, stage / "app/save-hotkeys")
     finish_runtime(stage, lab, lite_mode=lite_mode, slim_mode=args.slim_mode, certified_files=certified.get("files") or {})
-    portable_stamp = portable_content_stamp(stage, stamped, recipe, verify_library(stage), lite_mode)
+    portable_stamp = portable_content_stamp(stage, stamped, recipe, verify_library(stage), lite_mode, release_version=release_version)
     verify_features(stage)
     verify_route_worker(stage, lite_mode=lite_mode)
     verify_hud_self_test(stage, lab)
@@ -452,6 +456,8 @@ def extract(cleanup):
         "totalBytes": payload_bytes,
         "sha256": file_hashes,
     }
+    if release_version:
+        meta["version"] = release_version
     (stage / "release-meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     scan_cache=RELEASE_ROOT/"work/privacy-scan-cache.json"
     scanned=scan(stage,file_hashes,scan_cache)
