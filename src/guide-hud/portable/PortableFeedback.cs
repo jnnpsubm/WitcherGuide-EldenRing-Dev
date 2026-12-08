@@ -427,6 +427,11 @@ static class PortableFeedback
             if (File.Exists(tmpPath)) File.Delete(tmpPath);
         }
 
+        if (hudRootOverride != null || outputDirOverride == null)
+        {
+            try { TrajectoryBuffer.FlushAsync(hudRoot, "feedback:" + packageId); } catch { }
+        }
+
         return new ExportResult(packageId, zipPath, members.Count, guideRelease);
     }
 

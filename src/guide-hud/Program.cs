@@ -376,7 +376,7 @@ sealed partial class Hud:Window {
   next.Content=en?"Recheck":"重新核对";
   registryButton.Content=en?"Regions":"区域清单";
   restart.Content=running?(en?"Pause":"暂停读取"):(en?"Start":"开始读取");
-  if(trajectoryButton!=null){trajectoryButton.Content=TrajectoryToggleLabel(TrajectorySettings.Load(Root).enabled);trajectoryButton.ToolTip=UiI18n.T("只开关角色实走轨迹采集（写入 field-traces）。不影响目标检测、自动推进、导航、反馈或 Probe。关闭后不再新增采样或导出；已有记录保留。开启后按原语义续记。","Toggles local trajectory trace capture only.");}
+  if(trajectoryButton!=null){trajectoryButton.Content=TrajectoryModeLabel(TrajectorySettings.Load(Root).EffectiveMode);trajectoryButton.ToolTip=TrajectoryModeTooltip();}
   if(archivesButton!=null)archivesButton.Content=UiI18n.T("自动存档：选择与恢复…","Auto-Saves: Browse & Restore...");
   if(resetSlotButton!=null){resetSlotButton.Content=UiI18n.T("重置本槽向导（重新核对进度）","Reset Slot Progress");resetSlotButton.ToolTip=UiI18n.T("清除当前槽位的向导缓存并保留备份，随后按游戏中的真实完成记录重新接续。不会重置游戏进度，也不会影响其他角色槽位。","Clears guide cache for this save slot (backing it up) and re-syncs from live game flags.");}
   nearbyToggle.Content=worldMarkers?.Settings.nearbyItems==true?UiI18n.T("附近物品标记：开","Nearby Items: On"):UiI18n.T("附近物品标记：关","Nearby Items: Off");
@@ -491,8 +491,8 @@ sealed partial class Hud:Window {
     stats.Text=UiI18n.T($"{ptLabel}生命 {hp} / {max}　等级 {value.GetProperty("level").GetInt32()}　自动监测中",$"{ptLabel}HP {hp}/{max}  Lv {value.GetProperty("level").GetInt32()}  Live");
     latestStats=$"地图 {map}，血量 {hp}/{max}，等级 {value.GetProperty("level").GetInt32()}，采样时间 {at:O}。没有背包与NPC交付检测。";
     latestSample=value.Clone();
-    if(FixedMode){TickFixedGuide(value);trajectory?.Publish(value,fixedActive);continue;}
-    trajectory?.Publish(value,null);
+    if(FixedMode){TickFixedGuide(value);bool? needsVerify=string.IsNullOrEmpty(fixedActive)?false:(fixedGuide.LastDispatchedStep is {id:var sid}&&sid==fixedActive&&(!fixedGuide.LastDispatchedStep.locationVerified||fixedGuide.LastDispatchedStep.status!="ready")?true:(bool?)null);trajectory?.Publish(value,fixedActive,needsVerify);continue;}
+    trajectory?.Publish(value,null,false);
     if(!requestingNext&&acceptance.Fired&&preparationProblem.Length>0&&preparationRetries<3&&DateTime.UtcNow>=retryAfter){retryAfter=DateTime.MaxValue;_=RequestNext(true,true);}
     hint.Text=inside?route.Text:$"当前地图：{map}\n此区域尚未配置已验证的路线，不会套用地下墓地指引。";
     next.IsEnabled=inside&&hp>0;note.Text=route.Index>=4?"只核对了头目与护符，不代表区域全收集。":"检测到已验证条件后自动进入下一步。";

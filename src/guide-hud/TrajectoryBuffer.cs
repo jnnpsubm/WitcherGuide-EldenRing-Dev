@@ -21,8 +21,8 @@ static class TrajectoryBuffer {
  public static void BreakContinuity(){lock(gate)ResetWindow();}
  public static int Count{get{lock(gate)return count;}}
  // Returns the flush reason that fired (for tests); null if none.
- public static string? Add(DateTimeOffset at,string map,float x,float y,float z,int hp,int maxHp,string? root=null,string positionSource="unknown_legacy",bool? mounted=null,bool? grounded=null,object? detail=null,double intervalSeconds=IntervalSeconds,long? externalSegment=null){
-  string? fire=null;bool boundary=false;
+ public static string? Add(DateTimeOffset at,string map,float x,float y,float z,int hp,int maxHp,string? root=null,string positionSource="unknown_legacy",bool? mounted=null,bool? grounded=null,object? detail=null,double intervalSeconds=IntervalSeconds,long? externalSegment=null,double maxGapSeconds=1.0,bool allowDiskFlush=true,bool allowHpDropFlush=true,double hpDropWindowSeconds=0){
+  string? fire=null;bool boundary=false;Row[]? pendingRows=null;
   lock(gate){
    if(!(float.IsFinite(x)&&float.IsFinite(y)&&float.IsFinite(z))||hp<0||maxHp<hp){ResetWindow();return null;}
    if(count>0){
@@ -30,20 +30,69 @@ static class TrajectoryBuffer {
     var distance=Math.Sqrt(Math.Pow(x-previous.x,2)+Math.Pow(y-previous.y,2)+Math.Pow(z-previous.z,2));
     // Sampling continuity guard only. This never authorizes a jump/drop or
     // modifies planner limits. Export the old window before starting a new one.
-    var discontinuity=map!=lastMap?"map_change:"+lastMap+"->"+map:previous.positionSource!=positionSource?"position_source_changed":dt<=0||dt>1||distance>20||previous.maxHp!=maxHp?"sample_discontinuity":null;
-    if(discontinuity!=null){var old=Snapshot();if(root!=null)FlushRowsAsync(root,discontinuity,old);ResetWindow();fire=discontinuity;boundary=true;}
+    var discontinuity=map!=lastMap?"map_change:"+lastMap+"->"+map:previous.positionSource!=positionSource?"position_source_changed":dt<=0||dt>maxGapSeconds||distance>20||previous.maxHp!=maxHp?"sample_discontinuity":null;
+    if(discontinuity!=null){
+     if(pendingAt!=null&&allowHpDropFlush&&root!=null){var pend=hpDropWindowSeconds>0?SnapshotRecentLocked(hpDropWindowSeconds):SnapshotLocked();FlushRowsAsync(root,pendingReason,pend);pendingAt=null;pendingReason="";}
+     var old=SnapshotLocked();if(root!=null&&allowDiskFlush)FlushRowsAsync(root,discontinuity,old);ResetWindow();fire=discontinuity;boundary=true;
+    }
    }
-   if(pendingAt is DateTimeOffset due&&at>=due){fire=pendingReason;pendingAt=null;}
-   if((at-lastAdd).TotalSeconds<intervalSeconds-0.005&&map==lastMap&&!(lastHp>=0&&hp<lastHp))return Fire(fire,root);
+   if(pendingAt is DateTimeOffset due&&at>=due){fire=pendingReason;pendingAt=null;if(allowHpDropFlush&&root!=null)pendingRows=hpDropWindowSeconds>0?SnapshotRecentLocked(hpDropWindowSeconds):SnapshotLocked();}
+   if((at-lastAdd).TotalSeconds<intervalSeconds-0.005&&map==lastMap&&!(lastHp>=0&&hp<lastHp)){if(pendingRows!=null&&fire!=null&&root!=null)FlushRowsAsync(root,fire,pendingRows);return boundary?fire:fire;}
    ring[head]=new Row(at,map,x,y,z,hp,maxHp,session,saveSlot,externalSegment??segment,positionSource,mounted,grounded,detail);head=(head+1)%Capacity;if(count<Capacity)count++;lastAdd=at;
    // Sharp HP drop: >=15% of max in one sample. Flush 3 s later so the landing is included.
    if(lastHp>0&&maxHp>0&&lastHp-hp>=Math.Max(1,maxHp*0.15)&&pendingAt==null){pendingAt=at.AddSeconds(3);pendingReason="hp_drop:"+lastHp+"->"+hp;}
    lastMap=map;lastHp=hp;
   }
-  return boundary?fire:Fire(fire,root);
+  if(pendingRows!=null&&fire!=null&&root!=null){FlushRowsAsync(root,fire,pendingRows);return fire;}
+  return boundary?fire:Fire(fire,root,allowDiskFlush);
  }
- static string? Fire(string? reason,string? root){if(reason!=null&&root!=null)FlushAsync(root,reason);return reason;}
- public static Row[] Snapshot(){lock(gate){var a=new Row[count];for(int i=0;i<count;i++)a[i]=ring[(head-count+i+Capacity)%Capacity];return a;}}
+ public static string? TickPendingFlush(DateTimeOffset at,string? root,double recentWindowSeconds=0){
+  string? fire=null;Row[]? rows=null;
+  lock(gate){
+   if(pendingAt is DateTimeOffset due&&at>=due){
+    fire=pendingReason;pendingAt=null;
+    if(root!=null)rows=recentWindowSeconds>0?SnapshotRecentLocked(recentWindowSeconds):SnapshotLocked();
+   }
+  }
+  if(rows!=null&&fire!=null&&root!=null)FlushRowsAsync(root,fire,rows);
+  return fire;
+ }
+ public static string? FlushPendingIfAny(string? root,double recentWindowSeconds=0){
+  string? fire=null;Row[]? rows=null;
+  lock(gate){
+   if(pendingAt!=null&&!string.IsNullOrEmpty(pendingReason)){
+    fire=pendingReason;pendingAt=null;pendingReason="";
+    if(root!=null)rows=recentWindowSeconds>0?SnapshotRecentLocked(recentWindowSeconds):SnapshotLocked();
+   }
+  }
+  if(rows!=null&&fire!=null&&root!=null)FlushRowsAsync(root,fire,rows);
+  return fire;
+ }
+ public static string? FlushRecentOnDeath(DateTimeOffset at,string map,float x,float y,float z,int hp,int maxHp,string root,string positionSource,bool? mounted,bool? grounded,object? detail,long? externalSegment,string reason,double recentWindowSeconds=30){
+  Row[] rows;
+  lock(gate){
+   if(float.IsFinite(x)&&float.IsFinite(y)&&float.IsFinite(z)&&hp>=0&&maxHp>=hp){
+    ring[head]=new Row(at,map,x,y,z,hp,maxHp,session,saveSlot,externalSegment??segment,positionSource,mounted,grounded,detail);
+    head=(head+1)%Capacity;if(count<Capacity)count++;lastAdd=at;lastMap=map;lastHp=hp;
+   }
+   rows=recentWindowSeconds>0?SnapshotRecentLocked(recentWindowSeconds):SnapshotLocked();
+   ResetWindow();
+  }
+  if(rows.Length>0)FlushRowsAsync(root,reason,rows);
+  return rows.Length>0?reason:null;
+ }
+ static string? Fire(string? reason,string? root,bool allowDiskFlush=true){if(reason!=null&&root!=null&&allowDiskFlush)FlushAsync(root,reason);return reason;}
+ static Row[] SnapshotLocked(){var a=new Row[count];for(int i=0;i<count;i++)a[i]=ring[(head-count+i+Capacity)%Capacity];return a;}
+ static Row[] SnapshotRecentLocked(double seconds){
+  if(count==0)return Array.Empty<Row>();
+  var latest=ring[(head-1+Capacity)%Capacity].at;
+  var cutoff=latest.AddSeconds(-Math.Max(1,seconds));
+  var list=new List<Row>(Math.Min(count,256));
+  for(int i=0;i<count;i++){var r=ring[(head-count+i+Capacity)%Capacity];if(r.at>=cutoff)list.Add(r);}
+  return list.ToArray();
+ }
+ public static Row[] Snapshot(){lock(gate)return SnapshotLocked();}
+ public static Row[] SnapshotRecent(double seconds){lock(gate)return SnapshotRecentLocked(seconds);}
  public static string Serialize(Row r,string reason)=>JsonSerializer.Serialize(new{at=r.at,map=r.map,pos=new{x=r.x,y=r.y,z=r.z},hp=r.hp,maxHp=r.maxHp,r.session,r.saveSlot,r.segment,r.positionSource,mounted=r.mounted,grounded=r.grounded,r.detail,source="hud-trajectory-buffer",reason});
  public static string? FlushNow(string root,string reason){
   return FlushRows(root,reason,Snapshot());
@@ -60,7 +109,22 @@ static class TrajectoryBuffer {
   if(System.Threading.Interlocked.Increment(ref exportJobs)>2){System.Threading.Interlocked.Decrement(ref exportJobs);System.Threading.Interlocked.Increment(ref ExportFailures);return;}
   new System.Threading.Thread(()=>{try{FlushRows(root,reason,rows);}catch{System.Threading.Interlocked.Increment(ref ExportFailures);}finally{System.Threading.Interlocked.Decrement(ref exportJobs);}}){IsBackground=true,Priority=System.Threading.ThreadPriority.BelowNormal,Name="Guide trajectory export"}.Start();
  }
- public static void FlushAsync(string root,string reason){if(!TrajectorySettings.RecordingEnabled(root))return;FlushRowsAsync(root,reason,Snapshot());}
+ public static void FlushAsync(string root,string reason){
+  var cfg=TrajectorySettings.Load(root);
+  if(!cfg.enabled)return;
+  if(cfg.IsVerifyOnly){
+   if(reason.StartsWith("hp_drop:",StringComparison.Ordinal)||reason.StartsWith("death",StringComparison.Ordinal)||reason.StartsWith("manual",StringComparison.Ordinal)||reason.StartsWith("feedback",StringComparison.Ordinal)){
+    FlushRowsAsync(root,reason,SnapshotRecent(30));return;
+   }
+   if(reason.StartsWith("pickup:",StringComparison.Ordinal)){
+    var stepId=reason["pickup:".Length..];
+    if(!TrajectoryRecorder.NeedsContinuousVerification(root,stepId,null,null))return;
+    FlushRowsAsync(root,reason,Snapshot());return;
+   }
+   FlushRowsAsync(root,reason,SnapshotRecent(30));return;
+  }
+  FlushRowsAsync(root,reason,Snapshot());
+ }
  public static void CheckManualExport(string root){try{var f=Path.Combine(root,"trajectory-export.request");if(File.Exists(f)){File.Delete(f);FlushAsync(root,"manual_export");}}catch{}}
  public static void Tests(){
   var tmp=Path.Combine(Path.GetTempPath(),"hud-traj-test-"+Guid.NewGuid().ToString("N"));

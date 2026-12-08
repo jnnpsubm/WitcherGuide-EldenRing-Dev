@@ -130,19 +130,20 @@ def _is_static_wall_pt(blk, wx: float, wy: float, wz: float) -> bool:
     gz_i = int(math.floor((wz - blk.oz) / blk.cs))
     if not (0 <= gx_i < blk.bw and 0 <= gz_i < blk.bh):
         return False
+    import ernav_router as _er_sw
+    first_arr, flr_arr, poly_arr, ceil_arr = _er_sw._get_block_voxel_arrays(blk)
     cell_i = gz_i * blk.bw + gx_i
-    f0, f1 = int(blk.first[cell_i]), int(blk.first[cell_i + 1])
-    near_p = [int(blk.cells["poly"][ci]) for ci in range(f0, f1) if abs(float(blk.cells["floor"][ci]) - wy) <= 0.95]
+    f0, f1 = int(first_arr[cell_i]), int(first_arr[cell_i + 1])
+    near_p = [int(poly_arr[ci]) for ci in range(f0, f1) if abs(float(flr_arr[ci]) - wy) <= 0.95]
     if any(pv >= 0 for pv in near_p):
         return False
     if near_p:
         # Baked voxel explicitly recorded poly < 0 (wall / eroded obstacle) here; never allow _rev_tris to override it.
         return True
     # Open air above a lower floor (e.g. drop/balcony/stairwell over lower room) is NOT a solid wall!
-    has_ceil = hasattr(blk.cells, "dtype") and blk.cells.dtype.names and ("ceil" in blk.cells.dtype.names)
-    if has_ceil:
+    if ceil_arr is not None:
         for ci in range(f0, f1):
-            if float(blk.cells["floor"][ci]) < wy and float(blk.cells["ceil"][ci]) >= wy + 0.50:
+            if float(flr_arr[ci]) < wy and float(ceil_arr[ci]) >= wy + 0.50:
                 return False
     # Empty column at wy (spans=[] or inside solid rock/ceiling): only passable if explicitly covered by _rev_tris.
     rgrid = getattr(blk, "_rev_grid", None)
@@ -1348,17 +1349,27 @@ def ernav_dungeon_corridor(
                 & (la32[:, 2] >= 28.0) & (la32[:, 2] <= 38.5)
             )
         # R181 (ticket 20261202-190139-61ad9f30): enforce drop cap unconditionally (default 15.05m when live HUD sends policy=None)
-        denied |= (mesh.ledge_drop > eff_max_drop)
+        is_spring_l = (mesh.ledge_kind == "spring") | (mesh.ledge_kind == "spring_drop")
+        denied |= (~is_spring_l) & (mesh.ledge_drop > eff_max_drop)
+        # R223 (Jump-census anomaly deeproot.12037380): hard physical rise cap on non-spring baked jump_up / jump_gap edges,
+        # and gate spirit-spring edges on Torrent availability (allowTorrent != False).
+        if hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
+            _l_dy_up = mesh.ledge_anchors[:, 1, 1] - mesh.ledge_anchors[:, 0, 1]
+            _is_torrent_d = mesh.mid in ("m12_02_00_00", "m12_03_00_00", "m12_05_00_00")
+            _max_baked_up = 3.85 if _is_torrent_d else 1.85
+            denied |= ((mesh.ledge_kind == "jump_up") | (mesh.ledge_kind == "jump_gap")) & (_l_dy_up > _max_baked_up)
+        if policy and policy.get("allowTorrent") is False:
+            denied |= is_spring_l
         if rc is not None and len(rc) == mesh.block.n:
-            denied |= (mesh.ledge_kind != "walk") & (mesh.ledge_drop > 2.5) & ((rc[l_src_all] < 16) | (rc[l_dst_all] < 16)) & (~m32_shaft_ok)
+            denied |= (mesh.ledge_kind != "walk") & (~is_spring_l) & (mesh.ledge_drop > 2.5) & ((rc[l_src_all] < 16) | (rc[l_dst_all] < 16)) & (~m32_shaft_ok)
         clr_d = getattr(mesh.block, "clr", None)
         if clr_d is not None and len(clr_d) > 0:
             in_cd = l_dst_all < len(clr_d)
             dst_cd = np.where(in_cd, l_dst_all, 0)
-            denied |= (mesh.ledge_kind != "walk") & (mesh.ledge_drop > 1.0) & in_cd & (clr_d[dst_cd] >= 2) & (~m32_shaft_ok)
+            denied |= (mesh.ledge_kind != "walk") & (~is_spring_l) & (mesh.ledge_drop > 1.0) & in_cd & (clr_d[dst_cd] >= 2) & (~m32_shaft_ok)
         if policy:
             if "allowedTransitions" in policy and isinstance(policy["allowedTransitions"], list):
-                kinds_map = {"drop": "drop", "jump_gap": "jump", "jump_up": "step_jump"}
+                kinds_map = {"drop": "drop", "jump_gap": "jump", "jump_up": "step_jump", "spring": "spring", "spring_drop": "spring"}
                 allowed_l = ["walk", *(k for k, act in kinds_map.items() if act in policy["allowedTransitions"])]
                 nat_arr = getattr(mesh.block, "native", None)
                 nat_end_ok = (
@@ -2722,6 +2733,26 @@ def ernav_dungeon_corridor(
         path.append(int(parent[path[-1]]))
     path.reverse()
 
+    # R223 (Ticket 53682998): Fast-path graph reachability/distance probe for indoor_transports.py
+    # so Dijkstra over multi-chest teleport graphs never wastes seconds on funnel/voxel smoothing for probe legs.
+    if request.get("_indoorProbe"):
+        for u_pr, v_pr in zip(path, path[1:]):
+            b_pr = graph.indptr[u_pr]
+            i_pr = b_pr + int(np.searchsorted(graph.indices[b_pr:graph.indptr[u_pr + 1]], v_pr))
+            if graph.indices[i_pr] != v_pr:
+                return {"state": "disconnected", "points": [], "actions": []}
+            ac_pr = int(code[i_pr])
+            if ac_pr >= nbase:
+                segs_pr = extras[ac_pr - nbase][1]
+                if segs_pr and segs_pr[0] in ("waygate", "transport"):
+                    return {"state": "disconnected", "points": [], "actions": []}
+        return {
+            "state": "ready",
+            "points": [[float(v) for v in request["start"]], [float(v) for v in req_t]],
+            "actions": [],
+            "probeDistance": float(distances[end_p]),
+        }
+
     b = mesh.block
     line = [[float(v) for v in request["start"]]]
     kinds: list[str] = []
@@ -2743,7 +2774,8 @@ def ernav_dungeon_corridor(
         arc_codes.append(cur_arc)
 
     import ernav_router as _er_w
-    def walk(point, *, track_stairs: bool = False):
+    _off_x_w, _off_y_w, _off_z_w = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
+    def walk(point, *, track_stairs: bool = False, allow_end_cliff_push: bool = False):
         a_pt = np.array(line[-1], dtype=np.float64)
         b_pt = np.asarray(point, dtype=np.float64)
         steps = max(1, int(np.ceil(np.linalg.norm((a_pt - b_pt)[[0, 2]]) / 0.5)))
@@ -2853,6 +2885,49 @@ def ernav_dungeon_corridor(
                                             best_push = (p_push, float(fn_p))
                         if best_push is not None:
                             p, y_track = best_push
+                # R223 (QA P0-2): General post-funnel inland push away from >5.0m open cliffs when safe walkway space exists
+                if (
+                    np.any(DUNGEON_CLR_COST)
+                    and ((i < steps) or (allow_end_cliff_push and math.dist(b_pt, req_t) > 1.8))
+                    and math.dist(p, req_s) > 1.2
+                    and math.dist(p, req_t) > 1.4
+                ):
+                    wx_c = float(p[0]) + _off_x_w
+                    wz_c = float(p[2]) + _off_z_w
+                    c_cliff = _er_w.voxel_cliff_edge_dist_at_world(b, wx_c, float(y_track), wz_c, max_dist_m=1.15)
+                    if c_cliff < 1.05:
+                        best_cp = None
+                        best_cp_sc = -1e9
+                        for rad_c in (0.45, 0.85, 1.25):
+                            for ang_ci in range(8):
+                                ang_c = ang_ci * (math.pi / 4.0)
+                                ox_c = rad_c * math.cos(ang_c)
+                                oz_c = rad_c * math.sin(ang_c)
+                                wx_t, wz_t = wx_c + ox_c, wz_c + oz_c
+                                fn_c, pv_c = _er_w.voxel_walkable_floor_at(b, wx_t, float(y_track), wz_t, up=0.45, down=0.45)
+                                if fn_c is None or pv_c < 0 or _is_static_wall_pt(b, wx_t, float(fn_c), wz_t):
+                                    continue
+                                wclr_c = _er_w.voxel_clearance_at_world(b, wx_t, float(fn_c), wz_t, max_rings=2)
+                                if wclr_c < 0.35:
+                                    continue
+                                k_new = _er_w.voxel_cliff_edge_dist_at_world(b, wx_t, float(fn_c), wz_t, max_dist_m=1.20)
+                                if k_new < c_cliff + 0.15:
+                                    continue
+                                p_cp = np.array([float(p[0]) + ox_c, float(fn_c) - _off_y_w, float(p[2]) + oz_c], dtype=np.float64)
+                                if any(crosses_door(line[-1], p_cp, d) or crosses_door(p_cp, b_pt, d) for d in closed):
+                                    continue
+                                # Verify midpoint between line[-1] and p_cp doesn't cut across a static wall
+                                mid_cp = 0.5 * (np.asarray(line[-1], dtype=np.float64) + p_cp)
+                                if _is_static_wall_pt(b, float(mid_cp[0]) + _off_x_w, float(mid_cp[1]) + _off_y_w, float(mid_cp[2]) + _off_z_w):
+                                    continue
+                                sc_cp = min(k_new, 1.15) * 6.0 + min(wclr_c, 0.75) * 1.5 - 1.10 * rad_c
+                                if sc_cp > best_cp_sc:
+                                    best_cp_sc = sc_cp
+                                    best_cp = (p_cp, float(fn_c), k_new)
+                            if best_cp is not None and best_cp[2] >= 1.10:
+                                break
+                        if best_cp is not None:
+                            p, y_track = best_cp[0], best_cp[1]
             add(p, "walk")
 
     def _real_poly(nid: int) -> int:
@@ -2957,7 +3032,7 @@ def ernav_dungeon_corridor(
         def _emit_pt(pt2: np.ndarray, yv: float, arc_c, ts_flag: bool):
             nonlocal cur_arc
             cur_arc = arc_c
-            walk([float(pt2[0]), float(yv), float(pt2[1])], track_stairs=ts_flag)
+            walk([float(pt2[0]), float(yv), float(pt2[1])], track_stairs=ts_flag, allow_end_cliff_push=True)
         _er_w.funnel_string_pull_safe(
             portals_sub, p_s2, y_s, p_e2, y_e,
             is_chord_safe=_chord_walkable,
@@ -3087,7 +3162,7 @@ def ernav_dungeon_corridor(
             if cur_arc < nbase:
                 j = cur_arc - nwalk
                 pts_arc = mesh.ledge_anchors[j]
-                kind_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump"}.get(mesh.ledge_kind[j], str(mesh.ledge_kind[j]))
+                kind_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump", "spring": "spring", "spring_drop": "spring"}.get(mesh.ledge_kind[j], str(mesh.ledge_kind[j]))
                 segments = [kind_b]
                 name = f"baked:{j}"
                 metas = [None if kind_b == "walk" else {"id": f"ernav.{mesh.mid}.baked.{j}", "kind": kind_b, "source": name, "ruleId": "ernav.format2.corridor", "nonRule": False}]
@@ -6487,7 +6562,7 @@ def plan_with_ernav_stages(
         res["target"] = cp.tolist()
 
     # 13. Closed moving-passage stage & closed-door detour to operable side (before_closed_passage + before_locked_gate)
-    if not cont and not used_terminal:
+    if not cont and not used_terminal and not req_eff.get("_indoorProbe"):
         res = _try_ernav_before_closed_passage(req_eff, world, start_w, target_w, res, moving_rows, core_plan_fn)
         if res is not None and res.get("state") != "ready":
             return _stamp(res, authoritative=True)

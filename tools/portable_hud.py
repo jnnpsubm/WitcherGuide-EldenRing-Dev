@@ -273,12 +273,14 @@ def _apply_i18n_patches(hud):
         ('FontFamily=new FontFamily("Microsoft YaHei UI")', 'FontFamily=PortableI18n.Font'),
     ])
 
-    apply_patches(hud/"TrajectoryControls.cs", [
-        ('enabled?"角色实走记录：开":"角色实走记录：关"',
-         'enabled?PortableI18n.T("角色实走记录：开","Trace Recording: On"):PortableI18n.T("角色实走记录：关","Trace Recording: Off")'),
-        ('ToolTip="只开关角色实走轨迹采集（写入 field-traces）。不影响目标检测、自动推进、导航、反馈或 Probe。关闭后不再新增采样或导出；已有记录保留。开启后按原语义续记。"',
-         'ToolTip=PortableI18n.T("只开关角色实走轨迹采集（写入 field-traces）。不影响目标检测、自动推进、导航、反馈或 Probe。关闭后不再新增采样或导出；已有记录保留。开启后按原语义续记。","Toggles local trajectory trace capture only.")'),
-    ])
+    _tc_txt = (hud/"TrajectoryControls.cs").read_text(encoding="utf-8-sig")
+    if 'ToolTip="只开关角色实走轨迹采集（写入 field-traces）。' in _tc_txt:
+        apply_patches(hud/"TrajectoryControls.cs", [
+            ('enabled?"角色实走记录：开":"角色实走记录：关"',
+             'enabled?PortableI18n.T("角色实走记录：开","Trace Recording: On"):PortableI18n.T("角色实走记录：关","Trace Recording: Off")'),
+            ('ToolTip="只开关角色实走轨迹采集（写入 field-traces）。不影响目标检测、自动推进、导航、反馈或 Probe。关闭后不再新增采样或导出；已有记录保留。开启后按原语义续记。"',
+             'ToolTip=PortableI18n.T("只开关角色实走轨迹采集（写入 field-traces）。不影响目标检测、自动推进、导航、反馈或 Probe。关闭后不再新增采样或导出；已有记录保留。开启后按原语义续记。","Toggles local trajectory trace capture only.")'),
+        ])
 
     apply_patches(hud/"NearestGraceAdvice.cs", [
         ('if(choice==null)return "最近可达赐福：待核实";\n  if(choice.state==true)return choice.skippedInactiveName!=null?"最近已激活赐福："+choice.name+"（最近「"+choice.skippedInactiveName+"」未激活，已切换）":"最近已激活赐福："+choice.name+"（已激活）";\n  return choice.state==false?"最近可达赐福："+choice.name+"（尚未激活，附近暂无已激活赐福）":"最近可达赐福："+choice.name+"（激活状态未知，仅供参考）";',

@@ -163,7 +163,9 @@ sealed class OfflineNavigator:IDisposable {
      using var frame=JsonDocument.Parse(reply);
      var st=frame.RootElement.TryGetProperty("state",out var stEl)?stEl.GetString()??"":"";
      if(st=="planning")continue;
-     if(!frame.RootElement.TryGetProperty("id",out var idEl)||idEl.GetString()!=pfId){pipeBroken=true;preempted=true;break;}
+     var pfRespId=frame.RootElement.TryGetProperty("id",out var idEl)&&idEl.ValueKind==JsonValueKind.String?idEl.GetString():null;
+     if(ShouldDrainStaleFrame(pfRespId,pfId,st))continue;
+     if(pfRespId!=pfId){pipeBroken=true;preempted=true;break;}
      if(st is "prefetch_preempted" or "prefetch_timeout")preempted=true;
      break;
     }
@@ -250,8 +252,13 @@ sealed class OfflineNavigator:IDisposable {
       var remaining=TimeSpan.FromSeconds(180)-timer.Elapsed;if(remaining<=TimeSpan.Zero)throw new TimeoutException("Regional planner exceeded 180 seconds");
       reply=await process!.StandardOutput.ReadLineAsync().WaitAsync(remaining);if(reply==null)throw new IOException("Planner exited");
       using var frame=JsonDocument.Parse(reply);
+      var frameId=frame.RootElement.TryGetProperty("id",out var fidEl)&&fidEl.ValueKind==JsonValueKind.String?fidEl.GetString():null;
+      var frameState=frame.RootElement.TryGetProperty("state",out var fstEl)&&fstEl.ValueKind==JsonValueKind.String?fstEl.GetString()??"":"";
+      // R223 (Ticket 53682998): Drain stale frames from a previously superseded/cancelled request (e.g. same-dungeon teleport chest)
+      // instead of throwing InvalidDataException and killing the Python worker + its warm in-memory navmesh cache.
+      if(ShouldDrainStaleFrame(frameId,nextKey,frameState))continue;
       if(frame.RootElement.TryGetProperty("stage",out var sgEl)&&sgEl.ValueKind==JsonValueKind.String){lock(gate)planningStage=sgEl.GetString()??"";}
-      if(frame.RootElement.GetProperty("state").GetString()!="planning")break;
+      if(frameState!="planning")break;
       lock(gate){if(!disposed&&key==nextKey)File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state="planning",stage=planningStage,elapsedSeconds=timer.Elapsed.TotalSeconds}));}
      }
      using var doc=JsonDocument.Parse(reply);var r=doc.RootElement;
@@ -417,7 +424,10 @@ sealed class OfflineNavigator:IDisposable {
   var actDmgParsed=ParseReady(actDmgDoc.RootElement,"dmg_act",12);
   if(!actDmgParsed.HasDamageExpected||!actDmgParsed.actions[0].damageExpected||!(DamageExpectedBannerText(actDmgParsed,false)?.Contains("首部落差约13.6米")??false)||!(DamageExpectedBannerText(actDmgParsed,true)?.Contains("Fall damage")??false))throw new Exception("Action-level damageExpected warning failed");
   if(!ShouldShowDamageExpected(true,false,false,"ready")||!ShouldShowDamageExpected(true,false,false,"planning")||ShouldShowDamageExpected(false,false,false,"ready")||ShouldShowDamageExpected(true,true,false,"ready")||ShouldShowDamageExpected(true,false,true,"ready")||ShouldShowDamageExpected(true,false,false,"travel_handoff")||ShouldShowDamageExpected(true,false,false,"no_active_target"))throw new Exception("ShouldShowDamageExpected gate logic failed");
+  // R223 (Ticket 53682998): Drain stale frames from previously superseded/cancelled requests without killing the warm worker
+  if(!ShouldDrainStaleFrame("req-old","req-new","superseded")||!ShouldDrainStaleFrame("req-old","req-new","ready")||!ShouldDrainStaleFrame("req-old","req-new","planning")||!ShouldDrainStaleFrame(null,"req-new","superseded")||ShouldDrainStaleFrame("req-new","req-new","ready")||ShouldDrainStaleFrame("req-new","req-new","planning")||ShouldDrainStaleFrame(null,"req-new","ready"))throw new Exception("ShouldDrainStaleFrame contract failed");
  }
+ internal static bool ShouldDrainStaleFrame(string? frameId,string expectedId,string frameState)=>(!string.IsNullOrEmpty(frameId)&&frameId!=expectedId)||(string.IsNullOrEmpty(frameId)&&frameState=="superseded");
  public void Dispose(){disposed=true;try{process?.Kill(entireProcessTree:true);}catch{}process?.Dispose();}
 }
 

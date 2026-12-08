@@ -180,7 +180,9 @@ sealed class FeedbackStore {
    var (playthrough,clearCount)=ExtractPlaythrough(draft.openedSnapshot,submittedSnapshot);
    var entry=new FeedbackEntry(id,now,kind,description,"待处理",draft.openedGoal,directory,categoryId:resolved.category?.id,categoryLabel:resolved.category?.label,categorySource:resolved.category==null?null:"user",priority:normalizedPriority,playthrough:playthrough,clearCount:clearCount);
    // Publishing the manifest last makes incomplete bundles invisible to the list.
-   var temporary=Path.Combine(directory,"report.json.tmp");File.WriteAllText(temporary,JsonSerializer.Serialize(entry,Json),new UTF8Encoding(false));File.Move(temporary,Path.Combine(directory,"report.json"));return entry;
+   var temporary=Path.Combine(directory,"report.json.tmp");File.WriteAllText(temporary,JsonSerializer.Serialize(entry,Json),new UTF8Encoding(false));File.Move(temporary,Path.Combine(directory,"report.json"));
+   try{TrajectoryBuffer.FlushAsync(diagnosticRoot,"feedback:"+id);}catch{}
+   return entry;
   }catch{
    // Preserve partial diagnostics for recovery; never claim submission succeeded.
    throw;

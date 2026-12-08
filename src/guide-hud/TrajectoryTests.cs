@@ -153,7 +153,173 @@ static class TrajectoryTests {
     var ctxCount=Rows(dedupDir).Count(r=>r.TryGetProperty("type",out var tp)&&tp.GetString()=="context");
     if(ctxCount!=2)throw new Exception("context dedup failed: expected 2 context rows, got "+ctxCount);
    }finally{try{Directory.Delete(dedupDir,true);}catch{} TrajectoryBuffer.Reset();}
+   // Part 2 unit tests: 3-mode persistence & backward compatibility, stationary suppression, verify_only gating + HP-drop ring flush
+   var modeRoot=Path.Combine(Path.GetTempPath(),"traj-3mode-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(modeRoot);
+   try{
+    if(TrajectorySettings.Load(modeRoot).EffectiveMode!=TrajectorySettings.ModeOff)throw new Exception("missing settings mode must be off");
+    File.WriteAllText(TrajectorySettings.PathFor(modeRoot),"{\"enabled\":true}");
+    var legacyOn=TrajectorySettings.Load(modeRoot);
+    if(!legacyOn.enabled||legacyOn.EffectiveMode!=TrajectorySettings.ModeFull)throw new Exception("legacy enabled=true must map to full mode");
+    File.WriteAllText(TrajectorySettings.PathFor(modeRoot),"{\"mode\":\"verify_only\"}");
+    var verifyOnlyCfg=TrajectorySettings.Load(modeRoot);
+    if(!verifyOnlyCfg.enabled||!verifyOnlyCfg.IsVerifyOnly||verifyOnlyCfg.EffectiveMode!=TrajectorySettings.ModeVerifyOnly)throw new Exception("mode=verify_only must sync enabled=true");
+    File.Delete(TrajectorySettings.PathFor(modeRoot));
+    if(Hud.CycleTrajectoryMode(modeRoot)!=TrajectorySettings.ModeVerifyOnly)throw new Exception("cycle 1 must be verify_only");
+    if(!TrajectorySettings.Load(modeRoot).IsVerifyOnly||!TrajectorySettings.Load(modeRoot).enabled)throw new Exception("cycle 1 persist failed");
+    if(Hud.CycleTrajectoryMode(modeRoot)!=TrajectorySettings.ModeFull)throw new Exception("cycle 2 must be full");
+    if(!TrajectorySettings.Load(modeRoot).IsFull||!TrajectorySettings.Load(modeRoot).enabled)throw new Exception("cycle 2 persist failed");
+    if(Hud.CycleTrajectoryMode(modeRoot)!=TrajectorySettings.ModeOff)throw new Exception("cycle 3 must be off");
+    if(TrajectorySettings.Load(modeRoot).enabled||TrajectorySettings.Load(modeRoot).EffectiveMode!=TrajectorySettings.ModeOff)throw new Exception("cycle 3 persist failed");
+    if(!Hud.TrajectoryModeLabel("off").Contains("关闭")||!Hud.TrajectoryModeLabel("verify_only").Contains("按需验收")||!Hud.TrajectoryModeLabel("full").Contains("全量录制"))throw new Exception("3-mode zh labels mismatch");
+    var prevLang=WorldMarkerBridge.IsEnglishUi();
+    var prevSelfTest=UiI18n.InSelfTest;
+    try{
+     UiI18n.InSelfTest=false;
+     WorldMarkerBridge.SetEnglishUi(true);
+     if(!Hud.TrajectoryModeLabel("off").Contains("Off")||!Hud.TrajectoryModeLabel("verify_only").Contains("Verify Only")||!Hud.TrajectoryModeLabel("full").Contains("Full"))throw new Exception("3-mode en labels mismatch");
+    }finally{WorldMarkerBridge.SetEnglishUi(prevLang);UiI18n.InSelfTest=prevSelfTest;}
+    // Stationary suppression unit checks
+    var tStat=DateTimeOffset.UtcNow;
+    var sBase=new TrajectoryMemory.Sample(tStat,"sess-s",1,"m10_00_00_00",new[]{10f,5f,20f},1000,1000,false,true,new{},false);
+    var sStill=new TrajectoryMemory.Sample(tStat.AddMilliseconds(400),"sess-s",1,"m10_00_00_00",new[]{10.05f,5.02f,20.04f},1000,1000,false,true,new{},false);
+    var sHeartbeat=new TrajectoryMemory.Sample(tStat.AddSeconds(2.1),"sess-s",1,"m10_00_00_00",new[]{10.05f,5.02f,20.04f},1000,1000,false,true,new{},false);
+    var sMoved=new TrajectoryMemory.Sample(tStat.AddMilliseconds(400),"sess-s",1,"m10_00_00_00",new[]{10.25f,5.02f,20.04f},1000,1000,false,true,new{},false);
+    var sHpDrop=new TrajectoryMemory.Sample(tStat.AddMilliseconds(400),"sess-s",1,"m10_00_00_00",new[]{10.02f,5.0f,20.0f},800,1000,false,true,new{},false);
+    var sAir=new TrajectoryMemory.Sample(tStat.AddMilliseconds(400),"sess-s",1,"m10_00_00_00",new[]{10.02f,5.0f,20.0f},1000,1000,false,false,new{},false);
+    if(!TrajectoryRecorder.IsStationarySuppressed(sBase,sStill,"g1","g1","h1","h1",false))throw new Exception("stationary sample <0.15m <2s must be suppressed");
+    if(TrajectoryRecorder.IsStationarySuppressed(sBase,sHeartbeat,"g1","g1","h1","h1",false))throw new Exception("2.0s stationary heartbeat must NOT be suppressed");
+    if(TrajectoryRecorder.IsStationarySuppressed(sBase,sMoved,"g1","g1","h1","h1",false))throw new Exception("horizontal move >=0.15m must NOT be suppressed");
+    if(TrajectoryRecorder.IsStationarySuppressed(sBase,sHpDrop,"g1","g1","h1","h1",false))throw new Exception("HP change must NOT be suppressed");
+    if(TrajectoryRecorder.IsStationarySuppressed(sBase,sAir,"g1","g1","h1","h1",false))throw new Exception("grounded change must NOT be suppressed");
+    // End-to-end stationary suppression in full mode
+    var statDir=Path.Combine(modeRoot,"stationary");Directory.CreateDirectory(statDir);
+    File.WriteAllText(TrajectorySettings.PathFor(statDir),"{\"enabled\":true,\"mode\":\"full\"}");
+    var statSrc=new StationaryFakeSource();
+    using(var recorder=new TrajectoryRecorder(statDir,JsonSerializer.SerializeToElement(new{}),TrajectorySettings.Load(statDir),()=>statSrc)){
+     Thread.Sleep(1100);
+     recorder.Dispose();TrajectoryRecorder.DrainAll(1500);
+     if(recorder.SuppressedSamples==0)throw new Exception("stationary suppression did not suppress idle samples");
+     var writtenSamples=Rows(statDir).Count(r=>r.TryGetProperty("reason",out var rr)&&rr.GetString()=="continuous");
+     if(writtenSamples>=statSrc.count)throw new Exception($"stationary suppression wrote too many rows: {writtenSamples} vs {statSrc.count}");
+    }
+    // Verify-only continuous-stream gating: verified step -> ZERO trajectory-*.jsonl writes; HP drop -> flushes ring to trace-*.jsonl!
+    var voDir=Path.Combine(modeRoot,"verify-only");Directory.CreateDirectory(voDir);
+    File.WriteAllText(TrajectorySettings.PathFor(voDir),"{\"mode\":\"verify_only\"}");
+    File.WriteAllText(Path.Combine(voDir,"verified-steps.json"),"{\"verifiedSteps\":[\"step.verified.1\"],\"pendingVerifySteps\":[\"step.pending.2\"]}");
+    TrajectoryRecorder.InvalidateVerifiedCache(voDir);
+    TrajectoryBuffer.Reset();
+    var voSrc=new VerifyOnlyFakeSource{dropHpAtTick=4};
+    using(var recorder=new TrajectoryRecorder(voDir,JsonSerializer.SerializeToElement(new{}),TrajectorySettings.Load(voDir),()=>voSrc)){
+     var tNow=DateTimeOffset.UtcNow;
+     recorder.Publish(JsonSerializer.SerializeToElement(new{at=tNow,saveSlot=3,map="m14_00_00_00",position=new{x=0f,y=10f,z=0f}}),"step.verified.1");
+     var deadline=Environment.TickCount64+4500;
+     while(Environment.TickCount64<deadline&&!(Directory.Exists(TrajectoryBuffer.Directory(voDir))&&Directory.GetFiles(TrajectoryBuffer.Directory(voDir),"trace-*hp_drop*.jsonl").Length>0)){
+      recorder.Publish(JsonSerializer.SerializeToElement(new{at=DateTimeOffset.UtcNow,saveSlot=3,map="m14_00_00_00",position=new{x=0f,y=10f,z=0f}}),"step.verified.1");
+      Thread.Sleep(100);
+     }
+     recorder.Dispose();TrajectoryRecorder.DrainAll(1500);
+    }
+    var voTrajFiles=Directory.Exists(TrajectoryBuffer.Directory(voDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voDir),"trajectory-*.jsonl"):Array.Empty<string>();
+    var voHpFiles=Directory.Exists(TrajectoryBuffer.Directory(voDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voDir),"trace-*hp_drop*.jsonl"):Array.Empty<string>();
+    if(voTrajFiles.Length!=0)throw new Exception("verify_only wrote continuous trajectory file on already-verified step");
+    if(voHpFiles.Length==0)throw new Exception("verify_only failed to flush 30s ring buffer on >=15% HP drop");
+    // Verify-only on unverified/pending step -> MUST stream continuous trajectory-*.jsonl!
+    var voPendingDir=Path.Combine(modeRoot,"verify-only-pending");Directory.CreateDirectory(voPendingDir);
+    File.WriteAllText(TrajectorySettings.PathFor(voPendingDir),"{\"mode\":\"verify_only\"}");
+    File.WriteAllText(Path.Combine(voPendingDir,"verified-steps.json"),"{\"verifiedSteps\":[\"step.verified.1\"],\"pendingVerifySteps\":[\"step.pending.2\"]}");
+    TrajectoryRecorder.InvalidateVerifiedCache(voPendingDir);
+    TrajectoryBuffer.Reset();
+    var voPendingSrc=new FakeSource();
+    using(var recorder=new TrajectoryRecorder(voPendingDir,JsonSerializer.SerializeToElement(new{}),TrajectorySettings.Load(voPendingDir),()=>voPendingSrc)){
+     recorder.Publish(JsonSerializer.SerializeToElement(new{at=DateTimeOffset.UtcNow,saveSlot=3,map="m14_00_00_00",position=new{x=0f,y=10f,z=0f}}),"step.pending.2");
+     Thread.Sleep(500);
+     recorder.Dispose();TrajectoryRecorder.DrainAll(1500);
+    }
+    var pendingTraj=Directory.Exists(TrajectoryBuffer.Directory(voPendingDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voPendingDir),"trajectory-*.jsonl"):Array.Empty<string>();
+    if(pendingTraj.Length==0)throw new Exception("verify_only did not stream continuous trajectory on pending/unverified step");
+    // Verify-only fatal one-shot fall (HP 1000->0, boundary=death_or_respawn) on verified step MUST flush 30s ring buffer with ZERO trajectory-*.jsonl!
+    var voDeathDir=Path.Combine(modeRoot,"verify-only-death");Directory.CreateDirectory(voDeathDir);
+    File.WriteAllText(TrajectorySettings.PathFor(voDeathDir),"{\"mode\":\"verify_only\"}");
+    File.WriteAllText(Path.Combine(voDeathDir,"verified-steps.json"),"{\"verifiedSteps\":[\"step.verified.1\"]}");
+    TrajectoryRecorder.InvalidateVerifiedCache(voDeathDir);
+    TrajectoryBuffer.Reset();
+    var voDeathSrc=new VerifyOnlyFakeSource{dropHpAtTick=4,dropToHp=0};
+    using(var recorder=new TrajectoryRecorder(voDeathDir,JsonSerializer.SerializeToElement(new{}),TrajectorySettings.Load(voDeathDir),()=>voDeathSrc)){
+     var deadline=Environment.TickCount64+3500;
+     while(Environment.TickCount64<deadline&&!(Directory.Exists(TrajectoryBuffer.Directory(voDeathDir))&&Directory.GetFiles(TrajectoryBuffer.Directory(voDeathDir),"trace-*hp_drop*.jsonl").Length>0)){
+      recorder.Publish(JsonSerializer.SerializeToElement(new{at=DateTimeOffset.UtcNow,saveSlot=3,map="m14_00_00_00",position=new{x=0f,y=10f,z=0f}}),"step.verified.1");
+      Thread.Sleep(80);
+     }
+     recorder.Dispose();TrajectoryRecorder.DrainAll(1500);
+    }
+    var voDeathTraj=Directory.Exists(TrajectoryBuffer.Directory(voDeathDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voDeathDir),"trajectory-*.jsonl"):Array.Empty<string>();
+    var voDeathFiles=Directory.Exists(TrajectoryBuffer.Directory(voDeathDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voDeathDir),"trace-*hp_drop*.jsonl"):Array.Empty<string>();
+    if(voDeathTraj.Length!=0)throw new Exception("verify_only wrote continuous trajectory file on fatal-fall verified step");
+    if(voDeathFiles.Length==0)throw new Exception("verify_only lost 30s ring buffer on fatal one-shot fall (HP->0)");
+    var deathRows=File.ReadLines(voDeathFiles[0]).Select(l=>JsonDocument.Parse(l).RootElement.Clone()).ToArray();
+    if(deathRows.Length<2||!deathRows.Any(r=>r.GetProperty("hp").GetInt32()==0)||!deathRows.Any(r=>r.GetProperty("hp").GetInt32()==1000))throw new Exception("verify_only fatal fall dump missing pre-fall or hp=0 landing rows");
+    // Verify-only pending HP drop interrupted by map_change BEFORE 3s delay MUST STILL flush (never wiped by BreakContinuity)!
+    var voMapDir=Path.Combine(modeRoot,"verify-only-mapchange");Directory.CreateDirectory(voMapDir);
+    File.WriteAllText(TrajectorySettings.PathFor(voMapDir),"{\"mode\":\"verify_only\"}");
+    File.WriteAllText(Path.Combine(voMapDir,"verified-steps.json"),"{\"verifiedSteps\":[\"step.verified.1\"]}");
+    TrajectoryRecorder.InvalidateVerifiedCache(voMapDir);
+    TrajectoryBuffer.Reset();
+    var voMapSrc=new VerifyOnlyFakeSource{dropHpAtTick=3,dropToHp=700,switchMapAtTick=5};
+    using(var recorder=new TrajectoryRecorder(voMapDir,JsonSerializer.SerializeToElement(new{}),TrajectorySettings.Load(voMapDir),()=>voMapSrc)){
+     var deadline=Environment.TickCount64+3000;
+     while(Environment.TickCount64<deadline&&!(Directory.Exists(TrajectoryBuffer.Directory(voMapDir))&&Directory.GetFiles(TrajectoryBuffer.Directory(voMapDir),"trace-*hp_drop*.jsonl").Length>0)){
+      recorder.Publish(JsonSerializer.SerializeToElement(new{at=DateTimeOffset.UtcNow,saveSlot=3,map="m14_00_00_00",position=new{x=0f,y=10f,z=0f}}),"step.verified.1");
+      Thread.Sleep(80);
+     }
+     recorder.Dispose();TrajectoryRecorder.DrainAll(1500);
+    }
+    var voMapTraj=Directory.Exists(TrajectoryBuffer.Directory(voMapDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voMapDir),"trajectory-*.jsonl"):Array.Empty<string>();
+    var voMapFiles=Directory.Exists(TrajectoryBuffer.Directory(voMapDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voMapDir),"trace-*hp_drop*.jsonl"):Array.Empty<string>();
+    if(voMapTraj.Length!=0)throw new Exception("verify_only wrote continuous trajectory on map-change verified step");
+    if(voMapFiles.Length==0)throw new Exception("verify_only lost pending HP-drop ring buffer on subsequent map_change");
+    // Verify-only manual feedback export MUST flush 30s ring buffer to field-traces/ with ZERO trajectory-*.jsonl!
+    var voFbDir=Path.Combine(modeRoot,"verify-only-feedback");Directory.CreateDirectory(voFbDir);
+    File.WriteAllText(TrajectorySettings.PathFor(voFbDir),"{\"mode\":\"verify_only\"}");
+    TrajectoryBuffer.Reset();
+    var tFb=DateTimeOffset.UtcNow;
+    TrajectoryBuffer.BeginSession("fb-sess",1);
+    for(int i=0;i<5;i++)TrajectoryBuffer.Add(tFb.AddSeconds(i*0.2),"m14_00_00_00",i,10,0,1000,1000,voFbDir,"current_block_position",false,true,null,0,1,3.5,allowDiskFlush:false,allowHpDropFlush:true,hpDropWindowSeconds:30);
+    var fbStore=new FeedbackStore(Path.Combine(voFbDir,"feedback"));
+    var fbSnap=JsonSerializer.SerializeToElement(new{at=tFb,map="m14_00_00_00",saveSlot=1,position=new{x=1f,y=10f,z=0f}});
+    var fbDraft=new FeedbackDraft(tFb,fbSnap,"step.verified.1",null,System.Threading.Tasks.Task.FromResult(new FeedbackCapture(null,"fixture")));
+    fbStore.Save("问题","测试反馈触发30s环形缓冲导出",fbDraft,fbSnap,"step.verified.1",voFbDir).GetAwaiter().GetResult();
+    var fbDeadline=Environment.TickCount64+2500;
+    while(Environment.TickCount64<fbDeadline&&!(Directory.Exists(TrajectoryBuffer.Directory(voFbDir))&&Directory.GetFiles(TrajectoryBuffer.Directory(voFbDir),"trace-*feedback*.jsonl").Length>0))Thread.Sleep(50);
+    var voFbFiles=Directory.Exists(TrajectoryBuffer.Directory(voFbDir))?Directory.GetFiles(TrajectoryBuffer.Directory(voFbDir),"trace-*feedback*.jsonl"):Array.Empty<string>();
+    if(voFbFiles.Length==0)throw new Exception("verify_only manual feedback export did not flush 30s ring buffer");
+    // Production verified-steps.json sanity: must exist in Hud.Root/data/guides and gate verified vs pending steps cleanly!
+    var prodVsPath=Path.Combine(Hud.Root,"data/guides/verified-steps.json");
+    if(!File.Exists(prodVsPath))throw new Exception("Production data/guides/verified-steps.json missing: verify_only would degenerate to full mode");
+    using(var vsDoc=JsonDocument.Parse(File.ReadAllText(prodVsPath))){
+     var vArr=vsDoc.RootElement.GetProperty("verifiedSteps").EnumerateArray().Select(e=>e.GetString()).Where(s=>!string.IsNullOrWhiteSpace(s)).ToArray();
+     var pArr=vsDoc.RootElement.GetProperty("pendingVerifySteps").EnumerateArray().Select(e=>e.GetString()).Where(s=>!string.IsNullOrWhiteSpace(s)).ToArray();
+     if(vArr.Length==0||pArr.Length==0)throw new Exception($"Production verified-steps.json must have non-empty verified ({vArr.Length}) and pending ({pArr.Length}) sets");
+     TrajectoryRecorder.InvalidateVerifiedCache(Hud.Root);
+     if(TrajectoryRecorder.NeedsContinuousVerification(Hud.Root,vArr[0],null,null))throw new Exception("Production verified step was NOT gated off in verify_only mode: "+vArr[0]);
+     if(!TrajectoryRecorder.NeedsContinuousVerification(Hud.Root,pArr[0],null,null))throw new Exception("Production pending step was NOT enabled for continuous stream in verify_only mode: "+pArr[0]);
+    }
+   }finally{try{Directory.Delete(modeRoot,true);}catch{} TrajectoryBuffer.Reset();}
   }finally{try{Directory.Delete(migrate,true);}catch{} TrajectoryBuffer.Reset();}
-  Console.WriteLine("Trajectory ring, memory identity, unknown semantics, ladder, death, budgets, map-frame, default-off, migration and flush-gate tests passed");
+  Console.WriteLine("Trajectory ring, memory identity, unknown semantics, ladder, death, budgets, map-frame, default-off, migration, flush-gate, 3-mode, stationary-suppression and verify-only tests passed");
+ }
+ sealed class StationaryFakeSource : ITrajectorySource {
+  public long Reads{get;private set;}public long ReadBytes=>Reads*8;public int count;
+  public TrajectoryMemory.Sample ReadSample(){Reads+=16;count++;return new(DateTimeOffset.UtcNow,"fixture-still",3,"m14_00_00_00",new[]{10.0f,10.0f,0.0f},1000,1000,false,true,new{action=new{state="unknown"}},false);}
+  public void Dispose(){}
+ }
+ sealed class VerifyOnlyFakeSource : ITrajectorySource {
+  public long Reads{get;private set;}public long ReadBytes=>Reads*8;public int count;public int dropHpAtTick=4;public int dropToHp=700;public int switchMapAtTick=-1;
+  public TrajectoryMemory.Sample ReadSample(){
+   Reads+=16;count++;
+   var hp=count>=dropHpAtTick?dropToHp:1000;
+   var map=switchMapAtTick>0&&count>=switchMapAtTick?"m15_00_00_00":"m14_00_00_00";
+   return new(DateTimeOffset.UtcNow,"fixture-vo",3,map,new[]{count*0.3f,10.0f,0.0f},hp,1000,false,true,new{action=new{state="unknown"}},false);
+  }
+  public void Dispose(){}
  }
 }

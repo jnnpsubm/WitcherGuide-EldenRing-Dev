@@ -2965,7 +2965,7 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
                         if (sec_u, yb_u) not in bk_u or d_u < bk_u[(sec_u, yb_u)][0]:
                             bk_u[(sec_u, yb_u)] = (d_u, pi_int, t_pt_w)
                     for _, pi_int, t_pt_w in bk_u.values():
-                        dw_a.append(base_pi); dw_b.append(pi_int); dw_anc.append([b_pt_w, t_pt_w]); dw_drop.append(0.0); dw_kinds.append("jump_up")
+                        dw_a.append(base_pi); dw_b.append(pi_int); dw_anc.append([b_pt_w, t_pt_w]); dw_drop.append(0.0); dw_kinds.append("spring")
                 elif skind_d in ("MountJumpFall", "LockedMountJumpFall"):
                     sht_d = float(sh_d.get("Height") or 60.0)
                     cands_f = np.flatnonzero((dh_d <= max(srad_d + 24.0, 34.0)) & (block.cy >= b_pt_w[1] + 10.0) & (block.cy <= b_pt_w[1] + max(sht_d + 28.0, 95.0)) & (block.region_cells >= 8))
@@ -2979,7 +2979,7 @@ def _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd):
                         if (sec_f, yb_f) not in bk_f or d_f < bk_f[(sec_f, yb_f)][0]:
                             bk_f[(sec_f, yb_f)] = (d_f, pi_int, f_pt_w)
                     for _, pi_int, f_pt_w in bk_f.values():
-                        dw_a.append(pi_int); dw_b.append(base_pi); dw_anc.append([f_pt_w, b_pt_w]); dw_drop.append(0.0); dw_kinds.append("walk")
+                        dw_a.append(pi_int); dw_b.append(base_pi); dw_anc.append([f_pt_w, b_pt_w]); dw_drop.append(0.0); dw_kinds.append("spring_drop")
         except Exception:
             pass
     l_a = np.concatenate((a[valid], np.asarray(dw_a, dtype=np.int32))) if dw_a else a[valid]
@@ -4956,10 +4956,10 @@ def _get_ow_block(bid, st):
                                 no_ride[cand_nr] = True
             except Exception:
                 pass
+    blk, no_ride = _subdivide_ow_block(blk, no_ride)
     tf_zone_mask = _torrent_zone_forbid_mask(blk.cx, blk.cy, blk.cz)
     if np.any(tf_zone_mask):
         no_ride = np.asarray(no_ride, dtype=bool) | tf_zone_mask
-    blk, no_ride = _subdivide_ow_block(blk, no_ride)
     cache[bid] = (blk, no_ride)
     while len(cache) > _MAX_CACHED_OW_BLOCKS:
         cache.popitem(last=False)
@@ -5201,6 +5201,35 @@ def _subdivide_ow_block(blk, no_ride, max_side: float = _OW_SUBDIV_MAX_SIDE):
     blk.B["adjacency"] = new_adj
     blk.B["_subdivided_max_side"] = float(max_side)
     blk.B["_sub_map"] = (sub_start, nx, nz, orig_rx0, orig_rz0, dx_orig, dz_orig, orig_n)
+    if not blk.B.get("_ow_sub_wrapped"):
+        if hasattr(blk, "__dict__"):
+            if hasattr(blk, "resolve_many"):
+                _orig_ow_rm = blk.resolve_many
+
+                def _wrapped_ow_rm(pts, *args, _orig=_orig_ow_rm, _b=blk, _on=orig_n, **kwargs):
+                    pa = np.asarray(pts, dtype=np.float64)
+                    r = _orig(pa, *args, **kwargs)
+                    if len(r) == 0:
+                        return r
+                    r_i = np.asarray(r, dtype=np.int64)
+                    out_r = r_i.copy()
+                    vm = (r_i >= 0) & (r_i < _on)
+                    if np.any(vm):
+                        out_r[vm] = _map_ow_poly_ids(_b, r_i[vm], pa[vm, 0], pa[vm, 2])
+                    return out_r
+
+                blk.resolve_many = _wrapped_ow_rm
+            if hasattr(blk, "poly_at"):
+                _orig_ow_pa = blk.poly_at
+
+                def _wrapped_ow_pa(x, y, z, _orig=_orig_ow_pa, _b=blk, _on=orig_n):
+                    p0 = int(_orig(x, y, z))
+                    if p0 < 0 or p0 >= _on:
+                        return p0
+                    return int(_map_ow_poly_ids(_b, np.array([p0], dtype=np.int32), np.array([float(x)]), np.array([float(z)]))[0])
+
+                blk.poly_at = _wrapped_ow_pa
+        blk.B["_ow_sub_wrapped"] = True
     new_no_ride = np.asarray(no_ride, dtype=bool)[parent_of]
     return blk, new_no_ride
 
@@ -5265,6 +5294,64 @@ def _ow_points_have_floor(blk, sx, sy, sz, tol=0.85):
             break
         ir = np.flatnonzero(rem)
         hit[ir] = np.abs(cf[k0[ir] + step] - sy[idx[ir]]) <= tol
+    ok[idx] = hit
+    return ok
+
+
+def _ow_points_have_walkable_poly(blk, sx, sy, sz, tol=0.95):
+    """Vectorized check: True iff (sx, sy, sz) hits a walkable voxel cell (poly >= 0) within +-tol.
+    Works on both full ernav.blocks.Block (cells_poly) and CompactOwBlock (cells_floor + poly rects)."""
+    n = len(sx)
+    if n == 0 or blk.bw <= 0 or blk.bh <= 0:
+        return np.ones(n, dtype=bool)
+    cf = blk.cells_floor if hasattr(blk, "cells_floor") else blk.cells["floor"]
+    cp = blk.cells_poly if hasattr(blk, "cells_poly") else (blk.cells["poly"] if hasattr(blk, "cells") else None)
+    cx_i = np.floor((sx - blk.ox) / blk.cs).astype(np.int32)
+    cz_i = np.floor((sz - blk.oz) / blk.cs).astype(np.int32)
+    inb = (cx_i >= 0) & (cx_i < blk.bw) & (cz_i >= 0) & (cz_i < blk.bh)
+    ok = ~inb
+    idx = np.flatnonzero(inb)
+    if not len(idx):
+        return ok
+    c = cz_i[idx] * blk.bw + cx_i[idx]
+    k0 = blk.first[c]
+    cnt = blk.first[c + 1] - k0
+    max_layers = int(cnt.max()) if len(cnt) else 0
+    hit = np.zeros(len(idx), dtype=bool)
+    for step in range(max_layers):
+        rem = (cnt > step) & (~hit)
+        if not np.any(rem):
+            break
+        ir = np.flatnonzero(rem)
+        k_s = k0[ir] + step
+        if cp is not None:
+            hit[ir] = (cp[k_s] >= 0) & (np.abs(cf[k_s] - sy[idx[ir]]) <= tol)
+        else:
+            hit[ir] = np.abs(cf[k_s] - sy[idx[ir]]) <= tol
+    if cp is None and np.any(hit) and blk.n > 0:
+        # On CompactOwBlock (no cells_poly), also require (sx, sy, sz) to fall inside a walkable polygon rect
+        hi_loc = np.flatnonzero(hit)
+        hi_g = idx[hi_loc]
+        px_h, py_h, pz_h = sx[hi_g], sy[hi_g], sz[hi_g]
+        order = np.argsort(blk.rx0)
+        s_rx0 = blk.rx0[order]
+        s_rx1 = blk.rx1[order]
+        s_rz0 = blk.rz0[order]
+        s_rz1 = blk.rz1[order]
+        s_cy = blk.cy[order]
+        max_w = float(np.max(s_rx1 - s_rx0)) + 0.10
+        lo = np.searchsorted(s_rx0, px_h - max_w, side="left")
+        hi = np.searchsorted(s_rx0, px_h + 0.05, side="right")
+        rect_ok = np.zeros(len(hi_loc), dtype=bool)
+        for j in range(len(hi_loc)):
+            lj, hj = int(lo[j]), int(hi[j])
+            if lj >= hj:
+                continue
+            xj, yj, zj = float(px_h[j]), float(py_h[j]), float(pz_h[j])
+            m_j = (s_rx1[lj:hj] >= xj - 0.05) & (s_rz0[lj:hj] <= zj + 0.05) & (s_rz1[lj:hj] >= zj - 0.05) & (np.abs(s_cy[lj:hj] - yj) <= tol)
+            if np.any(m_j):
+                rect_ok[j] = True
+        hit[hi_loc[~rect_ok]] = False
     ok[idx] = hit
     return ok
 
@@ -6175,6 +6262,28 @@ def plan_ernav_overworld(
                 cz[r_slice] = rev_patches["cz"]
                 rect[r_slice] = rev_patches["rect"]
                 rev_valid = np.ones(N_rev, dtype=bool)
+                # R223: On rebaked ernav-block-3 tiles (which include full 0.25m solid asset collision),
+                # mask out stale non-phase reviewed-surface cells that sit inside solid rocks/trees (no walkable poly).
+                _rp_static = ~rev_patches["is_phase"]
+                if np.any(_rp_static):
+                    _rx_s, _ry_s, _rz_s = rev_patches["cx"], rev_patches["cy"], rev_patches["cz"]
+                    for _blk_r, _ in loaded:
+                        if not _is_block3(_blk_r) or _blk_r.n == 0:
+                            continue
+                        _in_b3 = (
+                            _rp_static
+                            & (_rx_s >= _blk_r.ox) & (_rx_s < _blk_r.ox + 256.0)
+                            & (_rz_s >= _blk_r.oz) & (_rz_s < _blk_r.oz + 256.0)
+                        )
+                        _ib_idx = np.flatnonzero(_in_b3)
+                        if len(_ib_idx):
+                            _wk_b3 = _ow_points_have_walkable_poly(
+                                _blk_r, _rx_s[_ib_idx], _ry_s[_ib_idx], _rz_s[_ib_idx], tol=0.95
+                            )
+                            if not np.all(_wk_b3):
+                                rev_valid[_ib_idx[~_wk_b3]] = False
+                if not np.all(rev_valid):
+                    rect[r_slice][~rev_valid] = np.nan
                 allowed_poly[r_slice] = rev_valid
                 gate_ok[r_slice] = rev_valid
                 if phase_shadow_cells and N_poly > 0:
@@ -6186,6 +6295,9 @@ def plan_ernav_overworld(
                             gate_ok[:N_poly][hit_sh] = False
                 ru_int = rev_patches["adj_u"].astype(np.int64) + N_poly
                 rv_int = rev_patches["adj_v"].astype(np.int64) + N_poly
+                if len(ru_int) and not np.all(rev_valid):
+                    _keep_rv = rev_valid[ru_int - N_poly] & rev_valid[rv_int - N_poly]
+                    ru_int, rv_int = ru_int[_keep_rv], rv_int[_keep_rv]
                 if len(ru_int):
                     if near_ow_doors:
                         keep_ra = np.ones(len(ru_int), dtype=bool)
@@ -6237,6 +6349,14 @@ def plan_ernav_overworld(
                     def _emit_stitch_arrays(rn_arr: np.ndarray, tn_arr: np.ndarray, dw_arr: np.ndarray) -> None:
                         if not len(rn_arr):
                             return
+                        if not np.all(rev_valid):
+                            _ok_st = rev_valid[rn_arr - N_poly].copy()
+                            _tn_rev = tn_arr >= N_poly
+                            if np.any(_tn_rev):
+                                _ok_st[_tn_rev] &= rev_valid[tn_arr[_tn_rev] - N_poly]
+                            rn_arr, tn_arr, dw_arr = rn_arr[_ok_st], tn_arr[_ok_st], dw_arr[_ok_st]
+                            if not len(rn_arr):
+                                return
                         if rp_doors:
                             keep_st = np.ones(len(rn_arr), dtype=bool)
                             mx_a = 0.5 * (cx[rn_arr] + cx[tn_arr])
@@ -7266,14 +7386,34 @@ def plan_ernav_overworld(
                         keep_s &= ~(mb_s & (no_ride[fn_s] | no_ride[tn_s]))
                         if no_torrent:
                             keep_s &= ~mb_s
+                        else:
+                            mb_rows = np.flatnonzero(keep_s & mb_s)
+                            if len(mb_rows):
+                                mb_idx = np.flatnonzero(m_s)[mb_rows]
+                                bad_ep = _torrent_zone_forbid_mask(sh["ax"][mb_idx], sh["ay"][mb_idx], sh["az"][mb_idx]) | _torrent_zone_forbid_mask(sh["bx"][mb_idx], sh["by"][mb_idx], sh["bz"][mb_idx])
+                                if np.any(bad_ep):
+                                    keep_s[mb_rows[bad_ep]] = False
                     if mounted_from_codes:
                         mf_s = mf_ty_mask[ty_s]
                         keep_s &= ~(mf_s & no_ride[fn_s])
                         if no_torrent:
                             keep_s &= ~mf_s
+                        else:
+                            mf_rows = np.flatnonzero(keep_s & mf_s)
+                            if len(mf_rows):
+                                mf_idx = np.flatnonzero(m_s)[mf_rows]
+                                bad_ep_f = _torrent_zone_forbid_mask(sh["ax"][mf_idx], sh["ay"][mf_idx], sh["az"][mf_idx])
+                                if np.any(bad_ep_f):
+                                    keep_s[mf_rows[bad_ep_f]] = False
                     if no_ride_upward_codes:
                         nru_s = nru_ty_mask[ty_s]
                         keep_s &= ~(nru_s & (sh["dz"][m_s] > 1.65) & (no_ride[fn_s] | no_ride[tn_s]))
+                        nru_rows = np.flatnonzero(keep_s & nru_s & (sh["dz"][m_s] > 1.65))
+                        if len(nru_rows):
+                            nru_idx = np.flatnonzero(m_s)[nru_rows]
+                            bad_nru = _torrent_zone_forbid_mask(sh["ax"][nru_idx], sh["ay"][nru_idx], sh["az"][nru_idx]) | _torrent_zone_forbid_mask(sh["bx"][nru_idx], sh["by"][nru_idx], sh["bz"][nru_idx])
+                            if np.any(bad_nru):
+                                keep_s[nru_rows[bad_nru]] = False
                     if has_max_drop and non_walk_non_spring_codes:
                         dr_s = dr_ty_mask[ty_s]
                         keep_s &= ~(dr_s & (sh["dz"][m_s] < -float(max_drop)))
@@ -7386,9 +7526,28 @@ def plan_ernav_overworld(
                 keep &= ~(mounted_from & no_ride[fn])
                 if no_torrent:
                     keep &= ~(mounted_both | mounted_from)
+                else:
+                    mb_rows_l = np.flatnonzero(keep & mounted_both)
+                    if len(mb_rows_l):
+                        mb_idx_l = sub_idx[mb_rows_l]
+                        bad_ep_l = _torrent_zone_forbid_mask(L["ax"][mb_idx_l], L["ay"][mb_idx_l], L["az"][mb_idx_l]) | _torrent_zone_forbid_mask(L["bx"][mb_idx_l], L["by"][mb_idx_l], L["bz"][mb_idx_l])
+                        if np.any(bad_ep_l):
+                            keep[mb_rows_l[bad_ep_l]] = False
+                    mf_rows_l = np.flatnonzero(keep & mounted_from)
+                    if len(mf_rows_l):
+                        mf_idx_l = sub_idx[mf_rows_l]
+                        bad_ep_fl = _torrent_zone_forbid_mask(L["ax"][mf_idx_l], L["ay"][mf_idx_l], L["az"][mf_idx_l])
+                        if np.any(bad_ep_fl):
+                            keep[mf_rows_l[bad_ep_fl]] = False
                 if no_ride_upward_codes:
                     nru = np.isin(ty, no_ride_upward_codes)
                     keep &= ~(nru & (L["dz"][sub_idx] > 1.65) & (no_ride[fn] | no_ride[tn]))
+                    nru_rows_l = np.flatnonzero(keep & nru & (L["dz"][sub_idx] > 1.65))
+                    if len(nru_rows_l):
+                        nru_idx_l = sub_idx[nru_rows_l]
+                        bad_nru_l = _torrent_zone_forbid_mask(L["ax"][nru_idx_l], L["ay"][nru_idx_l], L["az"][nru_idx_l]) | _torrent_zone_forbid_mask(L["bx"][nru_idx_l], L["by"][nru_idx_l], L["bz"][nru_idx_l])
+                        if np.any(bad_nru_l):
+                            keep[nru_rows_l[bad_nru_l]] = False
 
                 if has_max_drop and non_walk_non_spring_codes:
                     dropish = np.isin(ty, non_walk_non_spring_codes)
@@ -8882,6 +9041,10 @@ def plan_ernav_overworld(
                         if _ow_chord_hits_solid_wall(ax_c, ay_c, az_c, bx_c, by_c, bz_c):
                             return False, [], by_c
                         fe_c = _sample_ow_floor(bx_c, by_c, bz_c, up=0.85, down=0.85)
+                        if fe_c is None:
+                            _blk_sc = loaded_by_txz.get((int(bx_c // 256.0), int(bz_c // 256.0)))
+                            if _blk_sc is not None and _is_block3(_blk_sc):
+                                return False, [], by_c
                         ye_c = float(fe_c) if (fe_c is not None and abs(float(fe_c) - by_c) <= 0.60) else by_c
                         return True, [], ye_c
                     ns_c = min(256, max(2, int(math.ceil(sh_c / 0.75))))
@@ -8981,18 +9144,24 @@ def plan_ernav_overworld(
                             for fb_f in (0.5, 0.25, 0.75, 0.1, 0.9):
                                 if all(abs(fb_f - fc) > 0.03 for fc in frac_cands):
                                     frac_cands.append(fb_f)
-                            best_tp = l_r + seg_r * frac_cands[0]
+                            best_tp = 0.5 * (l_r + r_r)
                             best_ty = float(y_r)
+                            _fb_walk_tp = None
                             for frac_p in frac_cands:
                                 cand_tp = l_r + seg_r * frac_p
                                 fy_tp = _sample_ow_floor(float(cand_tp[0]), float(y_r), float(cand_tp[1]), up=0.95, down=0.95)
+                                if fy_tp is not None and _fb_walk_tp is None:
+                                    _fb_walk_tp = (cand_tp, float(fy_tp))
                                 cy_tp = float(fy_tp) if fy_tp is not None else float(y_r)
                                 if (not near_ow_doors or _seg_er_clear(px_prev, py_prev, pz_prev, cand_tp[0], cy_tp, cand_tp[1])):
                                     ok_p, _, ye_p = _trace_ow_chord(px_prev, py_prev, pz_prev, float(cand_tp[0]), cy_tp, float(cand_tp[1]), False)
                                     if ok_p:
                                         best_tp = cand_tp
                                         best_ty = ye_p
+                                        _fb_walk_tp = None
                                         break
+                            if _fb_walk_tp is not None:
+                                best_tp, best_ty = _fb_walk_tp
                             wp_list.append((np.asarray(best_tp, float), best_ty))
                         wp_list.append((np.asarray(end2, float), float(endy)))
                         # Greedy 3D-floor-verified & door-clear string-pulling (physical-distance + step lookahead)
@@ -9963,28 +10132,35 @@ def plan_ernav_rescue(req, *, mode="primary", rescued_from=None):
 # R192 P0-1: Dungeon Voxel Distance-Field Wall Clearance & Anti-Corner-Cutting Funnel
 # ===========================================================================
 DUNGEON_CLEARANCE_COST = np.array([0.0, 0.65, 2.25, 5.00], dtype=np.float64)
-# R221 (QA 06:17 P0-2): General cliff-edge clearance cost for >5.0m open-air drop-offs
+# R221/R223 (QA P0-2): General cliff-edge clearance cost for >5.0m open-air drop-offs
 # tier 0 = >1.10m from lethal drop, tier 1 = 0.60..1.10m, tier 2 = <=0.60m
-DUNGEON_CLIFF_CLEARANCE_COST = np.array([0.0, 2.50, 6.50], dtype=np.float64)
+DUNGEON_CLIFF_CLEARANCE_COST = np.array([0.0, 6.50, 24.00], dtype=np.float64)
 _CLIFF_RING_CACHE: dict[tuple[float, float], tuple[tuple[int, int, float], ...]] = {}
 _CLIFF_DISK_TIER_CACHE: dict[float, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {}
 
 
-def _get_block_cliff_arrays(block):
-    """Return cached plain numpy ndarray views (first, floor, ceil) so hot loops avoid memmap.__array_finalize__."""
-    cached = getattr(block, "_r221_cliff_arrays", None)
+def _get_block_voxel_arrays(block):
+    """Return cached plain numpy ndarray views (first, floor, poly, ceil) so hot loops avoid memmap.__array_finalize__."""
+    cached = getattr(block, "_r223_voxel_arrays", None)
     if cached is not None:
         return cached
     first_arr = np.asarray(block.first)
     flr_arr = np.asarray(block.cells["floor"])
+    poly_arr = np.asarray(block.cells["poly"])
     names = getattr(block.cells.dtype, "names", None) or ()
     ceil_arr = np.asarray(block.cells["ceil"]) if "ceil" in names else None
-    out = (first_arr, flr_arr, ceil_arr)
+    out = (first_arr, flr_arr, poly_arr, ceil_arr)
     try:
-        block._r221_cliff_arrays = out
+        block._r223_voxel_arrays = out
     except Exception:
         pass
     return out
+
+
+def _get_block_cliff_arrays(block):
+    """Return cached plain numpy ndarray views (first, floor, ceil) so hot loops avoid memmap.__array_finalize__."""
+    first_arr, flr_arr, _, ceil_arr = _get_block_voxel_arrays(block)
+    return (first_arr, flr_arr, ceil_arr)
 
 
 def _cliff_ring_offsets(cs: float, max_dist_m: float) -> tuple[tuple[int, int, float], ...]:
@@ -10262,11 +10438,12 @@ def voxel_walkable_floor_at(block, wx: float, wy: float, wz: float, *, up: float
         cx = int(math.floor((wx - block.ox) / block.cs))
         cz = int(math.floor((wz - block.oz) / block.cs))
         if 0 <= cx < block.bw and 0 <= cz < block.bh:
+            first_arr, flr_arr, poly_arr, _ = _get_block_voxel_arrays(block)
             c = cz * block.bw + cx
-            f0, f1 = int(block.first[c]), int(block.first[c + 1])
+            f0, f1 = int(first_arr[c]), int(first_arr[c + 1])
             for k in range(f0, f1):
-                pv = int(block.cells["poly"][k])
-                fl = float(block.cells["floor"][k])
+                pv = int(poly_arr[k])
+                fl = float(flr_arr[k])
                 if -down <= fl - wy <= up:
                     if pv < 0:
                         has_baked_wall = True
@@ -10288,10 +10465,11 @@ def voxel_walkable_floor_at(block, wx: float, wy: float, wz: float, *, up: float
 def _cell_has_walkable_poly(block, gx: int, gz: int, wy: float, y_tol: float) -> bool:
     if not (0 <= gx < block.bw and 0 <= gz < block.bh):
         return False
+    first_arr, flr_arr, poly_arr, _ = _get_block_voxel_arrays(block)
     c = gz * block.bw + gx
-    f0, f1 = int(block.first[c]), int(block.first[c + 1])
+    f0, f1 = int(first_arr[c]), int(first_arr[c + 1])
     for k in range(f0, f1):
-        if int(block.cells["poly"][k]) >= 0 and abs(float(block.cells["floor"][k]) - wy) <= y_tol:
+        if int(poly_arr[k]) >= 0 and abs(float(flr_arr[k]) - wy) <= y_tol:
             return True
     return False
 
@@ -10787,7 +10965,7 @@ def chord_has_wall_clearance(
             y_ck = float(ya) + off_y
             for kc in range(1, n_ck):
                 tc = kc / float(n_ck)
-                exp_c = min(1.08, ka * (1.0 - tc) + kb * tc)
+                exp_c = min(1.12, ka * (1.0 - tc) + kb * tc)
                 if exp_c < 0.38:
                     continue
                 wx_k = float(pa2[0] + (pb2[0] - pa2[0]) * tc) + off_x

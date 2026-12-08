@@ -715,7 +715,7 @@ def plan_once(req, native_gap_recovery=None):
    if any(not isinstance(link.get(k),list) or len(link[k])!=3 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in link[k]) for k in ('from','to')):raise ValueError('Traversal endpoints are undefined')
    if link.get('points'):
     p=link['points'];kinds=link.get('segmentKinds',[link['kind']]*(len(p)-1))
-    if len(p)<2 or len(p)>64 or any(len(v)!=3 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in p) or math.dist(p[0],link['from'])>.01 or math.dist(p[-1],link['to'])>.01 or len(kinds)!=len(p)-1 or any(k not in ('walk_gap','jump','step_jump','mount_jump','drop_move','drop') for k in kinds):raise ValueError('Authored passage trace is invalid')
+    if len(p)<2 or len(p)>64 or any(len(v)!=3 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in v) for v in p) or math.dist(p[0],link['from'])>.01 or math.dist(p[-1],link['to'])>.01 or len(kinds)!=len(p)-1 or any(k not in ('walk_gap','jump','step_jump','mount_jump','drop_move','drop','spring') for k in kinds):raise ValueError('Authored passage trace is invalid')
     if link['bidirectional']:raise ValueError('Multi-segment return requires a separately authored direction')
    if str(world).startswith(('m60','m61')):
     _pts_g=link['points'] if link.get('points') else [link['from'],link['to']]

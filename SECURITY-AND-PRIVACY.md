@@ -1,11 +1,11 @@
-# Security, Privacy & Binary-to-Source Mapping (`v0.2.8-alpha`)
+# Security, Privacy & Binary-to-Source Mapping (`v0.2.9-alpha`)
 
-- **Full Portable Archive:** `WitcherGuide-v0.2.8-alpha.7z` (`2,755,189,118` bytes / `2.566 GiB`)
-  - **SHA256:** `de8e44cf5a6fe65310011b713080b73b7c8ef5ac77863f747c6e13535aa49ba6`
-- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.7-alpha` → `v0.2.8-alpha`):** `WitcherGuide-Update-v0.2.8-alpha.zip` (`359,609,208` bytes / `342.95 MiB`, 83 files)
-  - **SHA256:** `a807d9f6104103cc167acb5635f37db023969b929a5294092a69c4eab395a52f`
+- **Full Portable Archive:** `WitcherGuide-v0.2.9-alpha.7z` (`2,751,213,263` bytes / `2.562 GiB`)
+  - **SHA256:** `cf7bed56e4a687227d931a9fc70d6a39853dd72a7488453d6a8405f066903666`
+- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.8-alpha` → `v0.2.9-alpha`):** `WitcherGuide-Update-v0.2.9-alpha.zip` (`377,276,499` bytes / `359.80 MiB`, 99 files)
+  - **SHA256:** `9d2c4049e257f379400da06b7f94829107247c04680dd3741ceb3738959a2f6c`
   - **Zero unsigned updater `.exe`:** Uses plaintext auditable `Apply-Update.bat` + `Apply-Update.ps1` + `update-manifest.json` with pre-write and post-write SHA-256 verification, standalone temp-folder detection (`Test-IsStandaloneUpdateDir`), hard-blocking (`exit 5`) ONLY for `eldenring.exe`, and automatic closing of WitcherGuide's own companion processes (`EldenSaveHotkeys`, `GuideTestHud`, `MemoryProbe`, `WitcherGuide`, `WitcherGuide-Settings`) once the game is closed.
-- **Upstream Content Release:** `agy-round222r5-dev-15portable-tickets-jumpup-calib-v028-20261208` (`295974f54b0cbda2ae6a9ea148869bdf5928c2b70b462d29797dc4c5bf0af027`)
+- **Upstream Content Release:** `agy-round223r2-dev-18portable-tickets-tracededup-v029-20261208` (`c13ab21574af0bb63cd8e543db1a3864af0ec42e65f2934e08243adefb17c251`)
 
 ## Security & Transparency Guarantees
 
@@ -14,18 +14,18 @@
 3. **Default `post_boot_fallback` DX12 Attachment (`src/elden-ground-guide/src/dx12_renderer.rs`):** Disables early `DllMain` IAT patching by default and safely attaches all 9 DX12 COM vtable hooks (`Present`, `Present1`, `ResizeBuffers`, `ResizeBuffers1`, `ExecuteCommandLists`, `CreateDepthStencilView`, `ResourceBarrier`, `OMSetRenderTargets`, `ClearDepthStencilView`) via `post_boot_fallback` once `WorldChrMan` is live (~2s post-boot), preventing startup black-screen crashes with NVIDIA App / SteelSeries GG / ReShade / RenoDX / ERSS-FG while retaining frame-1 4K soft depth occlusion (`probe_discover_depth_from_barrier`). Legacy early IAT hooking is strictly opt-in via `enable-iat-early.txt` (overridden by `no-iat-early.txt` or detected early DX12 interposers). Maintains zero static `d3d12.dll`/`dxgi.dll` imports.
 4. **Transparent Steam-Detached ME3 Native Auto-Launch HUD (`src/elden-ground-guide/src/hud_launcher.rs` + `tools/launch_detached_hud.py`):** When `elden_ground_guide.dll` is loaded directly by an external ME3/ME2 profile (without `WitcherGuide.exe`), after verifying official Steam `eldenring.exe` SHA256 and confirming no `GuideTestHud.exe` / named pipe is already active, it launches the bundled plaintext `app/hud-bin/launch_detached_hud.py` (via bundled `app/python313/pythonw.exe` with strict canonical containment checks; falls back to direct `GuideTestHud.exe` only if the helper is absent). The helper strips `SteamAppId`/`SteamGameId` environment variables and spawns sibling `GuideTestHud.exe` via Win32 `CreateProcessW` with `CREATE_BREAKAWAY_FROM_JOB` (no shell/`cmd`/`powershell`, strict containment & Win32/pipe dedup guards, opt-out via `"auto_launch_hud_from_dll": false` in `user-config.json`), preventing Steam from staying stuck on "Running" after exiting ELDEN RING.
 5. **Official Offline Loader:** Uses unmodified `Mod Engine 3` (`me3-0.13.0`, MIT/Apache-2.0) with `start_online = false` (Easy Anti-Cheat disabled, offline single-player only).
-6. **Zero Copyrighted Game Assets, Zero Host Paths, Zero SteamIDs:** Verified by unbounded full-archive privacy scan (`4,376` unpacked files scanned, `0` SteamIDs, `0` `.sl2`/`.co2` saves, `0` local host paths, `0` raw game assets).
+6. **Zero Copyrighted Game Assets, Zero Host Paths, Zero SteamIDs:** Verified by unbounded full-archive privacy scan (`4,377` unpacked files scanned, `0` SteamIDs, `0` `.sl2`/`.co2` saves, `0` local host paths, `0` raw game assets).
 
-## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.8-alpha`)
+## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.9-alpha`)
 
-| Artifact inside `WitcherGuide-v0.2.8-alpha.7z` | Source Location in This Repo | SHA256 |
+| Artifact inside `WitcherGuide-v0.2.9-alpha.7z` | Source Location in This Repo | SHA256 |
 |---|---|---|
 | `WitcherGuide.exe` | `src/installer/WitcherGuide/` | `042860715115063814f1f40faf9948c5bf9834631a3eed7d05c072413aa33904` |
 | `WitcherGuide-Settings.exe` | `src/installer/WitcherGuideSettings/` | `4d1f8df94b9c34dd7aa21f8928a8c9de550a06ec4c34d95873cd13212099799e` |
 | `Uninstall-WitcherGuide.exe` | `src/installer/UninstallWitcherGuide/` | `12c91221da6a2c81d4a4aa1c5cfeb9fefb0faefffc2e104a71195939cc1e1d5f` |
 | `app/ground-guide/elden_ground_guide.dll` | `src/elden-ground-guide/` | `b44a718a724288580c86db32151fe87353a6fa0a22ce2289e72b1bafb1a47733` |
 | `app/hud-bin/GuideTestHud.exe` | `src/guide-hud/` | `b6acf6651625d4174e43db137dc8c4f25af53065b6a1f359a6b06820746c1663` |
-| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `3bfa87e267905be77cb989d3a6ea72cd3aa2b16176f6313aa67aa64127921b7e` |
+| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `4f95e4a2911940e7427252936222db6bf334ff8be252e0569771968b38b4ef1e` |
 | `app/hud-bin/launch_detached_hud.py` | `tools/launch_detached_hud.py` | `002e90fc4ab086a1728540c67ac660b3e7a151b34906b4711a05e488d1b6c9d6` |
 | `app/memory-bin/MemoryProbe.exe` | `src/memory-probe/` | `b2618b16972c01e97b4bc3d70c3f5dc9591cc07b38e3c11ffbf7125891d5ab77` |
 | `app/memory-bin/MemoryProbe.dll` | `src/memory-probe/` | `8df2ff801762fa00ad4d5098f72b3b88bffa10c8807c6307821dfaf5b9a5dc43` |
@@ -34,7 +34,7 @@
 
 ## Unmodified Third-Party Open-Source Binaries
 
-| Binary inside `WitcherGuide-v0.2.8-alpha.7z` | Upstream Source & License | SHA256 |
+| Binary inside `WitcherGuide-v0.2.9-alpha.7z` | Upstream Source & License | SHA256 |
 |---|---|---|
 | `mods/me3-0.13.0/bin/me3.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `203a726ab40ecac6ee9deaba1aa96f741d87e12def549cdeb48f99e5fe16d52d` |
 | `mods/me3-0.13.0/bin/me3-launcher.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `4195535ac8448d20e620bc911772a18fc75462e4c36668968164842d787d0011` |
