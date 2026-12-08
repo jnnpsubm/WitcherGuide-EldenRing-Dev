@@ -25,7 +25,7 @@
 | `Uninstall-WitcherGuide.exe` | `src/installer/UninstallWitcherGuide/` | `12c91221da6a2c81d4a4aa1c5cfeb9fefb0faefffc2e104a71195939cc1e1d5f` |
 | `app/ground-guide/elden_ground_guide.dll` | `src/elden-ground-guide/` | `b44a718a724288580c86db32151fe87353a6fa0a22ce2289e72b1bafb1a47733` |
 | `app/hud-bin/GuideTestHud.exe` | `src/guide-hud/` | `b6acf6651625d4174e43db137dc8c4f25af53065b6a1f359a6b06820746c1663` |
-| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `4f95e4a2911940e7427252936222db6bf334ff8be252e0569771968b38b4ef1e` |
+| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `4f95e4a2911975db7636256e778f9bad2d36c6b322b038314b1d55e0768f65c5` |
 | `app/hud-bin/launch_detached_hud.py` | `tools/launch_detached_hud.py` | `002e90fc4ab086a1728540c67ac660b3e7a151b34906b4711a05e488d1b6c9d6` |
 | `app/memory-bin/MemoryProbe.exe` | `src/memory-probe/` | `b2618b16972c01e97b4bc3d70c3f5dc9591cc07b38e3c11ffbf7125891d5ab77` |
 | `app/memory-bin/MemoryProbe.dll` | `src/memory-probe/` | `8df2ff801762fa00ad4d5098f72b3b88bffa10c8807c6307821dfaf5b9a5dc43` |
