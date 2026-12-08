@@ -27,7 +27,8 @@ def compile_project(project,work):
     conf.write_text('<configuration><packageSources><clear /></packageSources></configuration>',encoding="utf8")
     subprocess.run(["dotnet","restore",project,"--configfile",conf,"--disable-parallel"],cwd=work,env=env,check=True)
     subprocess.run(["dotnet","build",project,"-c","Release","--no-restore","--disable-build-servers","-m:1",
-                    "-p:UseSharedCompilation=false","-o",work/"out"],cwd=work,env=env,check=True)
+                    "-p:UseSharedCompilation=false","-p:Deterministic=true","-p:ContinuousIntegrationBuild=true",
+                    "-p:DebugType=none","-p:DebugSymbols=false","-o",work/"out"],cwd=work,env=env,check=True)
 
 
 def build_hotkeys(game,release,output):
@@ -496,7 +497,11 @@ def build(game, release, output, released_source=lambda p:p):
         fb_txt = fb_txt.replace("../elden-ground-guide/bin-v45/elden_ground_guide.dll", "ground-guide/elden_ground_guide.dll")
         fb_txt = fb_txt.replace("../elden-save-hotkeys/bin/EldenSaveHotkeys.exe", "save-hotkeys/EldenSaveHotkeys.exe")
         fb_cs.write_text(fb_txt, encoding="utf8")
-        replace_once(fixed,'../elden-save-hotkeys/bin/EldenSaveHotkeys.exe','save-hotkeys/EldenSaveHotkeys.exe')
+        fixed_txt = fixed.read_text(encoding="utf-8-sig")
+        if "../elden-save-hotkeys/bin/EldenSaveHotkeys.exe" in fixed_txt:
+            replace_once(fixed,'../elden-save-hotkeys/bin/EldenSaveHotkeys.exe','save-hotkeys/EldenSaveHotkeys.exe')
+        elif "SaveHotkeysPath.Resolve()" not in fixed_txt:
+            raise ValueError("Portable binding needs review: FixedGuideUi.cs / SaveHotkeysPath.Resolve() or ../elden-save-hotkeys/bin/EldenSaveHotkeys.exe")
         cal_cs = hud/"CalibrationUi.cs"
         if cal_cs.is_file():
             replace_once(cal_cs,'Path.Combine(RepoRoot,"work","offline-nav-tools","python313","python.exe")','Path.Combine(Hud.Root,"python313","python.exe")')

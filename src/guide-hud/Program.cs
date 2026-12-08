@@ -40,7 +40,7 @@ static class Program {
   if(args.Contains("--map-view-probe")){try{using var reader=new MapViewMemory();File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,view=reader.ReadView()}));}catch(Exception ex){File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{error=ex.Message}));}return;}
   if(args.Contains("--test-goods-held")){GoodsHeld.Tests();return;}
 if(args.Contains("--verify-i18n")){var rootAt=Array.IndexOf(args,"--data-root");var dataRoot=rootAt>=0?Path.GetFullPath(args[rootAt+1]):Hud.Root;Environment.ExitCode=UiI18n.VerifyI18n(dataRoot);return;}
-  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
+  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();Hud.HeaderLayoutTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
   if(args.Contains("--research-current")){var current=new ChatGoal();current.Refresh();if(!current.HasGoal)throw new Exception("No current goal");var context=DetectorResearch.Prepare(current.Text);File.WriteAllText(Path.Combine(Hud.Root,"current-detector-research.json"),context);return;}
   try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_process_started",value=new{pid=Environment.ProcessId,args}})+Environment.NewLine);}catch{} // Claude 2026-10-21: trace silent start failures
   using var mutex=new System.Threading.Mutex(true,"Local\\EldenGuideTestHud",out var first);if(!first&&waitingPrev){for(var w=0;w<25&&!first;w++){System.Threading.Thread.Sleep(200);try{first=mutex.WaitOne(0,false);}catch(System.Threading.AbandonedMutexException){first=true;}}}
@@ -103,9 +103,9 @@ sealed partial class Hud:Window {
  readonly Button closeButton=new(){Content="✕",Padding=new Thickness(7,2,7,2),FontSize=12,ToolTip="关闭"};
  readonly Button langToggle=new(){Content="EN",Padding=new Thickness(6,2,6,2),FontSize=11.5,Margin=new Thickness(0,0,5,0)};
  readonly Button budgetButton=new(){Content="装备预算",Margin=new Thickness(0,3,0,2)};
- readonly TextBlock headTitle=new(){Text="法环攻略",Foreground=new SolidColorBrush(Color.FromRgb(234,209,154)),FontWeight=FontWeights.Bold,FontSize=15.5,VerticalAlignment=VerticalAlignment.Center};
- readonly TextBlock versionBadgeText=new(){Text="R191",Foreground=new SolidColorBrush(Color.FromRgb(232,208,155)),FontSize=10.5,FontWeight=FontWeights.SemiBold};
- readonly Border versionBadge=new(){Background=new SolidColorBrush(Color.FromArgb(85,84,65,30)),BorderBrush=new SolidColorBrush(Color.FromArgb(145,208,176,112)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),Padding=new Thickness(5,1,5,1),Margin=new Thickness(7,0,0,0),VerticalAlignment=VerticalAlignment.Center};
+ readonly TextBlock headTitle=new(){Text="法环攻略",Foreground=new SolidColorBrush(Color.FromRgb(234,209,154)),FontWeight=FontWeights.Bold,FontSize=15.5,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+ readonly TextBlock versionBadgeText=new(){Text="R191",Foreground=new SolidColorBrush(Color.FromRgb(232,208,155)),FontSize=10.5,FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
+ readonly Border versionBadge=new(){Background=new SolidColorBrush(Color.FromArgb(85,84,65,30)),BorderBrush=new SolidColorBrush(Color.FromArgb(145,208,176,112)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),Padding=new Thickness(5,1,5,1),Margin=new Thickness(6,0,4,0),VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left};
  readonly Expander settingsExpander=new(){Header="更多设置与工具",IsExpanded=false,Foreground=new SolidColorBrush(Color.FromRgb(186,198,210)),FontSize=12,Margin=new Thickness(0,6,0,2)};
  readonly Button feedbackButton=new(){Content="问题／建议",Padding=new Thickness(9,3,9,3),FontSize=12,Background=new SolidColorBrush(Color.FromArgb(92,76,58,28)),BorderBrush=new SolidColorBrush(Color.FromArgb(150,214,182,118)),HorizontalAlignment=HorizontalAlignment.Right};
  readonly TextBlock routeModeLabel=new(){Text="指引：",Foreground=new SolidColorBrush(Color.FromRgb(176,190,204)),FontSize=11.5,VerticalAlignment=VerticalAlignment.Center};
@@ -177,10 +177,73 @@ sealed partial class Hud:Window {
    if(b2!="v0.2.7-alpha · R216r2"||!t2.Contains("v0.2.7-alpha (R216r2)"))throw new Exception($"ReleaseVersionBadge case2 failed: badge='{b2}' tip='{t2}'");
    // 3) Pure dev workspace fallback (no releaseVersion, no ../release-meta.json)
    var app3=Path.Combine(tmp,"case3","app");Directory.CreateDirectory(Path.Combine(app3,"data/guides"));
-   File.WriteAllText(Path.Combine(app3,"data/guides/content-release.json"),"{\"name\":\"agy-round216-dev-test\",\"at\":\"2026-12-07T02:00:00Z\"}");
+   File.WriteAllText(Path.Combine(app3,"data/guides/content-release.json"),"{\"name\":\"agy-round217-dev-test\",\"at\":\"2026-12-07T05:00:00Z\"}");
    var (b3,_)=LoadReleaseVersionBadge(app3);
-   if(b3!="R216")throw new Exception($"ReleaseVersionBadge case3 failed: badge='{b3}'");
+   if(b3!="R217")throw new Exception($"ReleaseVersionBadge case3 failed: badge='{b3}'");
   }finally{try{Directory.Delete(tmp,true);}catch{}}
+ }
+ internal static (StackPanel headerBlock,DockPanel head,Border headSep,Grid titleRow) BuildHeaderBlock(TextBlock title,Border badge,Button lang,Button world,Button close){
+  var head=new DockPanel{Margin=new Thickness(0,0,0,6)};
+  DockPanel.SetDock(close,Dock.Right);head.Children.Add(close);
+  DockPanel.SetDock(world,Dock.Right);head.Children.Add(world);
+  DockPanel.SetDock(lang,Dock.Right);head.Children.Add(lang);
+  var titleRow=new Grid{VerticalAlignment=VerticalAlignment.Center};
+  titleRow.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+  titleRow.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+  Grid.SetColumn(title,0);titleRow.Children.Add(title);
+  Grid.SetColumn(badge,1);titleRow.Children.Add(badge);
+  head.Children.Add(titleRow);
+  var headSep=new Border{Height=1,Background=new SolidColorBrush(Color.FromArgb(65,200,168,108)),Margin=new Thickness(0,0,0,6)};
+  var headerBlock=new StackPanel();
+  headerBlock.Children.Add(head);
+  headerBlock.Children.Add(headSep);
+  return (headerBlock,head,headSep,titleRow);
+ }
+ internal static void ApplyHeaderMetrics(bool en,TextBlock title,TextBlock badgeText,Border badge,Button lang,Button world,Button close){
+  title.FontSize=en?13.5:15.5;
+  badgeText.FontSize=en?9.5:10.5;
+  badgeText.TextTrimming=TextTrimming.CharacterEllipsis;
+  badge.Padding=en?new Thickness(4,1,4,1):new Thickness(5,1,5,1);
+  badge.Margin=en?new Thickness(5,0,4,0):new Thickness(6,0,4,0);
+  lang.Padding=en?new Thickness(5,2,5,2):new Thickness(6,2,6,2);
+  lang.FontSize=en?11.0:11.5;
+  lang.Margin=en?new Thickness(0,0,4,0):new Thickness(0,0,5,0);
+  world.Padding=en?new Thickness(5,2,5,2):new Thickness(7,2,7,2);
+  world.FontSize=en?11.0:11.5;
+  world.Margin=en?new Thickness(0,0,4,0):new Thickness(0,0,5,0);
+  close.Padding=en?new Thickness(6,2,6,2):new Thickness(7,2,7,2);
+  close.FontSize=en?11.5:12.0;
+ }
+ public static void HeaderLayoutTests(){
+  // R217 HUD polish verification: header docked outside ScrollViewer (Dock.Top) and EN-Auto fits comfortably inside 378px
+  var title=new TextBlock{Text="WitcherGuide",FontWeight=FontWeights.Bold,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+  var badgeText=new TextBlock{Text="v0.2.7-alpha · R217",FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
+  var badge=new Border{BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left,Child=badgeText};
+  var lang=new Button{Content="中文"};
+  var world=new Button{Content="Ground: Auto"};
+  var close=new Button{Content="✕"};
+  ApplyHeaderMetrics(true,title,badgeText,badge,lang,world,close);
+  var frame=new DockPanel();
+  var (headerBlock,head,headSep,titleRow)=BuildHeaderBlock(title,badge,lang,world,close);
+  DockPanel.SetDock(headerBlock,Dock.Top);frame.Children.Add(headerBlock);
+  var buttons=new WrapPanel();DockPanel.SetDock(buttons,Dock.Bottom);frame.Children.Add(buttons);
+  var scroller=new ScrollViewer{Content=new StackPanel(),VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+  frame.Children.Add(scroller);
+  if(DockPanel.GetDock(headerBlock)!=Dock.Top)throw new Exception("Header block must be Dock.Top on frame");
+  if(!ReferenceEquals(VisualTreeHelper.GetParent(headerBlock),frame))throw new Exception("Header block parent must be frame (outside ScrollViewer)");
+  if(ReferenceEquals(VisualTreeHelper.GetParent(head),scroller.Content))throw new Exception("Header must NOT live inside ScrollViewer");
+  if(!headerBlock.Children.Contains(headSep))throw new Exception("Gold separator must move with header outside ScrollViewer");
+  if(badgeText.TextTrimming!=TextTrimming.CharacterEllipsis)throw new Exception("versionBadgeText must use CharacterEllipsis");
+  // Measure unconstrained natural width of head and verify it fits inside 378px (and even 361px if scrollbar ever constrained it)
+  head.Measure(new Size(double.PositiveInfinity,40));
+  var naturalW=head.DesiredSize.Width;
+  if(naturalW>378.0)throw new Exception($"EN-Auto header natural width {naturalW:F1}px exceeds 378px inner width");
+  head.Measure(new Size(378.0,40));
+  head.Arrange(new Rect(0,0,378.0,40));
+  var rightW=lang.DesiredSize.Width+world.DesiredSize.Width+close.DesiredSize.Width;
+  var leftNaturalW=title.DesiredSize.Width+badge.DesiredSize.Width;
+  if(rightW+leftNaturalW>378.0)throw new Exception($"EN-Auto header sum {rightW+leftNaturalW:F1}px exceeds 378px (left={leftNaturalW:F1}, right={rightW:F1})");
+  if(titleRow.ActualWidth<=0||badge.ActualWidth<=0)throw new Exception("Header titleRow/badge collapsed after Arrange");
  }
  TrajectoryRecorder? trajectory;
  Process? probe;bool running,validated,closing,aligned,paused;DateTime lastSample=DateTime.MinValue,lastUnavailable=DateTime.MinValue;bool lastUnavailableHudHidden;int samples,changes;string map="";bool? oldGrace,oldBoss,oldReward;
@@ -206,20 +269,15 @@ sealed partial class Hud:Window {
   ApplyTransparentButtons();
   var shell=new Border{Background=new SolidColorBrush(Color.FromArgb(144,16,21,28)),BorderBrush=new SolidColorBrush(Color.FromArgb(112,200,168,108)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(10),Padding=new Thickness(12,10,12,10)};
   var frame=new DockPanel{Opacity=0.88};shell.Child=frame;Content=shell;
+  closeButton.Click+=(_,_)=>Close();
+  worldToggle.Content="地面：关";worldToggle.Click+=(_,_)=>{worldMarkers?.Toggle();UpdateWorldToggle();};
+  langToggle.Click+=(_,_)=>{UiI18n.SetManualLanguage(!UiI18n.IsEnglish,Root);ApplyUiLanguage();};
+  versionBadge.Child=versionBadgeText;
+  ApplyReleaseVersionBadge(versionBadgeText,versionBadge,Root);
+  var (headerBlock,_,_,_)=BuildHeaderBlock(headTitle,versionBadge,langToggle,worldToggle,closeButton);
+  DockPanel.SetDock(headerBlock,Dock.Top);frame.Children.Add(headerBlock);
   var buttons=new WrapPanel{Margin=new Thickness(0,8,0,0)};DockPanel.SetDock(buttons,Dock.Bottom);frame.Children.Add(buttons);
   var grid=new StackPanel();frame.Children.Add(new ScrollViewer{Content=grid,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
-  var head=new DockPanel{Margin=new Thickness(0,0,0,6)};
-  closeButton.Click+=(_,_)=>Close();DockPanel.SetDock(closeButton,Dock.Right);head.Children.Add(closeButton);
-  worldToggle.Content="地面：关";worldToggle.Click+=(_,_)=>{worldMarkers?.Toggle();UpdateWorldToggle();};DockPanel.SetDock(worldToggle,Dock.Right);head.Children.Add(worldToggle);
-  langToggle.Click+=(_,_)=>{UiI18n.SetManualLanguage(!UiI18n.IsEnglish,Root);ApplyUiLanguage();};DockPanel.SetDock(langToggle,Dock.Right);head.Children.Add(langToggle);
-  var titleRow=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-  titleRow.Children.Add(headTitle);
-  var (verBadge,verTip)=LoadReleaseVersionBadge(Root);
-  versionBadgeText.Text=verBadge;versionBadge.Child=versionBadgeText;versionBadge.ToolTip=verTip;
-  titleRow.Children.Add(versionBadge);
-  head.Children.Add(titleRow);
-  grid.Children.Add(head);
-  grid.Children.Add(new Border{Height=1,Background=new SolidColorBrush(Color.FromArgb(65,200,168,108)),Margin=new Thickness(0,0,0,6)});
   AddCalibrationTop(grid);
   state.Text="准备读取…";state.FontSize=11.5;state.Margin=new Thickness(0,0,0,5);state.Foreground=new SolidColorBrush(Color.FromRgb(166,198,224));grid.Children.Add(state);
   routeModePicker.SelectionChanged+=(_,_)=>{if(updatingRouteMode||routeModePicker.SelectedItem is not RouteModeOption opt)return;worldMarkers?.SetRouteDisplayMode(opt.mode);UpdateWorldToggle();};
@@ -304,6 +362,7 @@ sealed partial class Hud:Window {
   FontFamily=UiI18n.Font;
   Title=en?"WitcherGuide · Fixed Route":"法环攻略 · 固定流程";
   headTitle.Text=en?"WitcherGuide":"法环攻略";
+  ApplyHeaderMetrics(en,headTitle,versionBadgeText,versionBadge,langToggle,worldToggle,closeButton);
   closeButton.Content="✕";
   closeButton.ToolTip=en?"Close HUD":"关闭向导";
   langToggle.Content=en?"中文":"EN";

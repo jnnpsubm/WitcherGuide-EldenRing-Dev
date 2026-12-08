@@ -41,7 +41,7 @@ sealed partial class Hud {
   foreach(var s in fixedGuide.Library.modules.SelectMany(m=>m.steps).Where(s=>s.status=="ready"))Acceptance.Parse(JsonSerializer.Serialize(s.plan),catalog);
   guidePicker.ItemsSource=fixedGuide.Library.guides;grid.Children.Add(guidePicker);grid.Children.Add(chapterPicker);grid.Children.Add(visitSummary);grid.Children.Add(nearbyToggle);nearbyToggle.Click+=(_,_)=>{worldMarkers?.ToggleNearby();nearbyToggle.Content=worldMarkers?.Settings.nearbyItems==true?UiI18n.T("附近物品标记：开","Nearby Items: On"):UiI18n.T("附近物品标记：关","Nearby Items: Off");};AddManualSkipControl(grid);AddChoiceControl(grid);AddCollectionFilterControl(grid);
   var archives=new Button{Content=UiI18n.T("自动存档：选择与恢复…","Auto-Saves: Browse & Restore..."),Margin=new Thickness(0,3,0,2)};archivesButton=archives;
-  archives.Click+=(_,_)=>{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(System.IO.Path.GetFullPath(System.IO.Path.Combine(Root,"../elden-save-hotkeys/bin/EldenSaveHotkeys.exe")),"--browse-auto"){UseShellExecute=true,WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden});}catch(Exception ex){MessageBox.Show(ex.Message,UiI18n.T("自动存档管理","Auto-Save Manager"));}};grid.Children.Add(archives);
+  archives.Click+=(_,_)=>{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(SaveHotkeysPath.Resolve(),"--browse-auto"){UseShellExecute=true,WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden});}catch(Exception ex){MessageBox.Show(ex.Message,UiI18n.T("自动存档管理","Auto-Save Manager"));}};grid.Children.Add(archives);
   var resetSlot=new Button{Content=UiI18n.T("重置本槽向导（重新核对进度）","Reset Slot Progress"),Margin=new Thickness(0,3,0,2),ToolTip=UiI18n.T("清除当前槽位的向导缓存并保留备份，随后按游戏中的真实完成记录重新接续。不会重置游戏进度，也不会影响其他角色槽位。","Clears guide cache for this save slot (backing it up) and re-syncs from live game flags.")};resetSlotButton=resetSlot;
   resetSlot.Click+=(_,_)=>{if(!fixedGuide.ResetCurrentSlot())return;todos.ResetCurrentSlot("manual-reset");fixedActive="";fixedUiKey="";fixedWatch="";historyPrimed=false;seenFixedCompleted.Clear();worldMarkers?.ClearTargets();guideMap?.ClearTargets();RefreshGuidePickers();Log("guide_slot_reset",new{slot=fixedGuide.CurrentSlot});};grid.Children.Add(resetSlot);AddRouteSafety(grid);RefreshGuidePickers();
   guidePicker.SelectionChanged+=(_,_)=>{if(updatingPickers||guidePicker.SelectedItem is not PickerItem p)return;fixedGuide.Select(p.id,map);fixedActive="";fixedUiKey="";fixedWatch="";RefreshGuidePickers();Log("fixed_guide_selected",new{p.id,p.title});};
@@ -52,8 +52,7 @@ sealed partial class Hud {
   fixedGuide=new FixedGuide(library,Path.Combine(Root,"fixed-guide-progress.json"),newVisits);
   if(prevSlot is int s)fixedGuide.Initialize(s,map,null);
   nearbyCollectibles=new(fixedGuide.Library,Root);
-  var (verBadge,verTip)=LoadReleaseVersionBadge(Root);
-  versionBadgeText.Text=verBadge;versionBadge.ToolTip=verTip;
+  ApplyReleaseVersionBadge(versionBadgeText,versionBadge,Root);
   try{File.WriteAllText(Path.Combine(Root,"loaded-content-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,processId=Environment.ProcessId,hotReloaded=true,ready=fixedGuide.Library.modules.Sum(m=>m.steps.Count(x=>x.status=="ready")),modules=fixedGuide.Library.modules.ToDictionary(m=>m.id,m=>m.steps.Count(x=>x.status=="ready")),librarySha256=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(Root,"data/guides/library.json"))))}));}catch{}
   fixedActive="";fixedUiKey="";fixedWatch="";historyPrimed=false;seenFixedCompleted.Clear();
   try{guideMap?.Close();guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_reload_failed",new{error=ex.Message});}

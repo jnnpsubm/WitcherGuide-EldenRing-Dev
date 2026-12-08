@@ -37,19 +37,14 @@ def route(req,root,plan,normalize):
    approach=pts[0]
    if state=='locked' and row.get('unlockPoint') is not None:
     approach=[float(row['unlockPoint'][i])+shift[i] for i in range(3)]
-   elif state!=row['boardingState'] and row.get('waitingPoint') is not None:
-    approach=[float(row['waitingPoint'][i])+shift[i] for i in range(3)]
    head=plan(dict(req,_linkedLiftLeg=True,map=world,start=start.tolist(),targetMap=world,target=approach,continuation=None))
    if head.get('state')!='ready':return head
    # A portal or closed-door operation is a complete current stage, not arrival
    # at the lift. Appending the shaft here would draw across the sealed lake gap.
    if head.get('waygate') or head.get('gateOperation') or not head.get('points') or math.dist(head['points'][-1],approach)>2:
     return head
-   if state!=row['boardingState']:
-    if state=='locked' and row.get('unlockInstruction'):
-     hint=row['unlockInstruction']
-    else:
-     hint='升降机状态尚未读到，只指引到当前侧机关。' if state=='unknown' else '在箭头尽头呼叫电梯，等待平台停稳再登上。'
+   if state=='locked':
+    hint=row.get('unlockInstruction') or '升降机尚未解锁，先前往解锁机关。'
     head.update(operation=hint,waitingForLift=row['liftId'],linkedLift=row['id']);return head
    points=head['points']+pts[1:];actions=head.get('actions',[])
   else:
@@ -69,7 +64,8 @@ def route(req,root,plan,normalize):
   frame_target=[float(target[i])+(off[i] if world==row['fromMap'] else 0) for i in range(3)]
   head.setdefault('searchMs',0.);head.setdefault('loadMs',0.)
   navigation_target=head.get('target',frame_target) if world==row['toMap'] else pts[-1]
-  head.update(state='ready',map=world,points=points,actions=actions+shaft_actions+tail_actions,linkedLift=row['id'],operation=row['instruction'],target=navigation_target,topology='source_bound_cross_map_lift',automaticTraversalLinks=0)
+  _ll_op=row['instruction'] if (onshaft or state==row['boardingState']) else ('平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+row['instruction'])
+  head.update(state='ready',map=world,points=points,actions=actions+shaft_actions+tail_actions,linkedLift=row['id'],operation=_ll_op,target=navigation_target,topology='source_bound_cross_map_lift',automaticTraversalLinks=0)
   if world==row['fromMap']:head.update(finalTarget=frame_target,streamingDestinationMap=row['toMap'])
   return head
  return None

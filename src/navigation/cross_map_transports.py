@@ -18,7 +18,6 @@ def route(rows,graph,world,start,target,req,transitions,doors):
   if source and not aboard:
    head=ground(start,e)
    if head['state']!='ready':return head
-   if state!='b':head['operation']='沿箭头到下层开关，召回升降平台并等它停稳；不要进入空井。';return head
   else:head=dict(state='ready',points=[start.tolist()],actions=[],expanded=0)
   trace=[head['points'][-1],b.tolist(),t.tolist(),x.tolist()] if not aboard else [start.tolist(),t.tolist(),x.tolist()]
   head['points']+=trace[1:];head['actions'] += [dict(id=row['id'],kind='lift_b',**{'from':a,'to':b}) for a,b in zip(trace,trace[1:])]
@@ -26,5 +25,6 @@ def route(rows,graph,world,start,target,req,transitions,doors):
    tail=ground(x,target)
    if tail['state']!='ready':return tail
    head['points']+=tail['points'][1:];head['actions']+=tail['actions']
-  head['target']=x.tolist() if source else target.tolist();head['operation']=row['instruction'];head['transportStage']='source' if source else 'destination';return head
+  _cm_op=row['instruction'] if (not source or aboard or state=='b') else ('平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+row['instruction'])
+  head['target']=x.tolist() if source else target.tolist();head['operation']=_cm_op;head['transportStage']='source' if source else 'destination';return head
  return None

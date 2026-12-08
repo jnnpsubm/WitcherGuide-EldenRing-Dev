@@ -326,10 +326,23 @@ static class FeedbackScreenshots {
  });
 }
 
+// R219 Ticket 560db0db: prefer portable save-hotkeys/EldenSaveHotkeys.exe when bundled alongside the HUD,
+// falling back to the dev repo path ../elden-save-hotkeys/bin/EldenSaveHotkeys.exe.
+static class SaveHotkeysPath {
+ public static string Resolve(){
+  var candidates=new[]{
+   Path.GetFullPath(Path.Combine(Hud.Root,"save-hotkeys","EldenSaveHotkeys.exe")),
+   Path.GetFullPath(Path.Combine(Hud.Root,"..","save-hotkeys","EldenSaveHotkeys.exe")),
+   Path.GetFullPath(Path.Combine(Hud.Root,"../elden-save-hotkeys/bin/EldenSaveHotkeys.exe")),
+  };
+  return candidates.FirstOrDefault(File.Exists)??candidates[0];
+ }
+}
+
 // Claude 2026-10-21 (Xiannan): attach the character at submit time; load it back from history for acceptance.
 // The save tool (elden-save-hotkeys) does the native save / title-screen restore and writes the status files.
 static class FeedbackCharacter {
- static string Exe=>Path.GetFullPath(Path.Combine(Hud.Root,"../elden-save-hotkeys/bin/EldenSaveHotkeys.exe"));
+ static string Exe=>SaveHotkeysPath.Resolve();
  public static void Request(string flag,string id){if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"^\d{8}-\d{6}-[a-f0-9]{8}$"))throw new ArgumentException(UiI18n.T("反馈编号无效","Invalid feedback ticket ID"));Process.Start(new ProcessStartInfo(Exe,flag+" "+id){UseShellExecute=true,WindowStyle=ProcessWindowStyle.Hidden});}
  public static void MarkRequested(string folder)=>File.WriteAllText(Path.Combine(folder,"character-save.json"),JsonSerializer.Serialize(new{state="requested",at=DateTimeOffset.Now}),new UTF8Encoding(false));
  public sealed record Status(string state,string? character,string? error,DateTimeOffset? at);

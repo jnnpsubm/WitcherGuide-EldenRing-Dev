@@ -455,11 +455,12 @@ def _edge_detail(edge, reverse: bool, req: dict):
         bstate = str(row.get("boardingState") or "a")
         kinds = list(row.get("segmentKinds") or [f"lift_{bstate}"] * (len(line) - 1))
     elif edge.kind == "lift":
-        fp = footprint(_GUIDES_DIR.parents[3], row)
+        from lift_shafts import canonical_lift_polyline
         a, b = edge.start, edge.end
-        x, z = fp["center"] if fp else (0.5 * (a[0] + b[0]), 0.5 * (a[2] + b[2]))
-        line = [a, [x, a[1], z], [x, b[1], z], b]
-        kinds = ["lift_a", "lift_a", "lift_a"]
+        fpos_row = row.get("fromPosition")
+        fshift = (float(a[0]) - float(fpos_row[0]), float(a[2]) - float(fpos_row[2])) if isinstance(fpos_row, (list, tuple)) and len(fpos_row) >= 3 else None
+        line = canonical_lift_polyline(_GUIDES_DIR.parents[3], row, a, b, frame_shift=fshift)
+        kinds = ["lift_a"] * (len(line) - 1)
     else:
         line = list(row.get("points") or [edge.start, edge.end])
         default = {"ladder": "ladder", "door": "walk", "cyclic": "lift_b", "waygate": "waygate", "transport": "transport"}.get(edge.kind, row.get("kind", "walk_gap"))
@@ -547,7 +548,7 @@ def _planner_checkpoint() -> None:
         pass
 
 
-_BCACHE_SCHEMA = "ernav-bcache-v1-r212"
+_BCACHE_SCHEMA = "ernav-bcache-v1-r222r5"
 
 
 def _bcache_path_for(mesh):
@@ -724,6 +725,24 @@ def _get_mesh_base_cache(mesh) -> dict:
                         np.where(lk == "jump_up", 80.0 + np.minimum(24.0, 8.0 * rise_h), 90.0),
                     ),
                 )
+                # R222r5 (Ticket ext-20261208-182817-e7900bbf): physics-calibrated tiered surcharge on non-torrent
+                # dungeon baked jump_up & rising jump_gap edges (handles both single & CombinedDungeonMesh per sub-map).
+                import ernav_router as _er_ju
+                _blk_m_ju = getattr(mesh, "block", None)
+                if hasattr(_blk_m_ju, "poly_offsets") and hasattr(mesh, "sub_mids"):
+                    _sub_idx_ju = np.searchsorted(_blk_m_ju.poly_offsets[1:], src[nwalk:], side="right")
+                    _t_sub_ju = np.array([sm in _er_ju._TORRENT_DUNGEON_MAPS for sm in mesh.sub_mids], dtype=bool)
+                    _is_torrent_ledge = _t_sub_ju[_sub_idx_ju]
+                else:
+                    _is_torrent_ledge = np.full(len(lk), getattr(mesh, "mid", "") in _er_ju._TORRENT_DUNGEON_MAPS, dtype=bool)
+                _onfoot_up_ledge = (~_is_torrent_ledge) & ((lk == "jump_up") | (lk == "jump_gap")) & (rise_h > 0.85)
+                if np.any(_onfoot_up_ledge):
+                    _l_dh_ju = np.hypot(
+                        anchor[_onfoot_up_ledge, 1, 0] - anchor[_onfoot_up_ledge, 0, 0],
+                        anchor[_onfoot_up_ledge, 1, 2] - anchor[_onfoot_up_ledge, 0, 2],
+                    )
+                    l_pen = l_pen.astype(np.float64, copy=True)
+                    l_pen[_onfoot_up_ledge] += _er_ju.onfoot_upward_jump_penalty(rise_h[_onfoot_up_ledge], _l_dh_ju)
                 cost_full[nwalk:] = (
                     np.linalg.norm(cs[nwalk:] - anchor[:, 0], axis=1)
                     + np.linalg.norm(anchor[:, 0] - anchor[:, 1], axis=1)
@@ -788,7 +807,19 @@ def _get_mesh_base_cache(mesh) -> dict:
         cy_b = blk_tp.cy
         off_x, off_y, off_z = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
 
-        def _fast_snap_one(pt_loc, *, r_lim: float = 1.8, y_lim: float = 0.55) -> int:
+        from scipy.sparse import csr_matrix as _tp_csr
+        from scipy.sparse.csgraph import connected_components as _tp_cc
+        _tp_comp = None
+        _tp_sizes = None
+        if nwalk > 0 and blk_tp.n > 0:
+            _g_tp = _tp_csr(
+                (np.ones(nwalk, dtype=np.int8), (src[:nwalk], dst[:nwalk])),
+                shape=(blk_tp.n, blk_tp.n),
+            )
+            _, _tp_comp = _tp_cc(_g_tp, directed=False)
+            _tp_sizes = np.bincount(_tp_comp)
+
+        def _fast_snap_one(pt_loc, *, r_lim: float = 1.8, y_lim: float = 0.55, prefer_major: bool = False) -> int:
             xw, yw, zw = float(pt_loc[0]) + off_x, float(pt_loc[1]) + off_y, float(pt_loc[2]) + off_z
             cand = np.flatnonzero(
                 (rx0_b <= xw + r_lim) & (rx1_b >= xw - r_lim)
@@ -805,6 +836,14 @@ def _get_mesh_base_cache(mesh) -> dict:
                 return -1
             cand = cand[ok]
             dh_ok = dh[ok]
+            if prefer_major and _tp_comp is not None and _tp_sizes is not None:
+                c_sz = _tp_sizes[_tp_comp[cand]]
+                max_sz = int(c_sz.max())
+                if max_sz >= 64:
+                    keep = c_sz >= min(64, max_sz)
+                    if np.any(keep):
+                        cand = cand[keep]
+                        dh_ok = dh_ok[keep]
             inside = dh_ok <= 1e-4
             if np.any(inside):
                 cand = cand[inside]
@@ -822,16 +861,36 @@ def _get_mesh_base_cache(mesh) -> dict:
             pa_e, pb_e = int(pa_tp), int(pb_tp)
             if edge_tp.kind != "door":
                 is_lift_e = edge_tp.kind in ("lift", "trace_lift")
-                r_tp = 3.6 if is_lift_e else 1.8
-                y_tp = 1.6 if is_lift_e else 0.55
-                if pa_e < 0 or pa_e == pb_e or abs(float(cy_b[pa_e]) - off_y - float(edge_tp.start[1])) > 0.55 or _is_outside_xz(pa_e, edge_tp.start):
-                    qa_t = _fast_snap_one(edge_tp.start, r_lim=r_tp, y_lim=y_tp)
-                    if qa_t >= 0:
-                        pa_e = qa_t
-                if pb_e < 0 or pa_e == pb_e or abs(float(cy_b[pb_e]) - off_y - float(edge_tp.end[1])) > 0.55 or _is_outside_xz(pb_e, edge_tp.end):
-                    qb_t = _fast_snap_one(edge_tp.end, r_lim=r_tp, y_lim=y_tp)
-                    if qb_t >= 0:
-                        pb_e = qb_t
+                if is_lift_e:
+                    # Lift endpoints are call levers beside doorway frames: keep valid major-component
+                    # mesh.pairs snaps so re-snapping never pulls into isolated alcoves or doorway jambs.
+                    pa_bad = (
+                        pa_e < 0 or pa_e == pb_e
+                        or abs(float(cy_b[pa_e]) - off_y - float(edge_tp.start[1])) > 1.6
+                        or (_tp_comp is not None and int(_tp_sizes[_tp_comp[pa_e]]) < 64)
+                    )
+                    if pa_bad:
+                        qa_t = _fast_snap_one(edge_tp.start, r_lim=3.6, y_lim=1.6, prefer_major=True)
+                        if qa_t >= 0 and (pa_e < 0 or _tp_comp is None or int(_tp_sizes[_tp_comp[qa_t]]) >= int(_tp_sizes[_tp_comp[pa_e]])):
+                            pa_e = qa_t
+                    pb_bad = (
+                        pb_e < 0 or pa_e == pb_e
+                        or abs(float(cy_b[pb_e]) - off_y - float(edge_tp.end[1])) > 1.6
+                        or (_tp_comp is not None and int(_tp_sizes[_tp_comp[pb_e]]) < 64)
+                    )
+                    if pb_bad:
+                        qb_t = _fast_snap_one(edge_tp.end, r_lim=3.6, y_lim=1.6, prefer_major=True)
+                        if qb_t >= 0 and (pb_e < 0 or _tp_comp is None or int(_tp_sizes[_tp_comp[qb_t]]) >= int(_tp_sizes[_tp_comp[pb_e]])):
+                            pb_e = qb_t
+                else:
+                    if pa_e < 0 or pa_e == pb_e or abs(float(cy_b[pa_e]) - off_y - float(edge_tp.start[1])) > 0.55 or _is_outside_xz(pa_e, edge_tp.start):
+                        qa_t = _fast_snap_one(edge_tp.start, r_lim=1.8, y_lim=0.55)
+                        if qa_t >= 0:
+                            pa_e = qa_t
+                    if pb_e < 0 or pa_e == pb_e or abs(float(cy_b[pb_e]) - off_y - float(edge_tp.end[1])) > 0.55 or _is_outside_xz(pb_e, edge_tp.end):
+                        qb_t = _fast_snap_one(edge_tp.end, r_lim=1.8, y_lim=0.55)
+                        if qb_t >= 0:
+                            pb_e = qb_t
             tight_pairs.append((pa_e, pb_e))
     else:
         tight_pairs = [(int(a), int(b)) for a, b in mesh_pairs]
@@ -1315,6 +1374,28 @@ def ernav_dungeon_corridor(
                 if "drop" not in policy["allowedTransitions"] and "drop_move" not in policy["allowedTransitions"]:
                     l_dcy_p = mesh.centres[l_dst_all, 1] - mesh.centres[l_src_all, 1]
                     denied |= (mesh.ledge_kind == "walk") & (l_dcy_p <= -0.38)
+        # R219r2: Mirror _finalize_ernav_route's inactive-ladder guard during search so Dijkstra never picks
+        # a baked vertical plunge (|dy| >= 2.2m) starting within 1.25m of an inactive ladder endpoint only
+        # to be rejected after search (e.g. Raya Lucaria liurnia.academy.14007025 vs ladder:14001544).
+        if isinstance(request.get("ladders"), list) and hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
+            import ernav_router as _er_ld
+            _active_lds = {str(x.get("id") or "") for x in request["ladders"] if isinstance(x, dict)}
+            _inact_pts = []
+            for _w_ld in sub_mids:
+                for _ld in _er_ld._load_guide_rules()["ladders_by_world"].get(_w_ld, ()):
+                    if _ld["id"] not in _active_lds:
+                        _inact_pts.append(_ld["from"])
+                        _inact_pts.append(_ld["to"])
+            if _inact_pts:
+                _la0 = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
+                _la1 = np.asarray([la[1] for la in mesh.ledge_anchors], dtype=np.float64)
+                _big_dy = np.abs(_la1[:, 1] - _la0[:, 1]) >= 2.2
+                if np.any(_big_dy):
+                    _ip = np.asarray(_inact_pts, dtype=np.float64)
+                    _d2 = np.min(np.sum((_la0[_big_dy, None, :] - _ip[None, :, :]) ** 2, axis=2), axis=1)
+                    _hit_idx = np.flatnonzero(_big_dy)[_d2 <= 1.25 * 1.25]
+                    if len(_hit_idx):
+                        denied[_hit_idx] = True
 
     # Snap start & target onto Format-2 polygons
     live_snapped: list[float] | None = None
@@ -1764,10 +1845,11 @@ def ernav_dungeon_corridor(
             # Lifts locked only on the upper call lever (EMEVD 90005502 locking callFrom, unlockFromSide=='b')
             # start docked at the lower landing (dockState=='b') and are physically rideable ONE-WAY upward (b -> a),
             # while a -> b from the locked upper landing remains strictly blocked.
-            if (
-                row.get("unlockFromSide") == "b"
-                and live_lift_states.get(lid_row) == "locked"
-                and live_lift_docks.get(lid_row) == "b"
+            _ufl_e = str(row.get("unlockFlag") or "0").strip()
+            _unlock_unmet_e = bool(_ufl_e and _ufl_e != "0" and (_ufl_e not in open_req_flags or ("!" + _ufl_e) in open_req_flags))
+            if row.get("unlockFromSide") == "b" and (
+                (live_lift_states.get(lid_row) == "locked" and live_lift_docks.get(lid_row) == "b")
+                or (live_lift_states.get(lid_row) == "unknown" and _unlock_unmet_e)
             ):
                 one_way_from_b = True
             elif lid_row in state_only_lifts:
@@ -1803,7 +1885,7 @@ def ernav_dungeon_corridor(
                     and not row.get("callTo")
                     and str(row.get("positionFlag") or "") not in open_req_flags
                 )
-                if prereqs_ok and (lift_two_way(lid_chk, open_req_flags) or is_ungated_cage):
+                if prereqs_ok and (lift_two_way(lid_chk, open_req_flags) or is_ungated_cage or str(row.get("unlockFlag") or "0") == "0" or str(row.get("unlockFlag") or "") in open_req_flags):
                     reason = None
         if reason is not None:
             continue
@@ -1986,7 +2068,48 @@ def ernav_dungeon_corridor(
                         eff_e = max(0.0, eff_e - 8.0)
                 elif is_pref_goal:
                     eff_e = max(0.0, eff_e - 8.0)
-                w_core = seg_len * (0.82 * tf_e if is_fv_link else tf_e) + eff_e
+                # R222r3 (QA 14:17 P0-1 general guard): Penalize non-protectedFall dungeon >=5.0m drop links
+                # whose takeoff is mid-air (off walkable mesh) AND whose landing sits on a razor-edge cliff lip
+                # (<0.35m from another >5.0m drop), so safe walking paths always win without hardcoded coords.
+                _cliff_lip_midair_drop = False
+                if edge.kind == "traversal" and not row.get("protectedFall") and len(pts_e) >= 2 and hasattr(b_blk0, "first") and getattr(b_blk0, "bw", 0) > 0:
+                    _clm_cache = getattr(b_blk0, "_r222r3_cliff_lip_drop", None)
+                    if _clm_cache is None:
+                        _clm_cache = {}
+                        b_blk0._r222r3_cliff_lip_drop = _clm_cache
+                    _clm_key = (lid, len(pts_e))
+                    _clm_hit = _clm_cache.get(_clm_key)
+                    if _clm_hit is None:
+                        _clm_hit = False
+                        import ernav_router as _er_clm
+                        _si_c = 0
+                        while _si_c < len(kinds_e):
+                            if kinds_e[_si_c] in ("drop", "drop_move") or float(pts_e[_si_c, 1] - pts_e[_si_c + 1, 1]) >= 3.0:
+                                _sj_c = _si_c + 1
+                                while _sj_c < len(kinds_e) and (kinds_e[_sj_c] in ("drop", "drop_move") or float(pts_e[_sj_c, 1] - pts_e[_sj_c + 1, 1]) >= 2.0):
+                                    _sj_c += 1
+                                if float(pts_e[_si_c, 1] - pts_e[_sj_c, 1]) >= 5.0:
+                                    _p0_c = pts_e[_si_c].tolist()
+                                    _p1_c = pts_e[_sj_c].tolist()
+                                    _snap0 = int(mesh.snap([_p0_c], 1.5)[0])
+                                    _cd1 = _er_clm.voxel_cliff_edge_dist_at_world(
+                                        b_blk0,
+                                        float(_p1_c[0]) + float(mesh.offset[0]),
+                                        float(_p1_c[1]) + float(mesh.offset[1]),
+                                        float(_p1_c[2]) + float(mesh.offset[2]),
+                                    )
+                                    if _snap0 < 0 and _cd1 is not None and float(_cd1) < 0.35:
+                                        _clm_hit = True
+                                        break
+                                _si_c = _sj_c
+                            else:
+                                _si_c += 1
+                        _clm_cache[_clm_key] = _clm_hit
+                    _cliff_lip_midair_drop = bool(_clm_hit)
+                if _cliff_lip_midair_drop:
+                    w_core = seg_len * tf_e + eff_e + 240.0
+                else:
+                    w_core = seg_len * (0.82 * tf_e if is_fv_link else tf_e) + eff_e
                 w_val = max(0.01, 0.85 * approach_len + w_core)
                 _chk_wall_link = (any(k == "walk" for k in kinds_e) or str(lid or "").startswith("field.auto."))
                 if _chk_wall_link and hasattr(b_blk0, "first") and getattr(b_blk0, "bw", 0) > 0:
@@ -2799,8 +2922,8 @@ def ernav_dungeon_corridor(
                 uv_p = (p_b2 - p_a2) / plen
                 p_a2 = p_a2 + uv_p * sh_p
                 p_b2 = p_b2 - uv_p * sh_p
-        else:
-            p_a2, p_b2 = _er_w.trim_portal_by_clearance(b, mesh.offset, p_a2, p_b2, ym_p, min_clearance_m=0.50)
+        elif np.any(DUNGEON_CLR_COST):
+            p_a2, p_b2 = _er_w.trim_portal_by_clearance(b, mesh.offset, p_a2, p_b2, ym_p, min_clearance_m=0.50, min_cliff_m=1.12)
         dv_c = np.array([float(b.cx[pb_r] - b.cx[pa_r]), float(b.cz[pb_r] - b.cz[pa_r])], dtype=np.float64)
         cross_v = dv_c[0] * (p_a2[1] - p_b2[1]) - dv_c[1] * (p_a2[0] - p_b2[0])
         left2, right2 = (p_a2, p_b2) if cross_v > 0.0 else (p_b2, p_a2)
@@ -2810,13 +2933,19 @@ def ernav_dungeon_corridor(
         return not _seg_hits_doors(p_a3, p_b3)
 
     def _chord_walkable(pa2: np.ndarray, ya: float, pb2: np.ndarray, yb: float) -> bool:
+        _clr_on = bool(np.any(DUNGEON_CLR_COST))
         return _er_w.chord_has_wall_clearance(
-            b, mesh.offset, pa2, ya, pb2, yb, min_clearance_m=0.48, extra_guard=_door_guard
+            b, mesh.offset, pa2, ya, pb2, yb,
+            min_clearance_m=(0.48 if _clr_on else 0.0),
+            min_cliff_m=(1.15 if _clr_on else 0.0),
+            extra_guard=_door_guard,
         )
 
     def _pick_portal_split(lp_m: np.ndarray, rp_m: np.ndarray, ym_m: float, ref_m: np.ndarray) -> np.ndarray:
+        if not np.any(DUNGEON_CLR_COST):
+            return 0.5 * (lp_m + rp_m)
         return _er_w.pick_max_clearance_portal_point(
-            b, mesh.offset, lp_m, rp_m, ym_m, ref_m, extra_guard=(_door_guard if closed_boxes else None)
+            b, mesh.offset, lp_m, rp_m, ym_m, ref_m, min_cliff_m=1.20, extra_guard=(_door_guard if closed_boxes else None)
         )
 
     def _emit_funnel_subrun(portals_sub, p_s2: np.ndarray, y_s: float, p_e2: np.ndarray, y_e: float, arcs_sub):
@@ -3587,6 +3716,9 @@ def _curated_drop_segment_safe(expected_world: str, link: dict, pw: list, sk: li
             continue
         p0, p1 = pw[si], pw[si + 1]
         dy = float(p0[1]) - float(p1[1])
+        # R220r2 (Bucket-4 P0 safety): Unverified walk/walk_gap links must never teleport upward >10.0m in a single segment.
+        if ks in ("walk", "walk_gap") and link.get("fieldVerified") is not True and (-dy) > 10.0:
+            return False
         if dy > max_seg_drop:
             max_seg_drop = dy
             max_seg_kind = ks
@@ -4077,7 +4209,8 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
                 if lid_q in traced_ow_lifts or lid_q == "lift:34101510":
                     continue
                 lst = lreq.get("state")
-                if lst not in ("a", "b", "moving") and not (lst == "unknown" and _lt_two_way(lid_q, open_str)):
+                from lift_shafts import is_lift_passable_unknown as _ow_unk_ok
+                if lst not in ("a", "b", "moving") and not (lst == "unknown" and (_lt_two_way(lid_q, open_str) or _ow_unk_ok(ll_by_id.get(lid_q), open_str))):
                     continue
                 mp_q = str(lreq.get("map") or "")
                 if not mp_q.startswith(("m60_", "m61_")) or not lreq.get("from") or not lreq.get("to"):
@@ -4118,20 +4251,18 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
             bx_er, bz_er = b_w[0] + 128.0, b_w[2] + 128.0
             if max(ax_er, bx_er) < xmin_er or min(ax_er, bx_er) > xmax_er or max(az_er, bz_er) < zmin_er or min(az_er, bz_er) > zmax_er:
                 continue
+            from lift_shafts import canonical_lift_polyline as _ow_lift_poly
             ride_pts = None
-            if raw_row is not None:
-                try:
-                    from lift_shafts import footprint as _ow_lift_fp
-                    fp_ow = _ow_lift_fp(_NAVMESH_ROOT.parents[3], raw_row)
-                    if fp_ow:
-                        _, ca_np = rs.normalize(fmap_q, [fp_ow["center"][0], float(fpos_q[1]), fp_ow["center"][1]])
-                        _, cb_np = rs.normalize(tmap_q, [fp_ow["center"][0], float(tpos_q[1]), fp_ow["center"][1]])
-                        ride_pts = [a_w, ca_np.tolist(), cb_np.tolist(), b_w]
-                except Exception:
-                    ride_pts = None
+            try:
+                ride_pts = _ow_lift_poly(_NAVMESH_ROOT.parents[3], raw_row or {}, fpos_q, tpos_q, normalize=rs.normalize, map_a=fmap_q, map_b=tmap_q)
+            except Exception:
+                ride_pts = None
+            if not ride_pts or len(ride_pts) < 2:
+                cx_ow, cz_ow = 0.5 * (a_w[0] + b_w[0]), 0.5 * (a_w[2] + b_w[2])
+                ride_pts = [a_w, [cx_ow, a_w[1], cz_ow], [cx_ow, b_w[1], cz_ow], b_w]
             for dir_k, suf_k, pts_dir in (
-                ("lift_a", ":a", ride_pts if ride_pts else [a_w, b_w]),
-                ("lift_b", ":b", list(reversed(ride_pts)) if ride_pts else [b_w, a_w]),
+                ("lift_a", ":a", ride_pts),
+                ("lift_b", ":b", list(reversed(ride_pts))),
             ):
                 if allowed_tr is not None and dir_k not in allowed_tr:
                     continue
@@ -4711,11 +4842,17 @@ def _try_ernav_cyclic_or_shaft_continuation(req: dict, world: str, start_w: list
             and (not r.get("goalIds") or gid in r["goalIds"])
             and (not r.get("phase") or r["phase"] in (req.get("openEntranceFlags") or ()))
         }
+        from lift_shafts import canonical_lift_polyline as _cont_poly, is_lift_passable_unknown as _cont_unk_ok
         for lf in (req.get("lifts") or ()):
             if not isinstance(lf, dict) or lf.get("stateOnly") or lf.get("id") in traced_ids or lf.get("id") == "lift:34101510":
                 continue
+            lid_s = str(lf.get("id") or "")
+            row_s, _ = fp_map.get(lid_s, (None, None))
             lst = lf.get("state")
-            if lst not in ("a", "b", "moving") and not (lst == "unknown" and two_way(lf.get("id"), req.get("openEntranceFlags") or ())):
+            if lst not in ("a", "b", "moving") and not (
+                lst == "unknown"
+                and (two_way(lid_s, req.get("openEntranceFlags") or ()) or _cont_unk_ok(row_s, req.get("openEntranceFlags") or ()))
+            ):
                 continue
             if not lf.get("map") or not lf.get("from") or not lf.get("to"):
                 continue
@@ -4723,14 +4860,14 @@ def _try_ernav_cyclic_or_shaft_continuation(req: dict, world: str, start_w: list
             _, b_np = rs.normalize(lf["map"], lf["to"])
             if lw != world:
                 continue
-            lid_s = str(lf.get("id"))
-            _, fp_s = fp_map.get(lid_s, (None, None))
-            if fp_s:
-                _, ca = rs.normalize(lf["map"], [fp_s["center"][0], float(lf["from"][1]), fp_s["center"][1]])
-                _, cb = rs.normalize(lf["map"], [fp_s["center"][0], float(lf["to"][1]), fp_s["center"][1]])
-                ride_pts = [a_np.tolist(), ca.tolist(), cb.tolist(), b_np.tolist()]
-                cand_trs.append({"kind": "lift_a", "id": f"{lid_s}:a", "liftId": lid_s, "from": a_np.tolist(), "to": b_np.tolist(), "points": ride_pts})
-                cand_trs.append({"kind": "lift_b", "id": f"{lid_s}:b", "liftId": lid_s, "from": b_np.tolist(), "to": a_np.tolist(), "points": ride_pts[::-1]})
+            ride_pts = None
+            try:
+                ride_pts = _cont_poly(_NAVMESH_ROOT.parents[3], row_s or lf, lf["from"], lf["to"], normalize=rs.normalize, map_a=lf["map"])
+            except Exception:
+                ride_pts = None
+            if ride_pts and len(ride_pts) >= 2:
+                cand_trs.append({"kind": "lift_a", "id": f"{lid_s}:a", "liftId": lid_s, "from": ride_pts[0], "to": ride_pts[-1], "points": ride_pts})
+                cand_trs.append({"kind": "lift_b", "id": f"{lid_s}:b", "liftId": lid_s, "from": ride_pts[-1], "to": ride_pts[0], "points": ride_pts[::-1]})
             else:
                 cand_trs.append({"kind": "lift_a", "id": f"{lid_s}:a", "liftId": lid_s, "from": a_np.tolist(), "to": b_np.tolist()})
                 cand_trs.append({"kind": "lift_b", "id": f"{lid_s}:b", "liftId": lid_s, "from": b_np.tolist(), "to": a_np.tolist()})
@@ -4830,21 +4967,12 @@ def _try_ernav_tower_lift(req: dict, world: str, start_w: list[float], target_w:
     if start_w[1] >= 337.0 and not aboard:
         return None
     state = next((l.get("state", "unknown") for l in (req.get("lifts") or ()) if l.get("id") == tl.LIFT), "unknown")
+    if state == "locked":
+        return None
     if not aboard:
         head = core_plan_fn(dict(req, map=world, start=start_w, targetMap=world, target=tl.LOW))
         if not head or head.get("state") != "ready":
             return None
-        if state != "b":
-            head["operation"] = (
-                "电梯未在下层停稳：沿箭头到踩踏开关呼叫，等平台到站；不要走入空井。"
-                if state in ("a", "moving")
-                else "电梯状态暂未确认：箭头停在下层踩踏开关，等状态恢复后再乘坐。"
-            )
-            head["waitingForLift"] = tl.LIFT
-            head["target"] = [float(v) for v in tl.LOW]
-            head["finalTarget"] = [float(v) for v in target_w]
-            head["ernavAuthoritative"] = True
-            return head
     else:
         head = {"state": "ready", "map": world, "points": [[float(v) for v in start_w]], "actions": [], "searchMs": 0.1}
     tail = core_plan_fn(dict(req, map=world, start=tl.HIGH, targetMap=world, target=target_w))
@@ -4857,11 +4985,14 @@ def _try_ernav_tower_lift(req: dict, world: str, start_w: list[float], target_w:
         for i, (a, b) in enumerate(zip(shaft_path, shaft_path[1:]))
     ] + list(tail.get("actions") or ())
     out = dict(tail)
+    base_op = "乘坐神授塔升降平台上行，悬空箭头表示电梯行程；停稳后沿出口箭头前往赐福，再沿楼梯到塔顶双指。不要跳井。"
+    if not aboard and state != "b":
+        base_op = "平台不在这层时，先按这层的呼叫机关，等平台停稳再上。" + base_op
     out.update(
         points=pts,
         actions=acts,
         target=[float(v) for v in target_w],
-        operation="乘坐神授塔升降平台上行，悬空箭头表示电梯行程；停稳后沿出口箭头前往赐福，再沿楼梯到塔顶双指。不要跳井。",
+        operation=base_op,
     )
     return out
 
@@ -4894,12 +5025,6 @@ def _try_ernav_cross_map_transport(req: dict, world: str, start_w: list[float], 
             head = core_plan_fn(dict(req, map=world, start=start_w, targetMap=world, target=e.tolist()))
             if not head or head.get("state") != "ready":
                 return None
-            if state != "b":
-                head["operation"] = "沿箭头到下层开关，召回升降平台并等它停稳；不要进入空井。"
-                head["target"] = e.tolist()
-                head["finalTarget"] = [float(v) for v in target_w]
-                head["ernavAuthoritative"] = True
-                return head
         else:
             head = {"state": "ready", "map": world, "points": [[float(v) for v in start_w]], "actions": [], "searchMs": 0.1}
         trace = [head["points"][-1], b.tolist(), t.tolist(), x.tolist()] if not aboard else [[float(v) for v in start_w], t.tolist(), x.tolist()]
@@ -4922,13 +5047,14 @@ def _try_ernav_cross_map_transport(req: dict, world: str, start_w: list[float], 
             pts += tail["points"][1:]
             acts += list(tail.get("actions") or ())
             head = dict(tail, points=pts, actions=acts)
+        _cm_op = row["instruction"] if (not source or aboard or state == "b") else ("平台不在这层时，先按这层的呼叫机关，等平台停稳再上。" + row["instruction"])
         head.update(
             state="ready",
             map=world,
             points=pts,
             actions=acts,
             target=x.tolist() if source else [float(v) for v in target_w],
-            operation=row["instruction"],
+            operation=_cm_op,
             transportStage="source" if source else "destination",
         )
         return head

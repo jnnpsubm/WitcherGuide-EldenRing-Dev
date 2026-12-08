@@ -50,9 +50,9 @@ static class NearestGraceAdvice {
   var nav=(step.navigation??Array.Empty<GuideNavigationGrace>()).Where(n=>!string.IsNullOrWhiteSpace(n.flag)&&!string.IsNullOrWhiteSpace(n.title)).Select(n=>(n.flag,n.title));
   var extra=(candidates??Array.Empty<RecoveryGrace>()).Where(c=>!string.IsNullOrWhiteSpace(c.flag)&&!string.IsNullOrWhiteSpace(c.title)).Select(c=>(c.flag,c.title));
   (string flag,string name)? travel=activeTravelGrace!=null&&!string.IsNullOrWhiteSpace(activeTravelGrace.flag)&&!string.IsNullOrWhiteSpace(activeTravelGrace.title)?(activeTravelGrace.flag,activeTravelGrace.title):null;
-  return PickFromCandidates(step.backfill,nav.Concat(extra),sample,exclude,travel);
+  return PickFromCandidates(step.backfill,nav.Concat(extra),sample,exclude,travel,RyaManorApproach.NearestGrace(step.id,sample));
  }
- internal static NearestGraceChoice? PickFromCandidates(JsonElement? backfill,IEnumerable<(string flag,string name)> candidates,JsonElement sample,string? excludeFlag,(string flag,string name)? activeTravelGrace=null){
+ internal static NearestGraceChoice? PickFromCandidates(JsonElement? backfill,IEnumerable<(string flag,string name)> candidates,JsonElement sample,string? excludeFlag,(string flag,string name)? activeTravelGrace=null,(string flag,string name)? priorityGrace=null){
   var ashenActive=FlagState(sample,"300")==true;
   var list=new List<(string flag,string name)>();
   var seen=new HashSet<string>(StringComparer.Ordinal);
@@ -68,6 +68,7 @@ static class NearestGraceAdvice {
    if(flag==excludeFlag||!MayUse(flag)||!seen.Add(flag))return;
    list.Add((flag,name));
   }
+  if(priorityGrace is {flag:var pf,name:var pn})Add(pf,pn);
   if(backfill is JsonElement b&&b.ValueKind==JsonValueKind.Object&&b.TryGetProperty("nearestGrace",out var g)&&g.ValueKind==JsonValueKind.Object){
    string Str(string name)=>g.TryGetProperty(name,out var v)&&v.ValueKind==JsonValueKind.String?v.GetString()??"":"";
    if(Str("status")=="verified"&&Str("method")=="verified_complete_route"){

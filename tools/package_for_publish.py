@@ -408,7 +408,6 @@ def _find_7z_exe() -> str:
     ):
         if cand and Path(cand).is_file():
             return str(cand)
-    raise FileNotFoundError("7z.exe not found; install 7-Zip or set SEVENZIP_EXE")
 
 
 def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: int = 6) -> tuple[int, str]:

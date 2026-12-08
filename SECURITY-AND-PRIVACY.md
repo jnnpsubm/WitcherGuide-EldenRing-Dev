@@ -1,11 +1,11 @@
-# Security, Privacy & Binary-to-Source Mapping (`v0.2.7-alpha`)
+# Security, Privacy & Binary-to-Source Mapping (`v0.2.8-alpha`)
 
-- **Full Portable Archive:** `WitcherGuide-v0.2.7-alpha.7z` (`2,757,197,195` bytes / `2.5678 GiB`)
-  - **SHA256:** `a94394ee2d10dd9df84d9880f26599a337fc3964a995a2024e86c5e1bc0c7a92`
-- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.6-alpha` → `v0.2.7-alpha`):** `WitcherGuide-Update-v0.2.7-alpha.zip` (`340,256,004` bytes / `324.5 MiB`, 55 files)
-  - **SHA256:** `dba3c889d0d821b7a654028cca7fb9d97ce54c694b60fd088e08d932d2f83f9f`
+- **Full Portable Archive:** `WitcherGuide-v0.2.8-alpha.7z` (`2,755,189,118` bytes / `2.566 GiB`)
+  - **SHA256:** `de8e44cf5a6fe65310011b713080b73b7c8ef5ac77863f747c6e13535aa49ba6`
+- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.7-alpha` → `v0.2.8-alpha`):** `WitcherGuide-Update-v0.2.8-alpha.zip` (`359,609,208` bytes / `342.95 MiB`, 83 files)
+  - **SHA256:** `a807d9f6104103cc167acb5635f37db023969b929a5294092a69c4eab395a52f`
   - **Zero unsigned updater `.exe`:** Uses plaintext auditable `Apply-Update.bat` + `Apply-Update.ps1` + `update-manifest.json` with pre-write and post-write SHA-256 verification, standalone temp-folder detection (`Test-IsStandaloneUpdateDir`), hard-blocking (`exit 5`) ONLY for `eldenring.exe`, and automatic closing of WitcherGuide's own companion processes (`EldenSaveHotkeys`, `GuideTestHud`, `MemoryProbe`, `WitcherGuide`, `WitcherGuide-Settings`) once the game is closed.
-- **Upstream Content Release:** `agy-round216-dev-7portable-tickets-tray-updater-20261207` (`87ea3224484afff6c65744227b7d084284a2701a9ace6de767c3807cd47994c7`)
+- **Upstream Content Release:** `agy-round222r5-dev-15portable-tickets-jumpup-calib-v028-20261208` (`295974f54b0cbda2ae6a9ea148869bdf5928c2b70b462d29797dc4c5bf0af027`)
 
 ## Security & Transparency Guarantees
 
@@ -16,25 +16,25 @@
 5. **Official Offline Loader:** Uses unmodified `Mod Engine 3` (`me3-0.13.0`, MIT/Apache-2.0) with `start_online = false` (Easy Anti-Cheat disabled, offline single-player only).
 6. **Zero Copyrighted Game Assets, Zero Host Paths, Zero SteamIDs:** Verified by unbounded full-archive privacy scan (`4,376` unpacked files scanned, `0` SteamIDs, `0` `.sl2`/`.co2` saves, `0` local host paths, `0` raw game assets).
 
-## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.7-alpha`)
+## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.8-alpha`)
 
-| Artifact inside `WitcherGuide-v0.2.7-alpha.7z` | Source Location in This Repo | SHA256 |
+| Artifact inside `WitcherGuide-v0.2.8-alpha.7z` | Source Location in This Repo | SHA256 |
 |---|---|---|
 | `WitcherGuide.exe` | `src/installer/WitcherGuide/` | `042860715115063814f1f40faf9948c5bf9834631a3eed7d05c072413aa33904` |
 | `WitcherGuide-Settings.exe` | `src/installer/WitcherGuideSettings/` | `4d1f8df94b9c34dd7aa21f8928a8c9de550a06ec4c34d95873cd13212099799e` |
 | `Uninstall-WitcherGuide.exe` | `src/installer/UninstallWitcherGuide/` | `12c91221da6a2c81d4a4aa1c5cfeb9fefb0faefffc2e104a71195939cc1e1d5f` |
 | `app/ground-guide/elden_ground_guide.dll` | `src/elden-ground-guide/` | `b44a718a724288580c86db32151fe87353a6fa0a22ce2289e72b1bafb1a47733` |
 | `app/hud-bin/GuideTestHud.exe` | `src/guide-hud/` | `b6acf6651625d4174e43db137dc8c4f25af53065b6a1f359a6b06820746c1663` |
-| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `e0bca3b0b6e444e1f1092f86e5986e60c950120d5ba37ac8b1e50564b14c34e9` |
+| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `3bfa87e267905be77cb989d3a6ea72cd3aa2b16176f6313aa67aa64127921b7e` |
 | `app/hud-bin/launch_detached_hud.py` | `tools/launch_detached_hud.py` | `002e90fc4ab086a1728540c67ac660b3e7a151b34906b4711a05e488d1b6c9d6` |
 | `app/memory-bin/MemoryProbe.exe` | `src/memory-probe/` | `b2618b16972c01e97b4bc3d70c3f5dc9591cc07b38e3c11ffbf7125891d5ab77` |
 | `app/memory-bin/MemoryProbe.dll` | `src/memory-probe/` | `8df2ff801762fa00ad4d5098f72b3b88bffa10c8807c6307821dfaf5b9a5dc43` |
-| `app/save-hotkeys/EldenSaveHotkeys.exe` | `src/save-hotkeys/` | `b5cb0b63f77361ca64bd21380c4ae7f13b1b9db8d75615d05510b6a909699206` |
-| `app/save-hotkeys/EldenSaveHotkeys.dll` | `src/save-hotkeys/` | `8d0c626f02172101219c0c6a3508cd0dabeec15ee12fa4865de921f6e656c483` |
+| `app/save-hotkeys/EldenSaveHotkeys.exe` | `src/save-hotkeys/` | `50b258572f8506e5dc3ee2ee78187fb7a659f72ac2e4ce08e12de0d8c8aff49c` |
+| `app/save-hotkeys/EldenSaveHotkeys.dll` | `src/save-hotkeys/` | `9e16354fd21b4a337ea37ef5a1d27f7aa5358c139a440c944dca0bc29ecf5b08` |
 
 ## Unmodified Third-Party Open-Source Binaries
 
-| Binary inside `WitcherGuide-v0.2.7-alpha.7z` | Upstream Source & License | SHA256 |
+| Binary inside `WitcherGuide-v0.2.8-alpha.7z` | Upstream Source & License | SHA256 |
 |---|---|---|
 | `mods/me3-0.13.0/bin/me3.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `203a726ab40ecac6ee9deaba1aa96f741d87e12def549cdeb48f99e5fe16d52d` |
 | `mods/me3-0.13.0/bin/me3-launcher.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `4195535ac8448d20e620bc911772a18fc75462e4c36668968164842d787d0011` |

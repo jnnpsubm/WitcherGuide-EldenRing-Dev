@@ -822,35 +822,37 @@ def plan_once(req, native_gap_recovery=None):
   if lift.get('id')=='lift:34101510':continue # explicit shaft path, never a diagonal call-switch link
   _row_meta=None
   try:
-   from lift_shafts import footprint as _lift_fp,_json as _lift_json
+   from lift_shafts import canonical_lift_polyline as _lift_poly,is_lift_passable_unknown as _lift_unk_ok,_json as _lift_json
    _rows=_lift_json(ROOT.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or []
    _rows=_rows.get('links',_rows) if isinstance(_rows,dict) else _rows
    _row_meta=next((r for r in _rows if isinstance(r,dict) and r.get('id')==lift.get('id')),None)
-  except Exception:_row_meta=None
-  _one_way_b=bool(_row_meta and _row_meta.get('unlockFromSide')=='b' and lift.get('state')=='locked' and lift.get('dockState')=='b')
-  # Claude 2026-11-04: a lift callable from both landings is passable in any state but locked (lift_traces.two_way)
-  if not _one_way_b and lift.get('state') not in ('a','b','moving') and not (lift.get('state')=='unknown' and __import__('lift_traces').two_way(lift.get('id'),req.get('openEntranceFlags',[]))):continue
+  except Exception:_row_meta=None;_lift_poly=None;_lift_unk_ok=None
+  _ufl_meta=str((_row_meta or {}).get('unlockFlag') or '0').strip()
+  _req_flags={str(x) for x in req.get('openEntranceFlags',[])}
+  _unlock_unmet=bool(_ufl_meta and _ufl_meta!='0' and (_ufl_meta not in _req_flags or ('!'+_ufl_meta) in _req_flags))
+  _one_way_b=bool(_row_meta and _row_meta.get('unlockFromSide')=='b' and ((lift.get('state')=='locked' and lift.get('dockState')=='b') or (lift.get('state')=='unknown' and _unlock_unmet)))
+  # R218 (Ticket ext-20261207-150014-a245c265): every unlocked/passable lift routes identically across a/b/moving/unknown; locked lifts remain strictly blocked.
+  _unk_pass=bool(lift.get('state')=='unknown' and (__import__('lift_traces').two_way(lift.get('id'),req.get('openEntranceFlags',[])) or (_lift_unk_ok is not None and _lift_unk_ok(_row_meta,req.get('openEntranceFlags',[])))))
+  if not _one_way_b and lift.get('state') not in ('a','b','moving') and not _unk_pass:continue
   lw,a=normalize(lift['map'],lift['from']);_,b=normalize(lift['map'],lift['to'])
   # Claude 2026-11-02 (fix_ashen_east_frame.py): in a cross-map plan of a CROSS_ONLY_FRAMES pair the other map's lifts count too
   # Claude 2026-11-06 (紫雨 p12 catch-up from the storehouse m21_01 to the main gate door in m21_00: the planner went without the m21_00 rampart
   # lift lift:21001515 and the leg fell to the collision fallback): a SHARED_PATCH_FRAMES pair is one place, so its lifts count both ways
   if lw!=world and not (tw!=world and any(lw in g and world in g for g in CROSS_ONLY_FRAMES)) and not any(lw in g and world in g for g in SHARED_PATCH_FRAMES):continue
-  # Claude 2026-10-20 (user 17:05): the two call landings of a lift are usually on opposite sides of the cage (Stormveil 10001510:
-  # 12 m apart), so a straight a->b line was drawn diagonally through walls. Ride path = landing -> platform column (oriented deck
-  # centre, lift_shafts.footprint) -> vertical ride -> platform column -> other landing. Falls back to the straight link if unknown.
+  # R218 unified canonical lift polyline: [entry_lever -> entry_platform_pad -> exit_platform_pad -> exit_lever] regardless of platform state or collision-cache availability.
   ride=None
   try:
-   _fp=_lift_fp(ROOT.parents[3],_row_meta) if _row_meta else None
-   if _fp:
-    _,ca=normalize(lift['map'],[_fp['center'][0],float(lift['from'][1]),_fp['center'][1]]);_,cb=normalize(lift['map'],[_fp['center'][0],float(lift['to'][1]),_fp['center'][1]])
-    ride=[a.tolist(),ca.tolist(),cb.tolist(),b.tolist()]
+   if _lift_poly is not None:
+    ride=_lift_poly(ROOT.parents[3],_row_meta or lift,lift['from'],lift['to'],normalize=normalize,map_a=lift['map'])
   except Exception:ride=None
+  if not ride or len(ride)<2:
+   cx,cz=0.5*(float(a[0])+float(b[0])),0.5*(float(a[2])+float(b[2]))
+   ride=[a.tolist(),[cx,float(a[1]),cz],[cx,float(b[1]),cz],b.tolist()]
+  _nseg=max(1,len(ride)-1)
   if _one_way_b:
-   if ride:transitions.append(dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':b.tolist(),'to':a.tolist()},points=ride[::-1],segmentKinds=['lift_b']*3))
-   else:transitions.append(dict(kind='lift_b',**{'from':b.tolist(),'to':a.tolist()}))
-  elif ride:
-   transitions.extend([dict(kind='lift_a',id=str(lift.get('id'))+':a',**{'from':a.tolist(),'to':b.tolist()},points=ride,segmentKinds=['lift_a']*3),dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':b.tolist(),'to':a.tolist()},points=ride[::-1],segmentKinds=['lift_b']*3)])
-  else:transitions.extend([dict(kind='lift_a',**{'from':a.tolist(),'to':b.tolist()}),dict(kind='lift_b',**{'from':b.tolist(),'to':a.tolist()})])
+   transitions.append(dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':ride[-1],'to':ride[0]},points=ride[::-1],segmentKinds=['lift_b']*_nseg))
+  else:
+   transitions.extend([dict(kind='lift_a',id=str(lift.get('id'))+':a',**{'from':ride[0],'to':ride[-1]},points=ride,segmentKinds=['lift_a']*_nseg),dict(kind='lift_b',id=str(lift.get('id'))+':b',**{'from':ride[-1],'to':ride[0]},points=ride[::-1],segmentKinds=['lift_b']*_nseg)])
  for ladder in req.get('ladders',[]):
   if ladder.get('requiredOpenFlag') and ladder['requiredOpenFlag'] not in req.get('openEntranceFlags',[]):continue
   lw,a=normalize(ladder['map'],ladder['from']);_,b=normalize(ladder['map'],ladder['to'])

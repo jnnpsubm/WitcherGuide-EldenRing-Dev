@@ -16,18 +16,16 @@ def route_tower_lift(graph,start,target,req,transitions,doors):
  if start[1]>=337 and not aboard:return None
  state=next((l['state'] for l in req.get('lifts',[]) if l['id']==LIFT),'unknown')
  def ground(a,b):return graph.route(np.asarray(a),np.asarray(b),transitions,req.get('blocked',[]),req.get('blockedTransitions',[]),req.get('bounds'),req.get('policy'),doors)
+ if state=='locked':return None
  if not aboard:
   head=ground(start,LOW)
   if head['state']!='ready':return head
-  if state!='b':
-   head['operation']='电梯未在下层停稳：沿箭头到踩踏开关呼叫，等平台到站；不要走入空井。' if state in ('a','moving') else '电梯状态暂未确认：箭头停在下层踩踏开关，等状态恢复后再乘坐。'
-   head['stageTarget']=LOW;head['waitingForLift']=LIFT
-   return head
  else:head=dict(state='ready',points=[start.tolist()],actions=[],expanded=0)
  tail=ground(HIGH,target)
  if tail['state']!='ready':return tail
  path=([start.tolist(),TOP,HIGH] if aboard else [head['points'][-1],BOTTOM,TOP,HIGH])
  head['points']+=path[1:]+tail['points'][1:]
  head['actions'] += [dict(kind='lift_b',**{'from':a,'to':b}) for a,b in zip(path,path[1:])]+tail['actions']
- head['operation']='乘坐神授塔升降平台上行，悬空箭头表示电梯行程；停稳后沿出口箭头前往赐福，再沿楼梯到塔顶双指。不要跳井。'
+ _base_op='乘坐神授塔升降平台上行，悬空箭头表示电梯行程；停稳后沿出口箭头前往赐福，再沿楼梯到塔顶双指。不要跳井。'
+ head['operation']=_base_op if (aboard or state=='b') else ('平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+_base_op)
  return head

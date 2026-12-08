@@ -69,6 +69,7 @@ partial class Hud {
     loadedReleaseHashes=prep.next;
     if(!prep.hudBinChanged){
      await ApplyHotReloadedContent(prep.library,prep.visits,prep.navChanged);
+     ApplyReleaseVersionBadge(versionBadgeText,versionBadge,Root);
      if(prep.probeBinChanged){
       try{if(probe is {HasExited:false})probe.Kill(entireProcessTree:true);}catch{}
       probe?.Dispose();probe=null;running=false;reconnectAfter=DateTime.UtcNow;
@@ -93,11 +94,33 @@ partial class Hud {
   };
   Closed+=(_,_)=>contentReloadTimer.Stop();contentReloadTimer.Start();
  }
+ internal static (string badge,string tooltip) ApplyReleaseVersionBadge(System.Windows.Controls.TextBlock badgeText,System.Windows.Controls.Border badgeBorder,string root){
+  var (verBadge,verTip)=LoadReleaseVersionBadge(root);
+  badgeText.Text=verBadge;
+  badgeBorder.ToolTip=verTip;
+  return (verBadge,verTip);
+ }
  internal static void ContentReloadTests(){
   if(!IsNavRuntimeKey("data/guides/surfaces/m60.json"))throw new Exception("surfaces/*.json must trigger nav reload");
   if(!IsNavRuntimeKey("data/guides/ernav-regions.json"))throw new Exception("ernav-regions.json must trigger nav reload");
   if(!IsNavRuntimeKey("data/navmesh/source-manifest.json"))throw new Exception("data/navmesh/* must trigger nav reload");
   if(IsNavRuntimeKey("data/guides/library.json"))throw new Exception("library.json should allow fast nav reuse");
   if(!IsProbeConfigKey("data/guides/moving-passages.json"))throw new Exception("moving-passages.json must trigger probe reload");
+  // R217: verify hot-reloaded content-release.json immediately refreshes versionBadgeText & versionBadge.ToolTip
+  var tmp=Path.Combine(Path.GetTempPath(),"wg-hotreload-badge-"+Guid.NewGuid().ToString("N"));
+  try{
+   var pDir=Path.Combine(tmp,"portable");var appDir=Path.Combine(pDir,"app");Directory.CreateDirectory(Path.Combine(appDir,"data/guides"));
+   File.WriteAllText(Path.Combine(pDir,"release-meta.json"),"{\"version\":\"v0.2.7-alpha\"}");
+   var crPath=Path.Combine(appDir,"data/guides/content-release.json");
+   File.WriteAllText(crPath,"{\"name\":\"agy-round216-dev-portable-abc\",\"at\":\"2026-12-07T02:00:00Z\"}");
+   var tb=new System.Windows.Controls.TextBlock();
+   var bd=new System.Windows.Controls.Border{Child=tb};
+   ApplyReleaseVersionBadge(tb,bd,appDir);
+   if(tb.Text!="v0.2.7-alpha · R216"||!(bd.ToolTip is string t0&&t0.Contains("round216")))throw new Exception($"Initial badge mismatch: text='{tb.Text}' tip='{bd.ToolTip}'");
+   // Simulate hot-reload updating content-release.json to round217 without restarting HUD
+   File.WriteAllText(crPath,"{\"name\":\"agy-round217-dev-portable-def\",\"publishedAt\":\"2026-12-07T05:30:00Z\"}");
+   ApplyReleaseVersionBadge(tb,bd,appDir);
+   if(tb.Text!="v0.2.7-alpha · R217"||!(bd.ToolTip is string t1&&t1.Contains("round217")))throw new Exception($"Hot-reloaded badge did not refresh: text='{tb.Text}' tip='{bd.ToolTip}'");
+  }finally{try{Directory.Delete(tmp,true);}catch{}}
  }
 }

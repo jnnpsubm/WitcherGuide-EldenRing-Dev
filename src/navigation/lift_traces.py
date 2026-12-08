@@ -101,8 +101,10 @@ def gate_boarding(result,start):
   result['operation']=first['operation'];return result
  if first['transportState']==first['boardingState']:
   result['operation']=first['operation'];return result
- if first.get('twoWayCall') and first['transportState']!='locked':
-  result['operation']='平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+first['operation'];return result
+ # R218 (Ticket ext-20261207-150014-a245c265): every unlocked/passable lift emits the unified full polyline
+ # [entry_lever -> entry_pad -> vertical shaft -> exit_pad -> exit_lever] regardless of platform state (a/b/moving/unknown).
+ if first['transportState']!='locked':
+  result['operation']='平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+(first.get('operation') or '');return result
  points=first['points'];shaft=points[1:-1]
  aboard=first['transportState']=='moving' and any(math.hypot(start[0]-p[0],start[2]-p[2])<3 for p in shaft)
  if aboard:result['operation']=first['operation'];return result

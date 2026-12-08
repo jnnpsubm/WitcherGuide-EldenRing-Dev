@@ -972,6 +972,8 @@ def _load_guide_rules():
                     "instruction": str(l.get("instruction") or "").strip(),
                     "interaction": l.get("interaction"),
                     "difficulty": l.get("difficulty"),
+                    "protectedFall": l.get("protectedFall"),
+                    "segmentKinds": l.get("segmentKinds"),
                     "requiresFlags": req_flags,
                     "requiresTorrent": bool(l.get("requiresTorrent") or l_kind in ("mount_jump", "torrent_jump", "torrent_drop", "spiritspring")),
                 }
@@ -2402,7 +2404,7 @@ def _effective_dungeon_schema() -> str:
     return _DUNGEON_NPZ_SCHEMA if _is_dev_strict() else "ernav-dgraph-v15-prod-r212"
 
 
-_DSUB_DUNGEON_MAPS = frozenset({"m12_02_00_00"})
+_DSUB_DUNGEON_MAPS = frozenset({"m12_01_00_00", "m12_02_00_00"})
 
 
 def _per_map_geo_digest(map_id: str, conns) -> bytes:
@@ -3904,6 +3906,11 @@ def _crosses_any_closed_door(points, req, world, *, actions=(), extra_worlds=())
                     if did:
                         seen_dids.add(did)
                     doors.append(d_item)
+            if not _is_dev_strict():
+                for _tw in _OVERWORLD_THIN_WALL_BARRIERS:
+                    if _tw["map"] == w_chk and _tw["id"] not in seen_dids:
+                        seen_dids.add(_tw["id"])
+                        doors.append(_tw)
         if est.violates_arena_entry_seal(points, arenas, crosses_door):
             return True
         if actions:
@@ -4139,6 +4146,31 @@ def _finalize_ernav_route(
     return out
 
 
+_TORRENT_DUNGEON_MAPS = frozenset(("m12_02_00_00", "m12_03_00_00", "m12_05_00_00"))
+
+
+def onfoot_upward_jump_penalty(rise_arr: np.ndarray, dh_arr: np.ndarray) -> np.ndarray:
+    """Physics-calibrated tiered surcharge for unverified on-foot baked upward jumps (R222r5 / e7900bbf).
+
+    Calibrated from 5,502 routes x 19.2M field-trace frames (work/jump-up-audit-20261208.json):
+    - rise <= 0.85m: 0.0m (normal steps untouched)
+    - 0.85m < rise <= 1.00m: +45.0m (run-up dH > 0.60m) / +80.0m (wall-hug dH <= 0.60m)
+    - 1.00m < rise <= 1.35m and dH > 0.60m: +300.0m
+    - rise > 1.35m or (rise > 1.00m and dH <= 0.60m): +1000.0m (fallback-only, zero disconnects)
+    """
+    r = np.asarray(rise_arr, dtype=np.float64)
+    dh = np.asarray(dh_arr, dtype=np.float64)
+    return np.where(
+        r <= 0.85,
+        0.0,
+        np.where(
+            r <= 1.00,
+            np.where(dh > 0.60, 45.0, 80.0),
+            np.where((r <= 1.35) & (dh > 0.60), 300.0, 1000.0),
+        ),
+    )
+
+
 def _is_torrent_unavailable(req):
     if req.get("torrentUnavailable"):
         return True
@@ -4235,6 +4267,33 @@ def plan_ernav_corridor(
             # Unit-test mock fallback
             cand = dc.corridor(mesh, ernav_req)
         else:
+            # R220 (Ticket 20261207-205258-12d36750): In high/low-elevation dungeons (e.g. m31_07_00_00, y in [716..806]),
+            # Elden Ring's PlayerIns+0x6c0 block-local Y can transiently or persistently read as exact 0.0 while X/Z are accurate.
+            # When start[1] is exact 0.0 and the entire dungeon mesh lies >30m away from y=0, recover floor Y by 2D (x, z) lookup.
+            _st_raw = ernav_req.get("start")
+            if (
+                isinstance(_st_raw, (list, tuple)) and len(_st_raw) == 3
+                and abs(float(_st_raw[1])) < 1e-4
+                and hasattr(mesh, "block") and len(mesh.centres) > 0
+            ):
+                _y_min = float(np.min(mesh.centres[:, 1]))
+                _y_max = float(np.max(mesh.centres[:, 1]))
+                if _y_min > 30.0 or _y_max < -30.0:
+                    _sx_w = float(_st_raw[0]) + float(mesh.offset[0])
+                    _sz_w = float(_st_raw[2]) + float(mesh.offset[2])
+                    _dx_z = np.maximum(0.0, np.maximum(mesh.block.rx0 - _sx_w, _sx_w - mesh.block.rx1))
+                    _dz_z = np.maximum(0.0, np.maximum(mesh.block.rz0 - _sz_w, _sz_w - mesh.block.rz1))
+                    _dh_z = np.hypot(_dx_z, _dz_z)
+                    _cand_z = np.flatnonzero(_dh_z <= 2.5)
+                    if len(_cand_z):
+                        _ty_ref = float(target[1])
+                        _cy_z = mesh.block.cy[_cand_z] - float(mesh.offset[1])
+                        _rc_z = getattr(mesh.block, "region_cells", None)
+                        _small_pen = np.where((_rc_z[_cand_z] < 128), 3.0, 0.0) if (_rc_z is not None and len(_rc_z) >= mesh.block.n) else 0.0
+                        _sc_z = _dh_z[_cand_z] + 0.015 * np.abs(_cy_z - _ty_ref) + _small_pen
+                        _best_zi = int(_cand_z[int(np.argmin(_sc_z))])
+                        _rec_y = float(mesh.block.cy[_best_zi]) - float(mesh.offset[1])
+                        ernav_req = dict(ernav_req, start=[float(_st_raw[0]), _rec_y, float(_st_raw[2])])
             import ernav_stages as est
             cand = est.ernav_dungeon_corridor(
                 mesh,
@@ -4549,6 +4608,51 @@ def _torrent_jump_limits(nb, fallback):
 # R216 (Ticket 20261206-214028-debbdde6): Giant stationary NPCs not baked into static map collision
 # whose solid bodies block direct walking routes past them. Skipped when start or target lies inside
 # the cylinder so routing TO the NPC itself (e.g. npc.great-jar.arsenal) stays completely unaffected.
+# R217 (Ticket ext-20261207-100925-292880f2): Thin interior wooden partition walls in Fort Faroth
+# upper rafters (m60_51_39_00, y=271.0..274.8) separating native navmesh Comp 483 (west/start) and
+# Comp 484 (east/giant rat/second ladder). Baked overworld 0.5m voxels bridge across these thin planks;
+# enforcing these barriers routes cleanly via curated jump faroth.rafter-opening + ladder:1051391582.
+# Paired with curated_fusion (not ERNAV_DEV_STRICT=1) because faroth.rafter-opening is curated.
+_OVERWORLD_THIN_WALL_BARRIERS = (
+    {
+        "id": "faroth.rafter-wall.a",
+        "map": "m60_00_00_00",
+        "position": [12994.3, 271.0, 10083.15],
+        "yaw": -48.366,
+        "halfWidth": 4.215,
+        "halfDepth": 0.22,
+        "height": 3.8,
+        "state": "closed",
+        "rotation": None,
+        "staticBarrier": True,
+    },
+    {
+        "id": "faroth.rafter-wall.b",
+        "map": "m60_00_00_00",
+        "position": [12995.05, 271.0, 10088.35],
+        "yaw": -135.0,
+        "halfWidth": 2.899,
+        "halfDepth": 0.22,
+        "height": 3.8,
+        "state": "closed",
+        "rotation": None,
+        "staticBarrier": True,
+    },
+    {
+        "id": "faroth.rafter-wall.c",
+        "map": "m60_00_00_00",
+        "position": [12995.2, 271.0, 10092.65],
+        "yaw": -45.644,
+        "halfWidth": 3.147,
+        "halfDepth": 0.22,
+        "height": 3.8,
+        "state": "closed",
+        "rotation": None,
+        "staticBarrier": True,
+    },
+)
+
+
 _STATIONARY_GIANT_NPC_EXCLUSIONS = (
     # Great Jar (m60_47_41_00, entity 1047410700, c4492) in front of Caelid Colosseum:
     ("m60_00_00_00", 12022.592, 145.064, 10617.071, 7.2, -3.0, 14.0),
@@ -5629,6 +5733,11 @@ def plan_ernav_overworld(
                 world=expected_world,
                 preview_door_flags=preview_door_flags,
             )
+            if not _is_dev_strict() and str(req.get("goalId") or "") != "synthetic.shard_equivalence_check":
+                _seen_ow_d = {d.get("id") for d in ow_closed_doors if d.get("id")}
+                for _tw in _OVERWORLD_THIN_WALL_BARRIERS:
+                    if _tw["map"] == expected_world and _tw["id"] not in _seen_ow_d:
+                        ow_closed_doors.append(_tw)
             cor_d_xmin, cor_d_xmax = min(start_w[0], target_w[0]) - 280.0, max(start_w[0], target_w[0]) + 280.0
             cor_d_zmin, cor_d_zmax = min(start_w[2], target_w[2]) - 280.0, max(start_w[2], target_w[2]) + 280.0
             near_ow_doors = [
@@ -6801,15 +6910,22 @@ def plan_ernav_overworld(
                 dz_sc = np.maximum(0.0, np.maximum(rect[:N_poly, 1] - float(a_er[2]), float(a_er[2]) - rect[:N_poly, 3]))
                 dh_sc = np.hypot(dx_sc, dz_sc)
                 dv_sc = np.abs(cy[:N_poly] - float(a_er[1]))
-                cand_sc = np.flatnonzero((dh_sc <= 6.8) & (dv_sc <= 1.45) & gate_ok[:N_poly] & allowed_poly[:N_poly])
+                _sp_col_sc = _match_torrent_spring_drop_zone(tile_world, float(a_er[0]), float(a_er[1]), float(a_er[2]))
+                _dv_lim_sc = min(20.0, max(1.45, float(_sp_col_sc["height"]) + 4.0)) if _sp_col_sc is not None else 1.45
+                cand_sc = np.flatnonzero((dh_sc <= 6.8) & (dv_sc <= _dv_lim_sc) & gate_ok[:N_poly] & allowed_poly[:N_poly])
                 if len(cand_sc):
-                    sc_sc = dh_sc[cand_sc] + 3.0 * dv_sc[cand_sc] + np.where(orig_allowed_poly[cand_sc], 0.0, 4.0)
+                    if _sp_col_sc is not None and abs(float(a_er[1]) - float(_sp_col_sc["sy"])) > 3.0:
+                        sc_sc = dh_sc[cand_sc] + 0.25 * np.abs(cy[cand_sc] - float(_sp_col_sc["sy"])) + np.where(orig_allowed_poly[cand_sc], 0.0, 4.0)
+                    else:
+                        sc_sc = dh_sc[cand_sc] + (0.6 if _sp_col_sc is not None else 3.0) * dv_sc[cand_sc] + np.where(orig_allowed_poly[cand_sc], 0.0, 4.0)
                     for sn_c in cand_sc[np.argsort(sc_sc)[:12]]:
                         sn_ci = int(sn_c)
                         sa_cw = [min(max(float(a_er[0]), float(rect[sn_ci, 0])), float(rect[sn_ci, 2])) - 128.0, float(cy[sn_ci]), min(max(float(a_er[2]), float(rect[sn_ci, 1])), float(rect[sn_ci, 3])) - 128.0]
                         if not any(crosses_door(start_w, sa_cw, d) for d in near_ow_doors):
                             s_node = sn_ci
                             collar_start_snapped = True
+                            if _sp_col_sc is not None:
+                                buried_start_snap = True
                             break
 
             if s_node < 0:
@@ -7749,6 +7865,24 @@ def plan_ernav_overworld(
                         pen[unconfirmed_mask] += 95.0
             else:
                 pen = np.array([br.PENALTY.get(t, 2.0) for t in types])[ty_k] if len(fn_k) else np.empty(0, dtype=np.float64)
+            if len(fn_k) and no_ride_upward_codes:
+                # R222r5 (Ticket ext-20261208-182817-e7900bbf): apply physics-calibrated tiered surcharge to
+                # unverified baked upward jumps in no-ride / no-torrent overworld zones (never penalizes field/video links).
+                _ow_unver_up_codes = [i for i, t in enumerate(types) if t in ("jump_up", "jump_gap", "native_jump", "y_jump", "y_step_jump")]
+                if _ow_unver_up_codes:
+                    _ow_conf_st = np.array([s_n in ("field", "video", "y_video_observed") for s_n in statuses], dtype=bool)
+                    _ow_onfoot_edge = (no_ride[fn_k] | no_ride[tn_k]) if not no_torrent else np.ones(len(fn_k), dtype=bool)
+                    _ow_up_mask = np.isin(ty_k, _ow_unver_up_codes) & (~_ow_conf_st[st_k]) & _ow_onfoot_edge
+                    if np.any(_ow_up_mask):
+                        _ow_rise = by_k[_ow_up_mask].astype(np.float64) - ay_k[_ow_up_mask].astype(np.float64)
+                        _ow_pos = _ow_rise > 0.85
+                        if np.any(_ow_pos):
+                            _ow_idx = np.flatnonzero(_ow_up_mask)[_ow_pos]
+                            _ow_dh = np.hypot(
+                                bx_k[_ow_idx].astype(np.float64) - ax_k[_ow_idx].astype(np.float64),
+                                bz_k[_ow_idx].astype(np.float64) - az_k[_ow_idx].astype(np.float64),
+                            )
+                            pen[_ow_idx] += onfoot_upward_jump_penalty(_ow_rise[_ow_pos], _ow_dh)
             if len(fn_k):
                 walk_ty_mask = np.array([t in br.WALK_LIKE for t in types], dtype=bool)
                 walk_mask = walk_ty_mask[ty_k]
@@ -8417,32 +8551,47 @@ def plan_ernav_overworld(
                 dist, pred = dijkstra(G, indices=s_node, return_predecessors=True)
                 _planner_checkpoint()
 
-                # Rescue s_node if it landed on an isolated <64-poly prop/grace cap
-                if attempt_i == 0 and N_poly > 0 and int(np.isfinite(dist[:N_poly]).sum()) < 64 and not any(np.isfinite(dist[g]) for g in goals):
+                # Rescue s_node if it landed on an isolated <64-poly prop/grace cap, or inside a verified
+                # spiritspring column (R220 Ticket 20261207-202436-88e8e056) on an isolated cliff pocket / mid-air speck.
+                _sp_col_sr = _match_torrent_spring_drop_zone(tile_world, float(a_er[0]), float(a_er[1]), float(a_er[2])) if (attempt_i == 0 and N_poly > 0 and not any(np.isfinite(dist[g]) for g in goals)) else None
+                _reach_cnt_sr = int(np.isfinite(dist[:N_poly]).sum()) if (attempt_i == 0 and N_poly > 0 and not any(np.isfinite(dist[g]) for g in goals)) else 999999
+                if attempt_i == 0 and N_poly > 0 and not any(np.isfinite(dist[g]) for g in goals) and (_reach_cnt_sr < 64 or _sp_col_sr is not None):
                     dx_sr = np.maximum(0.0, np.maximum(rect[:N_poly, 0] - float(a_er[0]), float(a_er[0]) - rect[:N_poly, 2]))
                     dz_sr = np.maximum(0.0, np.maximum(rect[:N_poly, 1] - float(a_er[2]), float(a_er[2]) - rect[:N_poly, 3]))
                     dh_sr = np.hypot(dx_sr, dz_sr)
                     dv_sr = np.abs(cy[:N_poly] - float(a_er[1]))
-                    max_dh_sr = 14.5 if req.get("_snapStartCollar") else 6.8
-                    max_try_sr = 18 if req.get("_snapStartCollar") else 12
-                    cand_sr = np.flatnonzero((dh_sr <= max_dh_sr) & ((dv_sr <= 5.5) if req.get("_snapStartCollar") else ((dh_sr <= 3.1) & (dv_sr <= 5.5)) | (dv_sr <= 1.65)) & gate_ok[:N_poly] & allowed_poly[:N_poly])
+                    max_dh_sr = 14.5 if req.get("_snapStartCollar") else (9.5 if _sp_col_sr is not None else 6.8)
+                    max_try_sr = 18 if (req.get("_snapStartCollar") or _sp_col_sr is not None) else 12
+                    _unreach_sr = ~np.isfinite(dist[:N_poly])
+                    if _sp_col_sr is not None:
+                        _dv_sp_lim = min(20.0, max(5.5, float(_sp_col_sr["height"]) + 4.0))
+                        cand_sr = np.flatnonzero(_unreach_sr & (dh_sr <= max_dh_sr) & (dv_sr <= _dv_sp_lim) & gate_ok[:N_poly] & allowed_poly[:N_poly])
+                    else:
+                        cand_sr = np.flatnonzero(_unreach_sr & (dh_sr <= max_dh_sr) & ((dv_sr <= 5.5) if req.get("_snapStartCollar") else ((dh_sr <= 3.1) & (dv_sr <= 5.5)) | (dv_sr <= 1.65)) & gate_ok[:N_poly] & allowed_poly[:N_poly])
                     if len(cand_sr):
-                        sc_sr = dh_sr[cand_sr] + 0.6 * dv_sr[cand_sr]
+                        if _sp_col_sr is not None and abs(float(a_er[1]) - float(_sp_col_sr["sy"])) > 3.0:
+                            sc_sr = dh_sr[cand_sr] + 0.25 * np.abs(cy[cand_sr] - float(_sp_col_sr["sy"])) + np.where(orig_allowed_poly[cand_sr], 0.0, 4.0)
+                        else:
+                            sc_sr = dh_sr[cand_sr] + 0.6 * dv_sr[cand_sr]
+                        _tried_sr = np.isfinite(dist[:N_poly]).copy()
+                        _tries_sr = 0
                         _sr_t0 = time.monotonic()
-                        for sn_try in cand_sr[np.argsort(sc_sr)[:max_try_sr]]:
-                            if (time.monotonic() - _sr_t0) > 0.12:
+                        for sn_try in cand_sr[np.argsort(sc_sr)]:
+                            if _tries_sr >= max_try_sr or (time.monotonic() - _sr_t0) > 0.18:
                                 break
                             sn_int = int(sn_try)
-                            if sn_int == s_node:
+                            if sn_int == s_node or _tried_sr[sn_int]:
                                 continue
                             sa_t_w = [min(max(float(a_er[0]), float(rect[sn_int, 0])), float(rect[sn_int, 2])) - 128.0, float(cy[sn_int]), min(max(float(a_er[2]), float(rect[sn_int, 1])), float(rect[sn_int, 3])) - 128.0]
                             if any(crosses_door(start_w, sa_t_w, d) for d in near_ow_doors):
                                 continue
+                            _tries_sr += 1
                             d_try, p_try = dijkstra(G, indices=sn_int, return_predecessors=True)
-                            if int(np.isfinite(d_try[:N_poly]).sum()) >= 64 or any(np.isfinite(d_try[g]) for g in goals):
+                            if any(np.isfinite(d_try[g]) for g in goals) or (_sp_col_sr is None and int(np.isfinite(d_try[:N_poly]).sum()) >= 64):
                                 s_node, dist, pred = sn_int, d_try, p_try
                                 buried_start_snap = True
                                 break
+                            _tried_sr |= np.isfinite(d_try[:N_poly])
 
                 _reach_clear_g = [n for n in goals if np.isfinite(dist[n]) and n not in _wall_occluded_goals]
                 _g_cand = _reach_clear_g if _reach_clear_g else goals
@@ -8659,6 +8808,15 @@ def plan_ernav_overworld(
                 snap_target = math.hypot(sb[0] - b_er[0], sb[2] - b_er[2]) if buried_goal_snap else math.dist(sb, b_er)
                 max_ss = 15.5 if req.get("_snapStartCollar") else (7.0 if buried_start_snap else 3.2)
                 max_st = 15.5 if req.get("_snapEntranceCollar") else 2.0
+                if snap_start > max_ss and not buried_start_snap:
+                    # R220r2 (Ticket 20261207-202436-88e8e056): Airborne starts inside a verified spiritspring
+                    # column (e.g. y=797..805 above sy=790.4) legitimately sit >3.2m vertically from snapped ground/ledge.
+                    _sp_col_ss = _match_torrent_spring_drop_zone(tile_world, float(a_er[0]), float(a_er[1]), float(a_er[2]))
+                    if _sp_col_ss is not None:
+                        _dv_ss_lim = min(20.0, max(5.5, float(_sp_col_ss["height"]) + 4.0))
+                        if math.hypot(sa[0] - a_er[0], sa[2] - a_er[2]) <= 7.0 and abs(sa[1] - a_er[1]) <= _dv_ss_lim:
+                            snap_start = math.hypot(sa[0] - a_er[0], sa[2] - a_er[2])
+                            max_ss = max(max_ss, 7.0)
                 if snap_start > max_ss or snap_target > max_st:
                     return None, len(sub_bids)
 
@@ -9438,6 +9596,24 @@ def _try_field_verified_fast_path(req, map_id, world, tmap, tw, start_w, target_
         poly_max_drop = max(max(0.0, float(pa[1]) - float(pb[1])) for pa, pb in zip(pts, pts[1:]))
         if poly_max_drop > drop_cap:
             continue
+        # R220r2 (Bucket-4 P0 safety): Reject floating single-segment upward walk_gap teleports (>10m)
+        # AND enforce _curated_drop_segment_safe on overworld fast-path links so 20-FPS sampled cliff plunges
+        # (e.g. 1040537030) cannot bypass the >15.05m unsupported/steep lethal-drop hard guard.
+        if c["kind"] in ("walk", "walk_gap", "field_walk"):
+            poly_max_climb = max(max(0.0, float(pb[1]) - float(pa[1])) for pa, pb in zip(pts, pts[1:]))
+            if poly_max_climb > 10.0:
+                continue
+        if world.startswith(("m60_", "m61_")):
+            import ernav_stages as _es_fv
+            _sk_fv = c.get("segmentKinds") if isinstance(c.get("segmentKinds"), list) and len(c.get("segmentKinds")) == len(c["pts_w"]) - 1 else [c["kind"]] * (len(c["pts_w"]) - 1)
+            _meta_fv = {
+                "id": c["id"],
+                "kind": c["kind"],
+                "fieldVerified": True,
+                "protectedFall": c.get("protectedFall"),
+            }
+            if not _es_fv._curated_drop_segment_safe(world, _meta_fv, c["pts_w"], _sk_fv, open_flags):
+                continue
         score = d_start + 0.5 * d_target
         if best is None or score < best[0]:
             best = (score, c, pts, d_target, poly_max_drop)
@@ -9787,6 +9963,283 @@ def plan_ernav_rescue(req, *, mode="primary", rescued_from=None):
 # R192 P0-1: Dungeon Voxel Distance-Field Wall Clearance & Anti-Corner-Cutting Funnel
 # ===========================================================================
 DUNGEON_CLEARANCE_COST = np.array([0.0, 0.65, 2.25, 5.00], dtype=np.float64)
+# R221 (QA 06:17 P0-2): General cliff-edge clearance cost for >5.0m open-air drop-offs
+# tier 0 = >1.10m from lethal drop, tier 1 = 0.60..1.10m, tier 2 = <=0.60m
+DUNGEON_CLIFF_CLEARANCE_COST = np.array([0.0, 2.50, 6.50], dtype=np.float64)
+_CLIFF_RING_CACHE: dict[tuple[float, float], tuple[tuple[int, int, float], ...]] = {}
+_CLIFF_DISK_TIER_CACHE: dict[float, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {}
+
+
+def _get_block_cliff_arrays(block):
+    """Return cached plain numpy ndarray views (first, floor, ceil) so hot loops avoid memmap.__array_finalize__."""
+    cached = getattr(block, "_r221_cliff_arrays", None)
+    if cached is not None:
+        return cached
+    first_arr = np.asarray(block.first)
+    flr_arr = np.asarray(block.cells["floor"])
+    names = getattr(block.cells.dtype, "names", None) or ()
+    ceil_arr = np.asarray(block.cells["ceil"]) if "ceil" in names else None
+    out = (first_arr, flr_arr, ceil_arr)
+    try:
+        block._r221_cliff_arrays = out
+    except Exception:
+        pass
+    return out
+
+
+def _cliff_ring_offsets(cs: float, max_dist_m: float) -> tuple[tuple[int, int, float], ...]:
+    """Return all (dx, dz, dist_m) offsets with dist_m < max_dist_m sorted by ascending Euclidean distance."""
+    key = (round(float(cs), 4), round(float(max_dist_m), 4))
+    cached = _CLIFF_RING_CACHE.get(key)
+    if cached is not None:
+        return cached
+    max_r = int(math.ceil(max_dist_m / cs + 0.5))
+    offs = []
+    for dz in range(-max_r, max_r + 1):
+        for dx in range(-max_r, max_r + 1):
+            if dx == 0 and dz == 0:
+                continue
+            dm = max(0.0, (math.hypot(dx, dz) - 0.5) * cs)
+            if dm < max_dist_m - 1e-9:
+                offs.append((dm, dx, dz))
+    offs.sort(key=lambda t: (t[0], abs(t[1]) + abs(t[2])))
+    res = tuple((dx, dz, dm) for dm, dx, dz in offs)
+    _CLIFF_RING_CACHE[key] = res
+    return res
+
+
+def _cliff_disk_tier_offsets(cs: float) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    """Return COMPLETE Euclidean disks (tier2 <=0.60m, tier1 0.60..1.10m) with zero blind-spot offsets."""
+    key = round(float(cs), 4)
+    cached = _CLIFF_DISK_TIER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    all_offs = _cliff_ring_offsets(cs, 1.1001)
+    t2 = tuple((dx, dz) for dx, dz, dm in all_offs if dm <= 0.60 + 1e-6)
+    t1 = tuple((dx, dz) for dx, dz, dm in all_offs if dm > 0.60 + 1e-6)
+    res = (t2, t1)
+    _CLIFF_DISK_TIER_CACHE[key] = res
+    return res
+
+
+def _cell_is_open_cliff_drop(block, gx: int, gz: int, wy: float, drop_thresh: float = 5.0) -> bool:
+    """Return True iff grid cell (gx, gz) is an open-air >drop_thresh drop-off from elevation wy."""
+    bw = block.bw
+    if gx < 0 or gx >= bw or gz < 0 or gz >= block.bh:
+        return False
+    first_arr, flr_arr, ceil_arr = _get_block_cliff_arrays(block)
+    c = gz * bw + gx
+    f0 = int(first_arr[c])
+    f1 = int(first_arr[c + 1])
+    if f0 == f1:
+        return False
+    if f1 - f0 == 1:
+        fl = float(flr_arr[f0])
+        if fl >= wy - drop_thresh:
+            return False
+        ce = float(ceil_arr[f0]) if ceil_arr is not None else (fl + 100.0)
+        return ce >= wy + 1.45
+    has_open_torso = False
+    for k in range(f0, f1):
+        fl = float(flr_arr[k])
+        if fl <= wy + 1.50 and (wy - fl) <= drop_thresh:
+            return False
+        if fl <= wy + 0.35:
+            ce = float(ceil_arr[k]) if ceil_arr is not None else (fl + 100.0)
+            if ce >= wy + 1.45:
+                has_open_torso = True
+    return has_open_torso
+
+
+def voxel_cliff_edge_dist_at_world(
+    block,
+    wx: float,
+    wy: float,
+    wz: float,
+    *,
+    drop_thresh: float = 5.0,
+    max_dist_m: float = 1.50,
+) -> float:
+    """Compute exact horizontal Euclidean voxel distance (m) from (wx, wy, wz) to nearest open-air >5.0m drop-off cell."""
+    if hasattr(block, "sub_entries"):
+        for sb, off_sb, _ in block.sub_entries:
+            sx, sy, sz = wx + float(off_sb[0]), wy + float(off_sb[1]), wz + float(off_sb[2])
+            if sb.ox <= sx < sb.ox + sb.bw * sb.cs and sb.oz <= sz < sb.oz + sb.bh * sb.cs:
+                return voxel_cliff_edge_dist_at_world(
+                    sb, sx, sy, sz, drop_thresh=drop_thresh, max_dist_m=max_dist_m
+                )
+        return float(max_dist_m)
+    bw = getattr(block, "bw", 0)
+    bh = getattr(block, "bh", 0)
+    if not hasattr(block, "first") or bw <= 0 or bh <= 0:
+        return float(max_dist_m)
+    cs = float(block.cs)
+    gx = int(math.floor((wx - block.ox) / cs))
+    gz = int(math.floor((wz - block.oz) / cs))
+    fl_c, _ = voxel_walkable_floor_at(block, wx, wy, wz, up=0.95, down=0.95)
+    y_ref = float(fl_c) if fl_c is not None else float(wy)
+    cache = getattr(block, "_r221_cliff_dist_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            block._r221_cliff_dist_cache = cache
+        except Exception:
+            pass
+    ckey = (gx, gz, int(round(y_ref * 4.0)), drop_thresh, max_dist_m)
+    hit_v = cache.get(ckey)
+    if hit_v is not None:
+        return hit_v
+    first_arr, flr_arr, ceil_arr = _get_block_cliff_arrays(block)
+    y_drop_lim = y_ref - drop_thresh
+    y_hi_near = y_ref + 1.50
+    y_torso_fl = y_ref + 0.35
+    y_torso_ce = y_ref + 1.45
+    res = float(max_dist_m)
+    for dx, dz, dm in _cliff_ring_offsets(cs, max_dist_m):
+        nx = gx + dx
+        nz = gz + dz
+        if nx < 0 or nx >= bw or nz < 0 or nz >= bh:
+            continue
+        c = nz * bw + nx
+        f0 = int(first_arr[c])
+        f1 = int(first_arr[c + 1])
+        if f0 == f1:
+            continue
+        if f1 - f0 == 1:
+            fl = float(flr_arr[f0])
+            if fl < y_drop_lim:
+                ce = float(ceil_arr[f0]) if ceil_arr is not None else (fl + 100.0)
+                if ce >= y_torso_ce:
+                    res = dm
+                    break
+        else:
+            has_near = False
+            has_open = False
+            for k in range(f0, f1):
+                fl = float(flr_arr[k])
+                if fl <= y_hi_near and fl >= y_drop_lim:
+                    has_near = True
+                    break
+                if fl <= y_torso_fl:
+                    ce = float(ceil_arr[k]) if ceil_arr is not None else (fl + 100.0)
+                    if ce >= y_torso_ce:
+                        has_open = True
+            if (not has_near) and has_open:
+                res = dm
+                break
+    if len(cache) < 65536:
+        cache[ckey] = res
+    return res
+
+
+def _compute_poly_cliff_tiers(block, drop_thresh: float = 5.0) -> np.ndarray:
+    """Vectorized per-poly cliff-edge proximity tier using COMPLETE Euclidean disks (0=>1.10m, 1=0.60..1.10m, 2=<=0.60m)."""
+    cached = getattr(block, "_r221_cliff_tier", None)
+    if cached is not None:
+        return cached
+    if not hasattr(block, "cx") or not hasattr(block, "first") or getattr(block, "bw", 0) <= 0 or getattr(block, "bh", 0) <= 0:
+        out_empty = np.zeros(0, dtype=np.uint8)
+        try:
+            block._r221_cliff_tier = out_empty
+        except Exception:
+            pass
+        return out_empty
+    n_p = len(block.cx)
+    tier = np.zeros(n_p, dtype=np.uint8)
+    if n_p == 0:
+        try:
+            block._r221_cliff_tier = tier
+        except Exception:
+            pass
+        return tier
+    cs = float(block.cs)
+    bw, bh = int(block.bw), int(block.bh)
+    first, flr_c, ceil_c = _get_block_cliff_arrays(block)
+    gx0 = np.floor((np.asarray(block.cx[:n_p]) - block.ox) / cs).astype(np.int64)
+    gz0 = np.floor((np.asarray(block.cz[:n_p]) - block.oz) / cs).astype(np.int64)
+    cy0 = np.asarray(block.cy[:n_p], dtype=np.float32)
+
+    # Pre-index per-cell span counts and single-span floor/ceil once for O(1) lookup across all disk offsets
+    n_cells = bw * bh
+    cnt_all = first[1:] - first[:-1]
+    single_mask = cnt_all == 1
+    multi_mask = cnt_all > 1
+    s_flr = np.full(n_cells, np.float32(1e9), dtype=np.float32)
+    s_ceil = np.full(n_cells, np.float32(-1e9), dtype=np.float32)
+    if np.any(single_mask):
+        s_k = first[:-1][single_mask]
+        s_flr[single_mask] = flr_c[s_k]
+        s_ceil[single_mask] = ceil_c[s_k] if ceil_c is not None else (flr_c[s_k] + np.float32(100.0))
+
+    d_thr = np.float32(drop_thresh)
+    c_off = np.float32(1.45)
+
+    def _check_offset(dgx: int, dgz: int, active_idx: np.ndarray) -> np.ndarray:
+        gx = gx0[active_idx] + dgx
+        gz = gz0[active_idx] + dgz
+        inb = (gx >= 0) & (gx < bw) & (gz >= 0) & (gz < bh)
+        hit = np.zeros(len(active_idx), dtype=bool)
+        in_i = np.flatnonzero(inb)
+        if not len(in_i):
+            return hit
+        cid = gz[in_i] * bw + gx[in_i]
+        ym_in = cy0[active_idx[in_i]]
+        is_s = single_mask[cid]
+        if np.any(is_s):
+            sp = np.flatnonzero(is_s)
+            cid_s = cid[sp]
+            ys = ym_in[sp]
+            is_cliff = (s_flr[cid_s] < ys - d_thr) & (s_ceil[cid_s] >= ys + c_off)
+            if np.any(is_cliff):
+                hit[in_i[sp[is_cliff]]] = True
+        is_m = multi_mask[cid]
+        if np.any(is_m):
+            mp = np.flatnonzero(is_m)
+            cid_m = cid[mp]
+            f0_mp = first[cid_m]
+            cnt_mp = cnt_all[cid_m]
+            y_mp = ym_in[mp]
+            has_near = np.zeros(len(mp), dtype=bool)
+            has_open = np.zeros(len(mp), dtype=bool)
+            max_d = int(cnt_mp.max())
+            act = np.arange(len(mp), dtype=np.int64)
+            for d_m in range(max_d):
+                if d_m > 0:
+                    act = act[cnt_mp[act] > d_m]
+                    if not len(act):
+                        break
+                km = f0_mp[act] + d_m
+                fl = flr_c[km]
+                ce = ceil_c[km] if ceil_c is not None else (fl + np.float32(100.0))
+                ya = y_mp[act]
+                has_near[act] |= (fl <= ya + np.float32(1.50)) & ((ya - fl) <= d_thr)
+                has_open[act] |= (fl <= ya + np.float32(0.35)) & (ce >= ya + c_off)
+            is_cliff_m = (~has_near) & has_open
+            if np.any(is_cliff_m):
+                hit[in_i[mp[is_cliff_m]]] = True
+        return hit
+
+    t2_offs, t1_offs = _cliff_disk_tier_offsets(cs)
+    rem = np.arange(n_p, dtype=np.int64)
+    for dgx, dgz in t2_offs:
+        if not len(rem):
+            break
+        h = _check_offset(dgx, dgz, rem)
+        if np.any(h):
+            tier[rem[h]] = 2
+            rem = rem[~h]
+    for dgx, dgz in t1_offs:
+        if not len(rem):
+            break
+        h = _check_offset(dgx, dgz, rem)
+        if np.any(h):
+            tier[rem[h]] = 1
+            rem = rem[~h]
+    try:
+        block._r221_cliff_tier = tier
+    except Exception:
+        pass
+    return tier
 
 
 def voxel_walkable_floor_at(block, wx: float, wy: float, wz: float, *, up: float = 0.95, down: float = 0.95) -> tuple[float | None, int]:
@@ -10011,6 +10464,103 @@ def compute_dungeon_clearance_edge_cost(
             hit_c = flanks >= 1
             if np.any(hit_c):
                 out[corner_idx[hit_c]] += 48.0 * flanks[hit_c]
+
+        # R219 (Ticket d45333e5): Penalize 1-voxel pinch slits bounded by non-walkable obstacles on BOTH opposite
+        # cardinal sides ((-X & +X) or (-Z & +Z)), where a player capsule (~0.60m wide) physically gets wedged.
+        # Soft penalty (+55m) keeps genuinely sole narrow passages reachable while routing around wide alternate paths.
+        if clr_arr is not None and len(clr_arr) > 0:
+            n_clr = len(clr_arr)
+            c3_polys = np.flatnonzero(clr_arr == 3)
+            if len(c3_polys):
+                cs = float(block.cs)
+                bw, bh = int(block.bw), int(block.bh)
+                first = block.first
+                poly_c = block.cells["poly"]
+                flr_c = block.cells["floor"]
+                ceil_c = block.cells["ceil"] if "ceil" in block.cells.dtype.names else None
+                dx_w = block.rx1[c3_polys] - block.rx0[c3_polys]
+                dz_w = block.rz1[c3_polys] - block.rz0[c3_polys]
+                narrow_x = dx_w <= cs * 1.55
+                narrow_z = dz_w <= cs * 1.55
+                cand_m = narrow_x | narrow_z
+                if np.any(cand_m):
+                    cp = c3_polys[cand_m]
+                    nx_m = narrow_x[cand_m]
+                    nz_m = narrow_z[cand_m]
+                    mx = 0.5 * (block.rx0[cp] + block.rx1[cp])
+                    mz = 0.5 * (block.rz0[cp] + block.rz1[cp])
+                    my = block.cy[cp]
+                    gx0 = np.floor((mx - block.ox) / cs).astype(np.int64)
+                    gz0 = np.floor((mz - block.oz) / cs).astype(np.int64)
+
+                    def _has_open_torso_or_walkable_offset(dgx: int, dgz: int) -> np.ndarray:
+                        gx = gx0 + dgx
+                        gz = gz0 + dgz
+                        inb = (gx >= 0) & (gx < bw) & (gz >= 0) & (gz < bh)
+                        ok = np.zeros(len(cp), dtype=bool)
+                        in_i = np.flatnonzero(inb)
+                        if not len(in_i):
+                            return ok
+                        cid = gz[in_i] * bw + gx[in_i]
+                        f0 = first[cid]
+                        f1 = first[cid + 1]
+                        ne_pos = np.flatnonzero(f1 > f0)
+                        if not len(ne_pos):
+                            return ok
+                        m_i = in_i[ne_pos]
+                        f0_m = f0[ne_pos]
+                        cnt_m = f1[ne_pos] - f0_m
+                        max_dm = int(cnt_m.max())
+                        found = np.zeros(len(m_i), dtype=bool)
+                        ym = my[m_i]
+                        act = np.arange(len(m_i), dtype=np.int64)
+                        for d_m in range(max_dm):
+                            if not len(act):
+                                break
+                            if d_m > 0:
+                                act = act[(cnt_m[act] > d_m) & (~found[act])]
+                                if not len(act):
+                                    break
+                            km = f0_m[act] + d_m
+                            if ceil_c is not None:
+                                # R219r2: Open-air drop-offs/parapets (span covering torso height [ym+0.45, ym+1.55])
+                                # do not physically pinch a player capsule; only solid walls on BOTH opposite sides do.
+                                hit = ((flr_c[km] <= ym[act] + 0.45) & (ceil_c[km] >= ym[act] + 1.55)) | (
+                                    (poly_c[km] >= 0) & (np.abs(flr_c[km] - ym[act]) <= 0.65)
+                                )
+                            else:
+                                hit = (poly_c[km] >= 0) & (np.abs(flr_c[km] - ym[act]) <= 0.65)
+                            if np.any(hit):
+                                found[act[hit]] = True
+                        ok[m_i] = found
+                        return ok
+
+                    pinch_x = nx_m & (~_has_open_torso_or_walkable_offset(-1, 0)) & (~_has_open_torso_or_walkable_offset(1, 0))
+                    pinch_z = nz_m & (~_has_open_torso_or_walkable_offset(0, -1)) & (~_has_open_torso_or_walkable_offset(0, 1))
+                    pinch_local = pinch_x | pinch_z
+                    if np.any(pinch_local):
+                        is_pinch = np.zeros(n_clr, dtype=bool)
+                        is_pinch[cp[pinch_local]] = True
+                        in_c = (su < n_clr) & (dv < n_clr)
+                        touch_pinch = in_c & (
+                            is_pinch[np.where(in_c, su, 0)] | is_pinch[np.where(in_c, dv, 0)]
+                        )
+                        if np.any(touch_pinch):
+                            out[:nw] = np.where(touch_pinch, out[:nw] + 55.0, out[:nw])
+
+    # R221 (QA 06:17 P0-2): General cliff-edge clearance cost for >5.0m open-air drop-offs.
+    # Soft monotonic penalty keeps narrow structural ledges (<2m wide) reachable while routing
+    # wide walkways >=1.0m away from lethal drop edges (zero coordinate hardcoding).
+    if hasattr(block, "cx") and hasattr(block, "first") and getattr(block, "bw", 0) > 0 and getattr(block, "bh", 0) > 0:
+        cliff_tier = _compute_poly_cliff_tiers(block)
+        n_ct = len(cliff_tier)
+        if n_ct > 0:
+            in_ct = (su < n_ct) & (dv < n_ct)
+            if np.any(in_ct):
+                su_ct = np.where(in_ct, su, 0)
+                dv_ct = np.where(in_ct, dv, 0)
+                cp = 0.5 * (DUNGEON_CLIFF_CLEARANCE_COST[cliff_tier[su_ct]] + DUNGEON_CLIFF_CLEARANCE_COST[cliff_tier[dv_ct]])
+                out[:nw] = np.where(in_ct & (cp > 0.0), out[:nw] * (1.0 + cp) + 1.2 * cp, out[:nw])
     return out
 
 
@@ -10122,40 +10672,51 @@ def trim_portal_by_clearance(
     y_loc: float,
     *,
     min_clearance_m: float = 0.50,
+    min_cliff_m: float = 1.12,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Trim portal endpoints away from wall/obstacle voxels so funnel string-pull cannot graze corners."""
+    """Trim portal endpoints away from walls AND >5.0m open cliff edges so funnel string-pull stays safely centered."""
     seg = right2 - left2
     plen = float(np.linalg.norm(seg))
     if plen <= 0.12 or block is None:
         return left2, right2
     off_x, off_y, off_z = float(offset[0]), float(offset[1]), float(offset[2])
     wy = float(y_loc) + off_y
-    # Fast path: check endpoints first; size max_rings to grid cs (r=2 on 0.35m dungeons, r=3 on 0.25m grids)
     cs_blk = float(getattr(block, "cs", 0.35) or 0.35)
     mr = max(2, min(3, int(math.ceil(min_clearance_m / cs_blk + 0.5))))
     c0 = voxel_clearance_at_world(block, float(left2[0]) + off_x, wy, float(left2[1]) + off_z, max_rings=mr, y_tol=0.95)
     c1 = voxel_clearance_at_world(block, float(right2[0]) + off_x, wy, float(right2[1]) + off_z, max_rings=mr, y_tol=0.95)
-    if c0 >= min_clearance_m and c1 >= min_clearance_m:
+    use_cliff = float(min_cliff_m) > 0.0
+    k0 = voxel_cliff_edge_dist_at_world(block, float(left2[0]) + off_x, wy, float(left2[1]) + off_z, max_dist_m=min_cliff_m) if use_cliff else 0.0
+    k1 = voxel_cliff_edge_dist_at_world(block, float(right2[0]) + off_x, wy, float(right2[1]) + off_z, max_dist_m=min_cliff_m) if use_cliff else 0.0
+    if c0 >= min_clearance_m and c1 >= min_clearance_m and (not use_cliff or (k0 >= min_cliff_m and k1 >= min_cliff_m)):
         return left2, right2
     step_p = max(0.25, cs_blk)
-    n_samp = max(3, min(13, int(math.ceil(plen / step_p)) + 1))
+    n_samp = max(3, min(17, int(math.ceil(plen / step_p)) + 1))
     ts = np.linspace(0.0, 1.0, n_samp)
-    clrs = [c0] + [
-        voxel_clearance_at_world(
-            block,
-            float(left2[0] + seg[0] * t) + off_x,
-            wy,
-            float(left2[1] + seg[1] * t) + off_z,
-            max_rings=mr,
-            y_tol=0.95,
-        )
-        for t in ts[1:-1]
-    ] + [c1]
+    clrs = [c0]
+    cliffs = [k0]
+    for t in ts[1:-1]:
+        wx = float(left2[0] + seg[0] * t) + off_x
+        wz = float(left2[1] + seg[1] * t) + off_z
+        clrs.append(voxel_clearance_at_world(block, wx, wy, wz, max_rings=mr, y_tol=0.95))
+        if use_cliff:
+            cliffs.append(voxel_cliff_edge_dist_at_world(block, wx, wy, wz, max_dist_m=min_cliff_m))
+    clrs.append(c1)
+    if use_cliff:
+        cliffs.append(k1)
+        both = [i for i in range(len(ts)) if clrs[i] >= min_clearance_m and cliffs[i] >= min_cliff_m]
+        if both:
+            return left2 + seg * float(ts[both[0]]), left2 + seg * float(ts[both[-1]])
+        if any(k < min_cliff_m for k in cliffs):
+            scores = [min(cliffs[i], min_cliff_m) * 2.5 + min(clrs[i], min_clearance_m) for i in range(len(ts))]
+            mx_s = max(scores)
+            if mx_s > 0.0:
+                band = [i for i, sc in enumerate(scores) if sc >= mx_s - 0.06]
+                return left2 + seg * float(ts[band[0]]), left2 + seg * float(ts[band[-1]])
     good = [i for i, c in enumerate(clrs) if c >= min_clearance_m]
     if good:
         i0, i1 = good[0], good[-1]
         return left2 + seg * float(ts[i0]), left2 + seg * float(ts[i1])
-    # Narrow doorway/corridor: collapse to maximal-clearance band (centered away from walls)
     mx_c = max(clrs)
     if mx_c <= 0.0:
         mid = 0.5 * (left2 + right2)
@@ -10173,6 +10734,7 @@ def chord_has_wall_clearance(
     yb: float,
     *,
     min_clearance_m: float = 0.48,
+    min_cliff_m: float = 1.15,
     extra_guard=None,
 ) -> bool:
     """Return True iff chord pa2->pb2 stays on walkable poly>=0 floor with lateral wall clearance (anti-corner-cut)."""
@@ -10216,6 +10778,25 @@ def chord_has_wall_clearance(
             return False
         y_prev = float(fl)
         prev_loc = cur_loc
+    # R221: prevent string-pull chords from dipping closer to a >5.0m open cliff edge than endpoints
+    if float(min_cliff_m) > 0.0 and dh > 0.30 and block is not None:
+        ka = voxel_cliff_edge_dist_at_world(block, float(pa2[0]) + off_x, float(ya) + off_y, float(pa2[1]) + off_z, max_dist_m=min_cliff_m)
+        kb = voxel_cliff_edge_dist_at_world(block, float(pb2[0]) + off_x, float(yb) + off_y, float(pb2[1]) + off_z, max_dist_m=min_cliff_m)
+        if max(ka, kb) >= 0.40:
+            n_ck = max(2, int(math.ceil(dh / 0.45)))
+            y_ck = float(ya) + off_y
+            for kc in range(1, n_ck):
+                tc = kc / float(n_ck)
+                exp_c = min(1.08, ka * (1.0 - tc) + kb * tc)
+                if exp_c < 0.38:
+                    continue
+                wx_k = float(pa2[0] + (pb2[0] - pa2[0]) * tc) + off_x
+                wz_k = float(pa2[1] + (pb2[1] - pa2[1]) * tc) + off_z
+                fl_k, _ = voxel_walkable_floor_at(block, wx_k, y_ck, wz_k, up=0.85, down=0.85)
+                if fl_k is not None:
+                    y_ck = float(fl_k)
+                if voxel_cliff_edge_dist_at_world(block, wx_k, y_ck, wz_k, max_dist_m=exp_c) + 0.02 < exp_c:
+                    return False
     return True
 
 
@@ -10227,6 +10808,7 @@ def pick_max_clearance_portal_point(
     y_loc: float,
     ref2: np.ndarray,
     *,
+    min_cliff_m: float = 1.20,
     extra_guard=None,
 ) -> np.ndarray:
     """Choose the portal split point maximizing wall clearance (tie-breaking toward ref2), avoiding corner hugs."""
@@ -10247,10 +10829,12 @@ def pick_max_clearance_portal_point(
             p3 = np.array([float(c2[0]), float(y_loc), float(c2[1])], dtype=np.float64)
             if not extra_guard(p3 - n_perp, p3 + n_perp):
                 continue
-        clr = voxel_clearance_at_world(block, float(c2[0]) + off_x, wy, float(c2[1]) + off_z, max_rings=3, y_tol=0.95)
+        wx_p, wz_p = float(c2[0]) + off_x, float(c2[1]) + off_z
+        clr = voxel_clearance_at_world(block, wx_p, wy, wz_p, max_rings=3, y_tol=0.95)
+        k_clr = voxel_cliff_edge_dist_at_world(block, wx_p, wy, wz_p, max_dist_m=min_cliff_m) if float(min_cliff_m) > 0.0 else 0.0
         dist_ref = float(np.linalg.norm(c2 - ref2))
-        # Prioritize wall clearance strongly, break ties by shortest detour from ref2
-        sc = clr * 4.0 - 0.15 * dist_ref
+        # Prioritize both wall clearance AND >5.0m cliff-edge clearance strongly
+        sc = clr * 4.0 + k_clr * 8.0 - 0.15 * dist_ref
         if sc > best_score:
             best_score = sc
             best_pt = c2

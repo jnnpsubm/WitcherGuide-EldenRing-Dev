@@ -75,6 +75,7 @@ COPY_RULES = [
     ("outputs/elden-ground-guide/bin-v45/elden_ground_guide.dll", "app/ground-guide/elden_ground_guide.dll"),
     # The renderer uses its own procedural textures when the local game r8 files are absent.
     ("outputs/elden-save-hotkeys/bin", "app/save-hotkeys"),
+    ("outputs/elden-save-hotkeys/data", "app/save-hotkeys/data"),
     # Loader members come from the verified, previously distributed ME3 receipt.
 ]
 

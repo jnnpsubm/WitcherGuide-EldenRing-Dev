@@ -817,6 +817,15 @@ def verify_hud_self_test(stage,lab,runtime_app=None):
             if rc_hk.returncode or "PORTABLE_SAVE_SELECTION_TEST_OK" not in out_hk:
                 raise ValueError("Portable EldenSaveHotkeys selection self-test failed: "+out_hk[-1200:])
             print("PORTABLE_SAVE_SELECTION_TEST_OK",flush=True)
+            if not (copy / "save-hotkeys/data/item-names.json").is_file():
+                raise ValueError("Portable EldenSaveHotkeys missing app/save-hotkeys/data/item-names.json (7264e242)")
+            rc_rn=subprocess.run([runtime/"dotnet/dotnet.exe","exec",copy/"save-hotkeys/EldenSaveHotkeys.dll","--self-test"],
+                                 cwd=working,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+            out_rn=rc_rn.stdout.decode("utf8",errors="replace")
+            if rc_rn.returncode:
+                raise ValueError("Portable EldenSaveHotkeys --self-test (ReasonNames) failed: "+out_rn[-1200:])
+            print("PORTABLE_SAVE_HOTKEYS_REASON_NAMES_OK",flush=True)
         fb_dir=working/"user-feedback-test"
         fb_dir.mkdir()
         rc_fb=subprocess.run([runtime/"dotnet/dotnet.exe","exec",copy/"hud-bin/GuideTestHud.dll","--test-portable-feedback","--out-dir",str(fb_dir)],
