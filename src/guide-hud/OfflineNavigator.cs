@@ -193,7 +193,8 @@ sealed class OfflineNavigator:IDisposable {
  public OfflineRoute? Current{get{lock(gate)return route;}}
  public void Update(WorldTarget[] targets,WorldLift[] lifts,long topologyRevision=0,bool localNavigation=false,TraversalLadder[]? ladders=null,WorldDoor[]? doors=null,string[]? openEntranceFlags=null,string[]? suppressedDoorOperations=null,string context="",WorldMovingPassage[]? movingPassages=null,bool liveTarget=false){
   if(disposed||targets.Length==0){Waiting("");CancelSuperseded();lock(gate){route=null;refreshPending=false;key="";if(state!="initializing")State="no_active_target";TravelHint=null;TravelGrace=null;timeoutRetries=0;timeoutRetryAfterMs=0;stability.Reset();}return;}
-  var target=targets[0];var nextKey=context+"|"+JsonSerializer.Serialize(movingPassages??Array.Empty<WorldMovingPassage>())+"|"+handoffs.Revision+"|"+JsonSerializer.Serialize(suppressedDoorOperations??Array.Empty<string>())+"|"+JsonSerializer.Serialize(openEntranceFlags??Array.Empty<string>())+"|defined-links-v1|"+LocalTopologyRevision()+"|"+JsonSerializer.Serialize(doors??Array.Empty<WorldDoor>())+"|"+localNavigation+"|"+topologyRevision+"|"+target.id+"|"+target.kind+"|"+target.map+"|"+string.Join(",",target.position)+"|"+JsonSerializer.Serialize(target.continuation)+"|"+JsonSerializer.Serialize(target.bounds)+"|"+JsonSerializer.Serialize(target.policy);
+  var target=targets[0];OfflineRoute? curForKey;lock(gate)curForKey=route;
+  var nextKey=context+"|"+JsonSerializer.Serialize(movingPassages??Array.Empty<WorldMovingPassage>())+"|"+handoffs.Revision+"|"+JsonSerializer.Serialize(suppressedDoorOperations??Array.Empty<string>())+"|"+JsonSerializer.Serialize(openEntranceFlags??Array.Empty<string>())+"|defined-links-v1|"+LocalTopologyRevision()+"|"+JsonSerializer.Serialize(doors??Array.Empty<WorldDoor>())+"|"+localNavigation+"|"+topologyRevision+"|"+target.id+"|"+target.kind+"|"+TargetMapKey(target,liveTarget)+"|"+TargetPositionKey(target,curForKey,liveTarget)+"|"+JsonSerializer.Serialize(target.continuation)+"|"+JsonSerializer.Serialize(target.bounds)+"|"+JsonSerializer.Serialize(target.policy);
   lock(gate){if(configurationKey!=nextKey){configurationKey=nextKey;requestEpoch++;}nextKey+="|epoch:"+requestEpoch;if(key!=nextKey){CancelSuperseded();key=nextKey;var keepRoute=CanRetainRouteOnKeyChange(route,target);if(!keepRoute)route=null;refreshPending=keepRoute;if(state!="initializing")State="not_requested";TravelHint=null;TravelGrace=null;lastStart=null;failures=0;failedStart=null;timeoutRetries=0;timeoutRetryAfterMs=0;rejectedActions.Clear();rejectedGround.Clear();groundRejectionOrigin=null;stability.Reset();}if(state=="initializing"){Waiting("");return;}}
   try{
    using var native=JsonDocument.Parse(File.ReadAllText(Path.GetFullPath(Path.Combine(Hud.Root,"../elden-ground-guide/bin-v45/native-status.json"))));var status=native.RootElement;
@@ -236,6 +237,7 @@ sealed class OfflineNavigator:IDisposable {
    if(blocked&&(!status.TryGetProperty("blockedAction",out var activeBadAction)||activeBadAction.ValueKind!=JsonValueKind.Object)&&status.TryGetProperty("blockedPoint",out var bp)&&bp.ValueKind==JsonValueKind.Array){var p=bp.Deserialize<float[]>()!;lock(gate){groundRejectionOrigin??=(float[])start.Clone();if(rejectedGround.Count<128)rejectedGround[string.Join(",",p.Select(v=>MathF.Round(v,2)))]=p;}}
    float[][] obstacles;lock(gate)obstacles=rejectedGround.Values.ToArray();
    RecoveryGrace[] recovery;lock(gate)recovery=recoveryGraces;
+   var reqWasBlocked=blocked;var reqMap=map;var reqStart=(float[])start.Clone();
    var request=JsonSerializer.Serialize(new{progress=true,liveTarget,completedHandoffs=handoffs.Completed,movingPassages=movingPassages??Array.Empty<WorldMovingPassage>(),recoveryGraces=recovery,suppressedDoorOperations=suppressedDoorOperations??Array.Empty<string>(),openEntranceFlags=openEntranceFlags??Array.Empty<string>(),id=nextKey,goalId=target.id,targetKind=target.kind,map,start,targetMap=target.map,target=target.position,continuation=target.continuation,bounds=target.bounds,policy=target.policy,transitions,blockedTransitions,lifts,doors=doors??Array.Empty<WorldDoor>(),ladders=ladders??Array.Empty<TraversalLadder>(),localNavigation,loadedMaps=status.TryGetProperty("loadedMaps",out var lm)?lm.Clone():JsonSerializer.SerializeToElement(Array.Empty<string>()),blocked=obstacles});
    _=Task.Run(async()=>{
     try{
@@ -279,7 +281,7 @@ sealed class OfflineNavigator:IDisposable {
      if(State=="travel_handoff"){lock(gate){if(!disposed&&key==nextKey){route=null;TravelHint=r.GetProperty("operation").GetString();TravelGrace=r.TryGetProperty("handoffGrace",out var hg)&&hg.ValueKind==JsonValueKind.Object&&hg.TryGetProperty("flag",out var hf)&&hg.TryGetProperty("name",out var hn)&&hf.GetString() is {Length:>0} hflag&&hn.GetString() is {Length:>0} hname?(target.id,hflag,hname):null;}}}
      if(State=="ready"){TravelHint=null;TravelGrace=null;
       var next=ParseReady(r,target.id,Interlocked.Increment(ref revision));
-      lock(gate){if(!disposed&&key==nextKey)route=next;}
+      lock(gate){if(!disposed&&key==nextKey&&!RouteStability.ShouldKeepCommittedRoute(route,next,observedMap.Length==12?observedMap:reqMap,observedStart??reqStart,reqWasBlocked))route=next;}
      }
      // A failed alternative must not withdraw the current, locally clipped route.
      lock(gate){if(!disposed&&key==nextKey)File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state=State,rejectedActions=blockedTransitions.Length,rejectedGround=obstacles.Length,result=r.Clone()}));}
@@ -335,7 +337,16 @@ sealed class OfflineNavigator:IDisposable {
  }
  static float Distance(float[] a,float[] b)=>MathF.Sqrt(a.Zip(b,(x,y)=>(x-y)*(x-y)).Sum());
  internal static bool CanRetainRouteOnKeyChange(OfflineRoute? current,WorldTarget nextTarget)=>current!=null&&current.goalId==nextTarget.id&&current.map==WorldPosition(nextTarget.map,nextTarget.position).Item1;
- static (string,float[]) WorldPosition(string map,float[] p){var q=(float[])p.Clone();if(map.StartsWith("m60_")||map.StartsWith("m61_")){var v=map[1..].Split('_').Select(int.Parse).ToArray();var scale=1<<(v[3]>=16?v[3]&15:v[3]);q[0]+=(v[1]+.5f)*scale*256-128;q[2]+=(v[2]+.5f)*scale*256-128;return(map[..3]+"_00_00_00",q);}return(map,q);}
+ internal static string TargetMapKey(WorldTarget target,bool liveTarget)=>liveTarget?WorldPosition(target.map,target.position).Item1:target.map;
+ internal static string TargetPositionKey(WorldTarget target,OfflineRoute? current,bool liveTarget){
+  if(liveTarget){
+   var (tw,tp)=WorldPosition(target.map,target.position);
+   if(current!=null&&current.goalId==target.id&&tw==current.map&&Distance(tp,current.target)<5.0f)return string.Join(",",current.target);
+   return string.Join(",",tp);
+  }
+  return string.Join(",",target.position);
+ }
+ internal static (string,float[]) WorldPosition(string map,float[] p){var q=(float[])p.Clone();if(map.StartsWith("m60_")||map.StartsWith("m61_")){var v=map[1..].Split('_').Select(int.Parse).ToArray();var scale=1<<(v[3]>=16?v[3]&15:v[3]);q[0]+=(v[1]+.5f)*scale*256-128;q[2]+=(v[2]+.5f)*scale*256-128;return(map[..3]+"_00_00_00",q);}return(map,q);}
  internal static bool StageArrived(OfflineRoute route,string map,float[] point){var p=WorldPosition(map,point);return route.stageArrival is {Length:3}&&p.Item1==route.map&&Distance(p.Item2,route.stageArrival)<2.5f;}
  internal static bool Relocated(string fromMap,float[] from,string toMap,float[] to){
   var a=WorldPosition(fromMap,from);var b=WorldPosition(toMap,to);return a.Item1!=b.Item1||Distance(a.Item2,b.Item2)>80;
@@ -426,6 +437,16 @@ sealed class OfflineNavigator:IDisposable {
   if(!ShouldShowDamageExpected(true,false,false,"ready")||!ShouldShowDamageExpected(true,false,false,"planning")||ShouldShowDamageExpected(false,false,false,"ready")||ShouldShowDamageExpected(true,true,false,"ready")||ShouldShowDamageExpected(true,false,true,"ready")||ShouldShowDamageExpected(true,false,false,"travel_handoff")||ShouldShowDamageExpected(true,false,false,"no_active_target"))throw new Exception("ShouldShowDamageExpected gate logic failed");
   // R223 (Ticket 53682998): Drain stale frames from previously superseded/cancelled requests without killing the warm worker
   if(!ShouldDrainStaleFrame("req-old","req-new","superseded")||!ShouldDrainStaleFrame("req-old","req-new","ready")||!ShouldDrainStaleFrame("req-old","req-new","planning")||!ShouldDrainStaleFrame(null,"req-new","superseded")||ShouldDrainStaleFrame("req-new","req-new","ready")||ShouldDrainStaleFrame("req-new","req-new","planning")||ShouldDrainStaleFrame(null,"req-new","ready"))throw new Exception("ShouldDrainStaleFrame contract failed");
+  // R225r3 (Ticket 01268c71): Moving liveTarget hysteresis uses world-space coordinates consistently across null/non-null routes and tile seams
+  var liveInit=new WorldTarget("goal","m60_42_38_00",new[]{10f,0f,0f},"enemy");  // world 10762 == r.target (0m)
+  var liveSmall=new WorldTarget("goal","m60_42_38_00",new[]{12f,0f,0f},"enemy"); // world 10764 vs current 10762 (2m)
+  var liveBig=new WorldTarget("goal","m60_42_38_00",new[]{20f,0f,0f},"enemy");   // world 10772 vs current 10762 (10m)
+  var seamA=new WorldTarget("goal","m60_42_38_00",new[]{127.9f,0f,0f},"enemy");  // world [10879.9, 0, 9728]
+  var seamB=new WorldTarget("goal","m60_43_38_00",new[]{-127.9f,0f,0f},"enemy"); // world [10880.1, 0, 9728] (0.2m across tile boundary)
+  var seamRoute=r with{target=WorldPosition(seamA.map,seamA.position).Item2};
+  if(TargetPositionKey(liveInit,null,true)!=TargetPositionKey(liveInit,r,true))throw new Exception("LiveTarget key changed frame on route arrival");
+  if(TargetPositionKey(liveSmall,r,true)!=string.Join(",",r.target)||TargetPositionKey(liveBig,r,true)!=string.Join(",",WorldPosition(liveBig.map,liveBig.position).Item2)||TargetPositionKey(liveSmall,r,false)!=string.Join(",",liveSmall.position))throw new Exception("LiveTarget key hysteresis failed");
+  if(TargetMapKey(seamA,true)!=TargetMapKey(seamB,true)||TargetPositionKey(seamA,seamRoute,true)!=TargetPositionKey(seamB,seamRoute,true))throw new Exception("LiveTarget key broke across overworld tile seam");
  }
  internal static bool ShouldDrainStaleFrame(string? frameId,string expectedId,string frameState)=>(!string.IsNullOrEmpty(frameId)&&frameId!=expectedId)||(string.IsNullOrEmpty(frameId)&&frameState=="superseded");
  public void Dispose(){disposed=true;try{process?.Kill(entireProcessTree:true);}catch{}process?.Dispose();}

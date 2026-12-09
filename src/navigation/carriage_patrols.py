@@ -123,12 +123,13 @@ def plan_carriage_patrol(req, plan_leg_fn, *, catalog_path=None):
     )
 
     if math.dist(start_w, term_w) <= 3.0:
-        pts = [[round(float(v), 3) for v in start_w], [round(float(v), 3) for v in target_w]]
+        end_term = target_w if math.dist(term_w, target_w) <= 6.0 else term_w
+        pts = [[round(float(v), 3) for v in start_w], [round(float(v), 3) for v in end_term]]
         is_off = str(req.get("ernavMode") or "").strip().lower() == "off"
         return {
             "state": "ready",
             "map": world,
-            "target": [round(float(v), 3) for v in target_w],
+            "target": [round(float(v), 3) for v in end_term],
             "points": pts,
             "actions": [],
             "searchMs": 0.5,
@@ -184,7 +185,9 @@ def plan_carriage_patrol(req, plan_leg_fn, *, catalog_path=None):
             p_clean = [round(float(v), 3) for v in tp]
             if math.dist(combined[-1], p_clean) >= 0.15:
                 combined.append(p_clean)
-        end_clean = [round(float(v), 3) for v in target_w]
+        # R225 (Ticket ext-20261209-175005-f697e4d6): If logical target sits at spawnWorld (>6m from terminalWorld),
+        # never append a cross-country skyward segment from terminalWorld back to target_w; terminate cleanly at terminalWorld.
+        end_clean = [round(float(v), 3) for v in (target_w if math.dist(combined[-1], target_w) <= 6.0 else term_w)]
         if math.dist(combined[-1], end_clean) >= 0.02:
             combined.append(end_clean)
         actions = list(res.get("actions") or [])

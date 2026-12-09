@@ -689,6 +689,7 @@ def _load_guide_rules():
         "traversal-links.json",
         "ladder-links.json",
         "dungeon-entrances.json",
+        "waived-cellar-doors.json",
     )
     sig = _guides_mtime_sig(watched)
     if _GUIDE_RULES_CACHE is not None and _GUIDE_RULES_SIG == sig:
@@ -1073,7 +1074,26 @@ def _load_guide_rules():
         except Exception:
             pass
 
+    waived_cellar_doors_by_world: dict[str, list[dict]] = {}
+    for _wd in (_rj("waived-cellar-doors.json").get("doors") or ()):
+        _wm = str(_wd.get("map") or "")
+        _wp = _wd.get("position")
+        _wid = str(_wd.get("id") or "")
+        if _wm and _wid and isinstance(_wp, list) and len(_wp) == 3:
+            try:
+                _ww, _wpos = _normalize_world(_wm, _wp)
+                waived_cellar_doors_by_world.setdefault(_ww, []).append({
+                    "id": _wid,
+                    "world": _ww,
+                    "pos_w": [float(_wpos[0]), float(_wpos[1]), float(_wpos[2])],
+                    "yaw": float(_wd.get("yaw") or 0.0),
+                    "halfDepth": float(_wd.get("halfDepth") or 0.185),
+                })
+            except Exception:
+                pass
+
     _GUIDE_RULES_CACHE = {
+        "waived_cellar_doors_by_world": waived_cellar_doors_by_world,
         "moving_passage_world_goals": moving_passage_world_goals,
         "ow_to_dungeon_pairs": ow_to_dungeon_pairs,
         "dungeon_to_ow_pairs": dungeon_to_ow_pairs,
@@ -5237,7 +5257,9 @@ def _subdivide_ow_block(blk, no_ride, max_side: float = _OW_SUBDIV_MAX_SIDE):
 def _ow_points_hit_solid_wall(blk, sx, sy, sz, floor_tol=0.95, wall_lo=1.5, wall_hi=14.0):
     """Vectorized check: True when (sx, sy, sz) has no walkable floor within +-floor_tol
     AND the column is either empty (solid obstacle) or has solid structure overhead in [y+wall_lo, y+wall_hi].
-    Used to reject short flat native_walk links piercing solid masonry abutments/walls (e.g. Gate Town Bridge).
+    Used to reject short flat native_walk links piercing solid masonry abutments/walls (e.g. Gate Town Bridge)
+    at wall_hi=14.0m (safe for legacy ernav-block-2 tiles under high cliffs/overhangs), and at wall_hi=60.0m
+    for overworld funnel chord / goal occlusion checks (e.g. Castle Sol 20-25m tall ramparts/Church walls).
     """
     n = len(sx)
     if n == 0 or blk.bw <= 0 or blk.bh <= 0:
@@ -6091,6 +6113,70 @@ def plan_ernav_overworld(
                                 "scriptedFall": False,
                                 "nativeEdgeId": None,
                             })
+            # R225 (Ticket ext-20261209-190205-eb81911e): Unconditional pass-through bridge for the 24 single-press
+            # ruins-cellar sliding stone doors (AEG004_970, ObjAct 1110064) waived by user 2026-11-07 ruling
+            # (fb_20261107_cellar_gates_open.py). Older closed-baked overworld tiles (e.g. navblocks-prod t47_55,
+            # t47_40, t47_38, t48_39, t36_52, t44_36) baked AEG004_970 as a solid wall; bridge both sides unconditionally.
+            _waived_cd = _load_guide_rules().get("waived_cellar_doors_by_world", {}).get(expected_world) or ()
+            if _waived_cd:
+                _ow_blk_by_txz_w = {(int(round(b.ox / 256.0)), int(round(b.oz / 256.0))): b for b, _ in loaded}
+                for _wcd in _waived_cd:
+                    _wpos_w = _wcd["pos_w"]
+                    if not (cor_d_xmin <= _wpos_w[0] <= cor_d_xmax and cor_d_zmin <= _wpos_w[2] <= cor_d_zmax):
+                        continue
+                    _wid_c = _wcd["id"]
+                    _yaw_c = math.radians(float(_wcd["yaw"]))
+                    _nx_c, _nz_c = math.sin(_yaw_c), math.cos(_yaw_c)
+                    _tx_c, _tz_c = _nz_c, -_nx_c
+                    _sides_wc: list[list[float] | None] = [None, None]
+                    _base_hd_c = max(0.3, float(_wcd["halfDepth"]))
+                    for _si_c, _sgn_c in enumerate((-1.0, 1.0)):
+                        _found_c = None
+                        for _lat_c in (0.0, 0.35, -0.35):
+                            for _dist_c in (_base_hd_c + 1.0, _base_hd_c + 1.6, _base_hd_c + 2.3, _base_hd_c + 3.1, _base_hd_c + 4.0):
+                                _px_e = float(_wpos_w[0]) + 128.0 + _sgn_c * _dist_c * _nx_c + _lat_c * _tx_c
+                                _pz_e = float(_wpos_w[2]) + 128.0 + _sgn_c * _dist_c * _nz_c + _lat_c * _tz_c
+                                _blk_e = _ow_blk_by_txz_w.get((int(_px_e // 256.0), int(_pz_e // 256.0)))
+                                if _blk_e is None:
+                                    continue
+                                _fy_e = _blk_e.floor_at(_px_e, float(_wpos_w[1]), _pz_e, up=2.4, down=2.4)
+                                if _fy_e is None or abs(float(_fy_e) - float(_wpos_w[1])) > 2.4:
+                                    continue
+                                if bool(_ow_points_hit_solid_wall(
+                                    _blk_e,
+                                    np.array([_px_e], dtype=np.float64),
+                                    np.array([float(_fy_e)], dtype=np.float64),
+                                    np.array([_pz_e], dtype=np.float64),
+                                )[0]):
+                                    continue
+                                _found_c = [_px_e, float(_fy_e), _pz_e]
+                                break
+                            if _found_c is not None:
+                                break
+                        _sides_wc[_si_c] = _found_c
+                    if _sides_wc[0] is not None and _sides_wc[1] is not None and abs(_sides_wc[0][1] - _sides_wc[1][1]) <= 2.6:
+                        _p0_e, _p1_e = _sides_wc[0], _sides_wc[1]
+                        _p0_w = [_p0_e[0] - 128.0, _p0_e[1], _p0_e[2] - 128.0]
+                        _p1_w = [_p1_e[0] - 128.0, _p1_e[1], _p1_e[2] - 128.0]
+                        for _dt_c, _pw_c, _pe_c in (("fwd", [_p0_w, _p1_w], [_p0_e, _p1_e]), ("rev", [_p1_w, _p0_w], [_p1_e, _p0_e])):
+                            cur_links.append({
+                                "id": f"waived_cellar_door_bridge:{_wid_c}:{_dt_c}",
+                                "pts_w": _pw_c,
+                                "pts_er": _pe_c,
+                                "seg_kinds": ["walk"],
+                                "seg_ids": [],
+                                "has_pts": False,
+                                "is_curated": False,
+                                "prioritized": False,
+                                "difficultyPenalty": 0.0,
+                                "effort": 0.0,
+                                "travel_factor": 1.0,
+                                "interaction": None,
+                                "instruction": None,
+                                "difficulty": None,
+                                "scriptedFall": False,
+                                "nativeEdgeId": None,
+                            })
             M_cur = len(cur_links)
             N = N_base + 2 * M_cur
 
@@ -6281,7 +6367,15 @@ def plan_ernav_overworld(
                                 _blk_r, _rx_s[_ib_idx], _ry_s[_ib_idx], _rz_s[_ib_idx], tol=0.95
                             )
                             if not np.all(_wk_b3):
-                                rev_valid[_ib_idx[~_wk_b3]] = False
+                                # R225 (Ticket ext-20261209-193639-8d6e3f61): Only mask out a non-phase reviewed-surface
+                                # cell on ernav-block-3 when it ALSO hits a solid wall/obstacle (cnt==0 or overhead wall),
+                                # preserving open-air pillar/platform cells (e.g. claude.ad8-grave-pillar-m60_50_55).
+                                _miss_b3 = _ib_idx[~_wk_b3]
+                                _wall_b3 = _ow_points_hit_solid_wall(
+                                    _blk_r, _rx_s[_miss_b3], _ry_s[_miss_b3], _rz_s[_miss_b3], wall_hi=22.0
+                                )
+                                if np.any(_wall_b3):
+                                    rev_valid[_miss_b3[_wall_b3]] = False
                 if not np.all(rev_valid):
                     rect[r_slice][~rev_valid] = np.nan
                 allowed_poly[r_slice] = rev_valid
@@ -6665,15 +6759,18 @@ def plan_ernav_overworld(
                 r_idx = _rev_idx_box[0]
                 if r_idx is None:
                     _rev_sl_r = slice(N_poly, N_base)
-                    _rev_ord_x = np.argsort(rect[_rev_sl_r, 0])
+                    _rev_x0_all = rect[_rev_sl_r, 0]
+                    _rev_valid_i = np.flatnonzero(~np.isnan(_rev_x0_all))
+                    _rev_ord_x = _rev_valid_i[np.argsort(_rev_x0_all[_rev_valid_i])] if len(_rev_valid_i) else np.empty(0, dtype=np.int64)
+                    _rev_max_w = float(np.max(rect[_rev_sl_r, 2][_rev_ord_x] - _rev_x0_all[_rev_ord_x])) if len(_rev_ord_x) else 0.0
                     r_idx = (
                         _rev_ord_x,
-                        rect[_rev_sl_r, 0][_rev_ord_x],
+                        _rev_x0_all[_rev_ord_x],
                         rect[_rev_sl_r, 2][_rev_ord_x],
                         rect[_rev_sl_r, 1][_rev_ord_x],
                         rect[_rev_sl_r, 3][_rev_ord_x],
                         cy[_rev_sl_r][_rev_ord_x],
-                        float(np.max(rect[_rev_sl_r, 2] - rect[_rev_sl_r, 0])),
+                        _rev_max_w,
                     )
                     _rev_idx_box[0] = r_idx
                 _rev_ord_x, _rev_sx0, _rev_srx1, _rev_srz0, _rev_srz1, _rev_scy, _rev_max_w = r_idx
@@ -6700,6 +6797,40 @@ def plan_ernav_overworld(
                 loc_ok = loc_r[ok_rv]
                 sc_rv = dh_rv[ok_rv] + 0.35 * np.abs(cy[N_poly + loc_ok] - py_r)
                 return int(N_poly + loc_ok[int(np.argmin(sc_rv))])
+
+            def _resolve_all_on_rev_nodes(pt_er, r_lim=1.0, up_lim=1.0, down_lim=1.0, max_k=6) -> list[int]:
+                if N_rev <= 0:
+                    return []
+                if _rev_idx_box[0] is None:
+                    _resolve_on_rev_nodes(pt_er, r_lim=r_lim, up_lim=up_lim, down_lim=down_lim)
+                r_idx = _rev_idx_box[0]
+                if r_idx is None:
+                    return []
+                _rev_ord_x, _rev_sx0, _rev_srx1, _rev_srz0, _rev_srz1, _rev_scy, _rev_max_w = r_idx
+                px_r, py_r, pz_r = float(pt_er[0]), float(pt_er[1]), float(pt_er[2])
+                lo_r = int(np.searchsorted(_rev_sx0, px_r - r_lim - _rev_max_w, side="left"))
+                hi_r = int(np.searchsorted(_rev_sx0, px_r + r_lim, side="right"))
+                if lo_r >= hi_r:
+                    return []
+                dy_sub_r = _rev_scy[lo_r:hi_r] - py_r
+                sub_rv = np.flatnonzero(
+                    (_rev_srx1[lo_r:hi_r] >= px_r - r_lim)
+                    & (_rev_srz0[lo_r:hi_r] <= pz_r + r_lim) & (_rev_srz1[lo_r:hi_r] >= pz_r - r_lim)
+                    & (dy_sub_r >= -down_lim) & (dy_sub_r <= up_lim)
+                )
+                if not len(sub_rv):
+                    return []
+                loc_r = _rev_ord_x[lo_r + sub_rv]
+                dx_rv = np.maximum(0.0, np.maximum(rect[N_poly + loc_r, 0] - px_r, px_r - rect[N_poly + loc_r, 2]))
+                dz_rv = np.maximum(0.0, np.maximum(rect[N_poly + loc_r, 1] - pz_r, pz_r - rect[N_poly + loc_r, 3]))
+                dh_rv = np.hypot(dx_rv, dz_rv)
+                ok_rv = dh_rv <= r_lim
+                if not np.any(ok_rv):
+                    return []
+                loc_ok = loc_r[ok_rv]
+                sc_rv = dh_rv[ok_rv] + 0.35 * np.abs(cy[N_poly + loc_ok] - py_r)
+                ord_k = np.argsort(sc_rv)[:max_k]
+                return [int(N_poly + loc_ok[int(i_k)]) for i_k in ord_k]
 
             # Wire first-class curated virtual endpoint nodes (vf = N_base + 2*k, vt = N_base + 2*k + 1)
             custom_edge_map: dict[tuple[int, int], int] = {}
@@ -6787,6 +6918,18 @@ def plan_ernav_overworld(
 
                     pu = int(off[b_f] + q_f) if b_f >= 0 else _resolve_on_rev_nodes(p0_er)
                     pv = int(off[b_t] + q_t) if b_t >= 0 else _resolve_on_rev_nodes(p1_er)
+                    # R225 (Ticket ext-20261209-193639-8d6e3f61): Always also probe exact co-located reviewed-surface
+                    # nodes (r<=0.35m, |dy|<=0.45m, incl. overlapping patches like grave-pillar / grave-pillar-down) so
+                    # a lower/unrelated tile poly or sibling patch never steals a curated link endpoint without bridging
+                    # across adjacent drops (e.g. snowfield tower base-to-fang).
+                    _rev_u_list = _resolve_all_on_rev_nodes(p0_er, r_lim=0.35, up_lim=0.45, down_lim=0.45, max_k=4) if N_rev > 0 else []
+                    _rev_v_list = _resolve_all_on_rev_nodes(p1_er, r_lim=0.35, up_lim=0.45, down_lim=0.45, max_k=4) if N_rev > 0 else []
+                    _rev_u = _rev_u_list[0] if _rev_u_list else -1
+                    _rev_v = _rev_v_list[0] if _rev_v_list else -1
+                    if pu >= 0 and pu < N_poly and _rev_u >= 0 and abs(float(cy[pu]) - float(p0_er[1])) > 0.65 and abs(float(cy[_rev_u]) - float(p0_er[1])) <= 0.45:
+                        pu = _rev_u
+                    if pv >= 0 and pv < N_poly and _rev_v >= 0 and abs(float(cy[pv]) - float(p1_er[1])) > 0.65 and abs(float(cy[_rev_v]) - float(p1_er[1])) <= 0.45:
+                        pv = _rev_v
                     def _multi_attach_cands(b_idx: int, q_main: int, pt_er_c, p_main: int) -> list[int]:
                         cands_out = [p_main] if p_main >= 0 else []
                         if b_idx >= 0 and q_main >= 0:
@@ -6849,6 +6992,12 @@ def plan_ernav_overworld(
 
                     pu_cands = _multi_attach_cands(b_f, q_f, p0_er, pu)
                     pv_cands = _multi_attach_cands(b_t, q_t, p1_er, pv)
+                    for _ru_i in _rev_u_list:
+                        if _ru_i not in pu_cands:
+                            pu_cands.append(_ru_i)
+                    for _rv_i in _rev_v_list:
+                        if _rv_i not in pv_cands:
+                            pv_cands.append(_rv_i)
                     cur_pu_pv.append((pu, pv))
                     for u_c in (pu_cands or [-1]):
                         for v_c in (pv_cands or [-1]):
@@ -7155,7 +7304,7 @@ def plan_ernav_overworld(
                             np.array([xs_gw[ti_gw]], dtype=np.float64),
                             np.array([ys_gw[ti_gw]], dtype=np.float64),
                             np.array([zs_gw[ti_gw]], dtype=np.float64),
-                            floor_tol=0.95, wall_lo=1.2, wall_hi=16.0,
+                            floor_tol=0.95, wall_lo=1.2, wall_hi=60.0,
                         )[0]):
                             blocked_gw = True
                             break
@@ -7707,6 +7856,9 @@ def plan_ernav_overworld(
                     # R212 (Ticket 20261206-142318-499fe588): preserve genuine sloped cellar/ruin staircases
                     # (|dy| >= 0.30m and slope >= 0.35) whose steps descend under an upper floor slab (ceil ~4m above),
                     # while continuing to reject flat (|dy| < 0.30m or shallow) masonry wall/abutment clips (Ticket d7c9714f).
+                    # Keep dh_nw0 >= 0.20 and majority vote (>=2/3 at wall_hi=14m) on runtime nw_short so legacy
+                    # ernav-block-2 ruin cellars, cliff overhangs, and dungeon entrances never regress; newly rebaked
+                    # ernav-block-3 tiles (e.g. Sol Castle t51_57/t51_58) prune wall-piercing native_walk at patch time.
                     _is_sloped_stair = (dy_nw0 >= 0.30) & (dy_nw0 >= 0.35 * dh_nw0)
                     nw_short = nw_cand0[(~has_via_nw) & (~_near_tile_seam) & (~_is_sloped_stair) & (dh_nw0 >= 0.20) & (dh_nw0 < 2.2) & (dy_nw0 <= 0.9)]
                 else:
@@ -9003,7 +9155,7 @@ def plan_ernav_overworld(
                         blk_w = loaded_by_txz.get((tx0, tz0))
                         if blk_w is None:
                             return False
-                        hw = _ow_points_hit_solid_wall(blk_w, xs_w, ys_w, zs_w, floor_tol=0.95, wall_lo=1.2, wall_hi=16.0)
+                        hw = _ow_points_hit_solid_wall(blk_w, xs_w, ys_w, zs_w, floor_tol=0.95, wall_lo=1.2, wall_hi=60.0)
                         if not np.any(hw):
                             return False
                         if N_rev > 0:
@@ -9022,7 +9174,7 @@ def plan_ernav_overworld(
                             blk_w = loaded_by_txz.get((int(ux), int(uz)))
                             if blk_w is None:
                                 continue
-                            hw = _ow_points_hit_solid_wall(blk_w, xs_w[m_t], ys_w[m_t], zs_w[m_t], floor_tol=0.95, wall_lo=1.2, wall_hi=16.0)
+                            hw = _ow_points_hit_solid_wall(blk_w, xs_w[m_t], ys_w[m_t], zs_w[m_t], floor_tol=0.95, wall_lo=1.2, wall_hi=60.0)
                             if np.any(hw):
                                 if N_rev > 0:
                                     idx_t = np.flatnonzero(m_t)[hw]
@@ -10999,9 +11151,17 @@ def pick_max_clearance_portal_point(
     n_s = max(5, min(21, int(math.ceil(plen / 0.25)) + 1))
     d_norm = seg / plen
     n_perp = np.array([-float(d_norm[1]) * 0.18, 0.0, float(d_norm[0]) * 0.18], dtype=np.float64)
+    # R224: On wide portals (>8m, e.g. circular arenas / broad halls), also sample densely around the
+    # orthogonal projection of ref2 onto [left2, right2] and cap clearance bonus so split points stay
+    # near the corridor centerline instead of jumping 20-30m sideways chasing marginal clearance.
+    t_cands = list(np.linspace(0.0, 1.0, n_s))
+    if plen > 8.0:
+        t_proj = float(np.clip(np.dot(ref2 - left2, seg) / max(plen * plen, 1e-9), 0.0, 1.0))
+        for off_m in (0.0, -0.5, 0.5, -1.0, 1.0, -2.0, 2.0, -3.5, 3.5):
+            t_cands.append(float(np.clip(t_proj + off_m / plen, 0.0, 1.0)))
     best_pt = 0.5 * (left2 + right2)
     best_score = -1e9
-    for t in np.linspace(0.0, 1.0, n_s):
+    for t in t_cands:
         c2 = left2 + seg * float(t)
         if extra_guard is not None:
             p3 = np.array([float(c2[0]), float(y_loc), float(c2[1])], dtype=np.float64)
@@ -11011,12 +11171,81 @@ def pick_max_clearance_portal_point(
         clr = voxel_clearance_at_world(block, wx_p, wy, wz_p, max_rings=3, y_tol=0.95)
         k_clr = voxel_cliff_edge_dist_at_world(block, wx_p, wy, wz_p, max_dist_m=min_cliff_m) if float(min_cliff_m) > 0.0 else 0.0
         dist_ref = float(np.linalg.norm(c2 - ref2))
-        # Prioritize both wall clearance AND >5.0m cliff-edge clearance strongly
-        sc = clr * 4.0 + k_clr * 8.0 - 0.15 * dist_ref
+        # Prioritize both wall clearance AND >5.0m cliff-edge clearance strongly; cap bonus on wide portals
+        sc = min(clr, 0.75) * 4.0 + min(k_clr, float(min_cliff_m)) * 8.0 - (0.35 if plen > 8.0 else 0.15) * dist_ref
         if sc > best_score:
             best_score = sc
             best_pt = c2
     return best_pt
+
+
+def smooth_walk_run_by_chord(
+    pts_list: list[tuple[np.ndarray, float]],
+    is_chord_safe,
+    *,
+    max_lookahead: int = 128,
+    max_flat_dy: float = 1.25,
+) -> list[tuple[np.ndarray, float]]:
+    """R224: General greedy line-of-sight string-pull across flat continuous walk runs.
+    Eliminates zigzags caused by centroid-stepping across thin/wide mesh strips (e.g. flat circular
+    boss arenas) while strictly validating every shortcut chord with is_chord_safe (wall clearance,
+    cliff-edge clearance, walkable poly>=0 floor, and closed-door guards)."""
+    if len(pts_list) <= 2:
+        return pts_list
+    dense: list[tuple[np.ndarray, float]] = [pts_list[0]]
+    for (p0, y0), (p1, y1) in zip(pts_list, pts_list[1:]):
+        d = float(np.linalg.norm(p1 - p0))
+        if d > 2.5:
+            ns = min(12, int(math.ceil(d / 2.0)))
+            for k in range(1, ns):
+                t = k / float(ns)
+                dense.append((p0 + (p1 - p0) * t, float(y0 + (y1 - y0) * t)))
+        dense.append((p1, float(y1)))
+    n = len(dense)
+    cum_len = [0.0] * n
+    for k in range(1, n):
+        cum_len[k] = cum_len[k - 1] + float(np.linalg.norm(dense[k][0] - dense[k - 1][0]))
+    out: list[tuple[np.ndarray, float]] = [dense[0]]
+    i = 0
+    while i < n - 1:
+        pi, yi = dense[i]
+        best_j = i + 1
+        hi = min(n - 1, i + int(max_lookahead))
+        # Fast coarse-to-fine probe (max ~19 raycasts vs 128, finds longest unobstructed chord even past pillars)
+        if hi > i + 1:
+            step_c = max(4, (hi - i) // 16)
+            probes = list(range(hi, i + 1, -step_c))
+            if (i + 2) not in probes and (i + 2) <= hi:
+                probes.append(i + 2)
+            hit_j = -1
+            prev_fail = hi
+            for j in probes:
+                pj, yj = dense[j]
+                if abs(yj - yi) > float(max_flat_dy):
+                    prev_fail = j
+                    continue
+                cd = float(np.linalg.norm(pj - pi))
+                if (cum_len[j] - cum_len[i]) <= cd * 1.05 + 0.35:
+                    prev_fail = j
+                    continue
+                if is_chord_safe(pi, yi, pj, yj):
+                    hit_j = j
+                    break
+                prev_fail = j
+            if hit_j > i + 1:
+                lo_b = hit_j
+                hi_b = min(hi, prev_fail)
+                while lo_b + 1 < hi_b:
+                    mid_b = (lo_b + hi_b) // 2
+                    pm, ym = dense[mid_b]
+                    if abs(ym - yi) <= float(max_flat_dy) and is_chord_safe(pi, yi, pm, ym):
+                        lo_b = mid_b
+                    else:
+                        hi_b = mid_b
+                best_j = lo_b
+        out.append(dense[best_j])
+        i = best_j
+    return out
 
 
 def funnel_string_pull_safe(
@@ -11031,12 +11260,21 @@ def funnel_string_pull_safe(
     funnel_fn=None,
     arcs: list | None = None,
     emit_point=None,
+    _smooth_top: bool = True,
 ) -> list[tuple[np.ndarray, float]]:
     """Anti-corner-cutting funnel/string-pull: pulls path tight ONLY where every chord preserves wall clearance."""
     if not portals:
         if emit_point is not None:
             emit_point(p_e2, float(y_e), arcs[0] if arcs else None, False)
         return [(p_s2, float(y_s)), (p_e2, float(y_e))]
+    # R224: Only invoke wide-arena post-funnel chord smoothing on broad thin-strip arenas (>=6 portals wider
+    # than 12m, e.g. Maliketh circular arena), leaving narrow dungeon corridors (Stormveil etc.) on the exact
+    # per-arc recursive emit path with zero overhead and exact arc_codes attribution.
+    do_wide_smooth = bool(
+        _smooth_top
+        and len(portals) >= 8
+        and sum(1 for lp, rp, _ in portals if float(np.linalg.norm(rp - lp)) > 12.0) >= 6
+    )
     if funnel_fn is None:
         try:
             from ernav.blockroute import funnel as funnel_fn
@@ -11056,24 +11294,41 @@ def funnel_string_pull_safe(
                     break
                 prev2, prev_y = nxt2, nxt_y
             if all_clear:
+                out_pts = [(np.asarray(pt, dtype=np.float64), float(yv)) for pt, yv in fpts]
+                if do_wide_smooth and len(out_pts) > 2:
+                    out_pts = smooth_walk_run_by_chord(out_pts, is_chord_safe)
                 arc_first = arcs[0] if arcs else None
                 if emit_point is not None:
-                    for nxt2_raw, nxt_y_raw in fpts[1:]:
-                        emit_point(np.asarray(nxt2_raw, dtype=np.float64), float(nxt_y_raw), arc_first, True)
-                return [(np.asarray(pt, dtype=np.float64), float(yv)) for pt, yv in fpts]
+                    for nxt2, nxt_y in out_pts[1:]:
+                        emit_point(nxt2, float(nxt_y), arc_first, True)
+                return out_pts
     mid_i = len(portals) // 2
     lp_m, rp_m, ym_m = portals[mid_i]
     pt_m2 = pick_split_pt(lp_m, rp_m, float(ym_m), 0.5 * (p_s2 + p_e2))
     left_arcs = arcs[: max(1, mid_i)] if arcs else None
     right_arcs = arcs[mid_i:] if arcs else None
+    sub_emit = None if do_wide_smooth else emit_point
     left_pts = funnel_string_pull_safe(
         portals[:mid_i], p_s2, y_s, pt_m2, float(ym_m),
         is_chord_safe=is_chord_safe, pick_split_pt=pick_split_pt, funnel_fn=funnel_fn,
-        arcs=left_arcs, emit_point=emit_point,
+        arcs=left_arcs, emit_point=sub_emit, _smooth_top=False,
     )
     right_pts = funnel_string_pull_safe(
         portals[mid_i + 1 :], pt_m2, float(ym_m), p_e2, y_e,
         is_chord_safe=is_chord_safe, pick_split_pt=pick_split_pt, funnel_fn=funnel_fn,
-        arcs=right_arcs, emit_point=emit_point,
+        arcs=right_arcs, emit_point=sub_emit, _smooth_top=False,
     )
-    return left_pts + right_pts[1:]
+    merged = left_pts + right_pts[1:]
+    if do_wide_smooth:
+        if len(merged) > 2:
+            merged = smooth_walk_run_by_chord(merged, is_chord_safe)
+        if emit_point is not None:
+            portal_mids = [0.5 * (lp + rp) for lp, rp, _ in portals] if arcs else []
+            n_arcs = len(arcs) if arcs else 0
+            for nxt2, nxt_y in merged[1:]:
+                arc_sel = arcs[0] if arcs else None
+                if n_arcs > 1 and portal_mids:
+                    best_ai = min(range(len(portal_mids)), key=lambda k: float(np.linalg.norm(portal_mids[k] - nxt2)))
+                    arc_sel = arcs[min(best_ai, n_arcs - 1)]
+                emit_point(nxt2, float(nxt_y), arc_sel, True)
+    return merged

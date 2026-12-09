@@ -435,25 +435,78 @@ static class PortableFeedback
         return new ExportResult(packageId, zipPath, members.Count, guideRelease);
     }
 
-    public static List<FeedbackEntry> ListPackages(string? outputDirOverride = null, string? hudRootOverride = null)
+    public static string ResolveWithdrawnDir(string? outputDirOverride = null, string? hudRootOverride = null) =>
+        Path.Combine(outputDirOverride ?? ResolveOutputDir(hudRootOverride), "withdrawn");
+
+    public static FeedbackEntry WithdrawPackage(string zipPath, string? outputDirOverride = null, string? hudRootOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+            throw new FileNotFoundException("Feedback package not found", zipPath);
+        var outDir = Path.GetFullPath(outputDirOverride ?? ResolveOutputDir(hudRootOverride));
+        var withdrawnDir = ResolveWithdrawnDir(outDir, hudRootOverride);
+        Directory.CreateDirectory(withdrawnDir);
+        var fileName = Path.GetFileName(zipPath);
+        var destPath = Path.Combine(withdrawnDir, fileName);
+        if (!string.Equals(Path.GetFullPath(zipPath), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+            File.Move(zipPath, destPath, overwrite: true);
+        var entry = ReadPackageEntry(destPath, isWithdrawn: true);
+        return entry ?? throw new InvalidDataException("Unable to read withdrawn package metadata: " + destPath);
+    }
+
+    public static FeedbackEntry RestorePackage(string withdrawnZipPath, string? outputDirOverride = null, string? hudRootOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(withdrawnZipPath) || !File.Exists(withdrawnZipPath))
+            throw new FileNotFoundException("Withdrawn feedback package not found", withdrawnZipPath);
+        var outDir = Path.GetFullPath(outputDirOverride ?? ResolveOutputDir(hudRootOverride));
+        Directory.CreateDirectory(outDir);
+        var destPath = Path.Combine(outDir, Path.GetFileName(withdrawnZipPath));
+        if (!string.Equals(Path.GetFullPath(withdrawnZipPath), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+            File.Move(withdrawnZipPath, destPath, overwrite: true);
+        var entry = ReadPackageEntry(destPath, isWithdrawn: false);
+        return entry ?? throw new InvalidDataException("Unable to read restored package metadata: " + destPath);
+    }
+
+    private static FeedbackEntry? ReadPackageEntry(string file, bool isWithdrawn)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(file);
+            var repEntry = zip.GetEntry("report.json");
+            if (repEntry == null) return null;
+            using var sr = new StreamReader(repEntry.Open(), Encoding.UTF8);
+            var rep = JsonSerializer.Deserialize<FeedbackEntry>(sr.ReadToEnd(),
+                new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+            if (rep == null) return null;
+            return isWithdrawn
+                ? rep with { folder = file, status = FeedbackStore.Withdrawn, statusBeforeUserMark = rep.status }
+                : rep with { folder = file };
+        }
+        catch { return null; }
+    }
+
+    public static List<FeedbackEntry> ListPackages(string? outputDirOverride = null, string? hudRootOverride = null, bool includeWithdrawn = true)
     {
         var dir = outputDirOverride ?? ResolveOutputDir(hudRootOverride);
         var rows = new List<FeedbackEntry>();
-        if (!Directory.Exists(dir)) return rows;
-        foreach (var file in Directory.EnumerateFiles(dir, "*.wgfb.zip"))
+        if (Directory.Exists(dir))
         {
-            try
+            foreach (var file in Directory.EnumerateFiles(dir, "*.wgfb.zip"))
             {
-                using var zip = ZipFile.OpenRead(file);
-                var repEntry = zip.GetEntry("report.json");
-                if (repEntry == null) continue;
-                using var sr = new StreamReader(repEntry.Open(), Encoding.UTF8);
-                var rep = JsonSerializer.Deserialize<FeedbackEntry>(sr.ReadToEnd(),
-                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
-                if (rep != null)
-                    rows.Add(rep with { folder = file });
+                var rep = ReadPackageEntry(file, isWithdrawn: false);
+                if (rep != null) rows.Add(rep);
             }
-            catch { }
+        }
+        if (includeWithdrawn)
+        {
+            var wdir = ResolveWithdrawnDir(dir, hudRootOverride);
+            if (Directory.Exists(wdir))
+            {
+                foreach (var file in Directory.EnumerateFiles(wdir, "*.wgfb.zip"))
+                {
+                    var rep = ReadPackageEntry(file, isWithdrawn: true);
+                    if (rep != null) rows.Add(rep);
+                }
+            }
         }
         return rows.OrderByDescending(x => x.createdAt).ToList();
     }
@@ -566,6 +619,18 @@ static class PortableFeedback
                         throw new Exception("Save file reference leaked in " + prop.Name);
                 }
             }
+
+            // R225 (Ticket ext-20261209-171058-cbfd6c56): verify withdraw moves .wgfb.zip out of active dir and restore brings it back
+            zip.Dispose();
+            var wEntry = WithdrawPackage(res.ZipPath, outputDirOverride: dir, hudRootOverride: fakeHudRoot);
+            if (File.Exists(res.ZipPath) || !File.Exists(wEntry.folder) || wEntry.status != FeedbackStore.Withdrawn)
+                throw new Exception("PortableFeedback.WithdrawPackage did not move package to withdrawn/");
+            var listedAfterW = ListPackages(outputDirOverride: dir, hudRootOverride: fakeHudRoot);
+            if (!listedAfterW.Any(x => x.id == res.PackageId && x.status == FeedbackStore.Withdrawn))
+                throw new Exception("Withdrawn portable package missing from history list");
+            var rEntry = RestorePackage(wEntry.folder, outputDirOverride: dir, hudRootOverride: fakeHudRoot);
+            if (!File.Exists(res.ZipPath) || File.Exists(wEntry.folder) || rEntry.status == FeedbackStore.Withdrawn)
+                throw new Exception("PortableFeedback.RestorePackage did not restore package");
 
             Console.WriteLine($"PORTABLE_FEEDBACK_TEST_OK {res.ZipPath}");
             return 0;

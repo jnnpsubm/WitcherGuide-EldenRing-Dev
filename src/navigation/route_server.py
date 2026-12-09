@@ -1174,6 +1174,15 @@ def _grace_handoff_after_disconnect(req,result):
   if h.get('id')=='grace.goal.native.pickup.11057100.73450' and world=='m60_00_00_00' and 11750.0<=start[0]<=12350.0 and 920.0<=start[1]<=1080.0 and 12750.0<=start[2]<=13350.0:continue
   box=h['arrivalRegion']
   if in_box_frame(world,box['map']) and all(box['min'][i]<=start[i]<=box['max'][i] for i in range(3)):continue
+  # R225 (Tickets 8bc30fe4 / 88f35673): Never trap a player already in the same overworld & same elevation tier (<=6m)
+  # and strictly closer to the target than the handoff grace in a pointless warp-back loop (still allows cliff-tier handoffs).
+  if grace and world in ('m60_00_00_00','m61_00_00_00') and req.get('targetMap') and isinstance(req.get('target'),(list,tuple)) and len(req['target'])==3 and in_box_frame(world,box['map']):
+   tw_g,tgt_g=normalize(req['targetMap'],req['target'])
+   if tw_g==world and abs(start[1]-tgt_g[1])<=6.0:
+    box_mid=[(box['min'][i]+box['max'][i])*0.5 for i in range(3)]
+    d_player=math.dist(start,tgt_g)
+    d_grace=math.dist(box_mid,tgt_g)
+    if d_grace>40.0 and d_player<d_grace*0.75:continue
   op=h['instruction']
   reply=dict(state='travel_handoff',points=[],operation=op,reason='grace_handoff_after_disconnect')
   hg=_handoff_grace(h,op)
@@ -1309,10 +1318,47 @@ def _damage_expected_operation(result):
     if not first_op:first_op=dmg_map[cand]
     break
  return first_op
+_ROLD_UPPER_HALL_GOALS=frozenset((
+ 'native.pickup.30207000','geo.m30_20_00_00:10099928:9000','native.pickup.30207900','native.pickup.30207010',
+ 'geo.m30_20_00_00:10099928:9001','native.pickup.30207020','mechanism.m30_20_00_00.boss-lever.30200540',
+ 'native.pickup.30207030','native.pickup.30207040','boss.30200810','native.pickup.30207910',
+ 'native.pickup.30207060','geo.m30_20_00_00:10099928:9002','native.pickup.30207050','native.grace.73020',
+))
+def _rold_upper_hall_to_secret_medallion(req):
+ # R225 (Ticket ext-20261209-170956-9bc61ed3): Player already in Grand Lift of Rold upper hall (m60_49_53_00, Y~1568m)
+ # heading to Hidden Path to the Haligtree (m30_20_00_00). Never prompt to warp to '洛德大升降机'; route straight onto the
+ # upper circular platform center to ride down to the lower hall, then toggle action to '高举秘密符节'.
+ if req.get('goalId') not in _ROLD_UPPER_HALL_GOALS:return None
+ if not req.get('map') or not isinstance(req.get('start'),(list,tuple)) or len(req['start'])!=3:return None
+ world,start=normalize(req['map'],req['start'])
+ if world!='m60_00_00_00':return None
+ if not (12500.0<=start[0]<=12560.0 and 1540.0<=start[1]<=1595.0 and 13490.0<=start[2]<=13580.0):return None
+ plat_local=[-19.95,1568.72,-38.78]
+ _,plat_w=normalize('m60_49_53_00',plat_local)
+ op='你当前已在洛德大升降机上层（巨人山顶侧）：站上圆形升降台中央先降回底层，到底层后再在升降台中央切换动作选择「高举秘密符节」，即可进入通往圣树的密道。'
+ if math.dist(start,plat_w)<=8.0:
+  pts=[[float(v) for v in start],[float(v) for v in plat_w]]
+ else:
+  sub=dict(req,targetMap='m60_49_53_00',target=plat_local,goalId='__rold_upper_platform__',bounds=None,continuation=None)
+  res_sub=_plan_with_corridor(sub)
+  pts=res_sub.get('points') if isinstance(res_sub,dict) and res_sub.get('state')=='ready' and res_sub.get('points') else [[float(v) for v in start],[float(v) for v in plat_w]]
+ return {
+  'state':'ready',
+  'map':'m60_00_00_00',
+  'target':[float(v) for v in plat_w],
+  'points':pts,
+  'actions':[],
+  'searchMs':0.5,
+  'operation':op,
+  'engine':'ernav_overworld_primary',
+  'geometrySource':'composed',
+ }
 def plan(req):
  arrival=_arrival_interaction_stage(req)
  if arrival is not None:return arrival
  from nav_i18n import localize_reply
+ rold_upper=_rold_upper_hall_to_secret_medallion(req)
+ if rold_upper is not None:return localize_reply(rold_upper,lang=req.get('lang'))
  advice=_unsafe_approach_advice(req)
  if advice is not None:return localize_reply(advice,lang=req.get('lang'))
  req,_lift_plate_pt,_lift_op_hint=_lift_unlock_target_override(req)

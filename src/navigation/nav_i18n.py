@@ -76,6 +76,7 @@ _EXACT_EN: dict[str, str] = {
     "已抵达巡逻马车终点停车处；若马车尚未到达，可沿原导航线迎面拦截或在此稍候开启后方宝箱。": "Arrived at the carriage's terminal stop; wait here or walk back along the route to intercept it and open the rear chest.",
     "升降机已在下层：直接站上平台中央踩点即可启动并解锁（无需拉开关）。": "Lift is at the lower landing: step onto the center pressure plate to activate and unlock it.",
     "升降机当前在上层（直接进入会踏空）：请先拉动入口旁的呼叫开关将平台降下，再站上踩点。": "Lift is at the upper landing (open shaft): pull the call lever first, then step onto the platform.",
+    "你当前已在洛德大升降机上层（巨人山顶侧）：站上圆形升降台中央先降回底层，到底层后再在升降台中央切换动作选择「高举秘密符节」，即可进入通往圣树的密道。": "You are already in the Grand Lift of Rold upper hall (Mountaintops side): step onto the central circular platform to ride down to the lower hall, then toggle action and choose 'Hoist secret medallion' to enter the Hidden Path to the Haligtree.",
 }
 
 _EN_PREFIXES = (

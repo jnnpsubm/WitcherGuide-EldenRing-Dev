@@ -1352,6 +1352,24 @@ sealed partial class FixedGuide {
    var shippedAg=shipped.modules.Single(m=>m.id=="liurnia.academy-gate");
    if(shippedAg.steps.Single(s=>s.id=="liurnia.academy-gate.160910").maxClearCount!=0||shippedAg.steps.Single(s=>s.id=="liurnia.academy-gate.160810").maxClearCount!=null||shippedAg.steps.Single(s=>s.id=="shop.academy-gate.row100680").maxClearCount!=null)
     throw new Exception("Shipped liurnia.academy-gate NG+ armor filter metadata mismatch");
+   // R224 Ticket 20261209-103915-3023ebb3: Serpent-Hunter (native.pickup.16007690) is unique per character and
+   // cannot respawn in NG+ once owned (EMEVD 16002695 skips 16002696 when 17030000-17030010 is held).
+   // Mark maxClearCount=0 so NG0 still requires picking it up while NG+ (clearCount >= 1) cleanly skips it.
+   var shippedVm=shipped.modules.Single(m=>m.id=="gelmir.volcano-manor.quest-finale");
+   var shippedSpear=shippedVm.steps.Single(s=>s.id=="native.pickup.16007690");
+   if(shippedSpear.maxClearCount!=0)throw new Exception("Shipped native.pickup.16007690 missing maxClearCount=0 for NG+ skip");
+   var vmMod=new GuideModule("vm-test","vm",new[]{"m16_00_00_00"},false,"",new(){
+    S("native.pickup.16007690","16007690") with { maxClearCount=0 },
+    S("vm-rykard","16000800"),
+   },orderedCollection:true);
+   var vmLib=new GuideLibrary(1,"vm",new(){new("vm","vm","","","",new[]{"vm-test"})},new(){vmMod});
+   var gVmNg0=new FixedGuide(vmLib);gVmNg0.Initialize(0,"m16_00_00_00",null);gVmNg0.SyncPlaythrough(0,out _);
+   for(int i=0;i<6;i++){var at=t0.AddMilliseconds(tk++*200);nd=gVmNg0.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=new Dictionary<string,bool>{{"16007690",false},{"16000800",false}}}),at);}
+   if(nd.step?.id!="native.pickup.16007690")throw new Exception("NG0 (clearCount=0) wrongly skipped Serpent-Hunter: "+nd.step?.id);
+   var gVmNg2=new FixedGuide(vmLib);gVmNg2.Initialize(1,"m16_00_00_00",null);gVmNg2.SyncPlaythrough(2,out _);
+   for(int i=0;i<6;i++){var at=t0.AddMilliseconds(tk++*200);nd=gVmNg2.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=new Dictionary<string,bool>{{"16007690",false},{"16000800",false}}}),at);}
+   if(nd.step?.id!="vm-rykard"||gVmNg2.CurrentModuleNgPlusSkippedCount!=1||gVmNg2.Unavailable.Any(s=>s.id=="native.pickup.16007690"))
+    throw new Exception("NG+2 (clearCount=2) failed to cleanly skip Serpent-Hunter: step="+nd.step?.id+" skipped="+gVmNg2.CurrentModuleNgPlusSkippedCount);
    // Verify R211 Ticket 20261206-104053-8ea0a6b0: liurnia.academy-gate sits immediately before liurnia.academy in all guides
    foreach(var gp in shipped.guides){
     var agIdx=Array.IndexOf(gp.modules,"liurnia.academy-gate");
