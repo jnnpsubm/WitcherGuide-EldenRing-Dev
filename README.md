@@ -1,4 +1,30 @@
-# WitcherGuide for ELDEN RING / 女巫的指引 — Dev & Early Testing (`v0.2.11-alpha`)
+# WitcherGuide for ELDEN RING / 女巫的指引 — Dev & Early Testing (**⚠️ Updates Paused / 暂停更新**)
+
+> ## ⚠️ CRITICAL NOTICE — Updates Paused Due to Major Navigation & Progression Bugs
+>
+> **Updates are temporarily paused** while we audit and fix major issues affecting recent alpha builds. Please read before downloading:
+>
+> 1. **Do NOT use `v0.2.11-alpha`:** Contains a confirmed **story progression deadlock** at *Burn the Erdtree* (`ag.burn-erdtree`, Mountaintops of the Giants) that can block main-story advancement, in addition to the navigation defects below.
+> 2. **Major Navigation Defects (ERNav):** Recent builds suffer from impossible vertical "wall-climb / sky-jump" routes in certain dungeons (e.g., Fog Rift Catacombs `m40_00_00_00` where moving spiked-ceiling transports failed to snap) and localized clipping/order issues. We have halted further ERNav expansion and are auditing and fixing every affected route one by one.
+> 3. **Least-Affected Existing Build (If You Still Want to Test):**
+>    - **`v0.2.9-alpha` (Recommended fallback for now):** Does **not** have the `v0.2.11` Burn-the-Erdtree deadlock or the `v0.2.10` Farum Azula cliff-drop regressions, while retaining the DX12 crash fix, Steam exit detach, and 15m lethal-drop guardrail. Known trade-offs: higher HUD CPU usage, some ruin cellar stone doors / Castle Sol wall clips (fixed later in `v0.2.10`), and remaining impossible upward-jump routes in specific dungeons.
+>    - **`v0.2.10-alpha` (Alternative):** Fixes the 24 ruin cellar doors and Castle Sol wall clips without the `v0.2.11` story deadlock, but introduces 3 dangerous cliff-drop routes in Farum Azula — watch ledges carefully there.
+> 4. **Next Release:** No new release will be published until the Burn-the-Erdtree deadlock, all audited "sky-jump" routes, and all open P1 navigation bugs are individually fixed and verified. Thank you for your patience, and sorry for the rough experience.
+>
+> ---
+>
+> ## ⚠️ 重大故障公告 — 暂停更新说明
+>
+> 因近期测试版暴露出严重导航与流程故障，**即日起暂停版本更新**，集中逐一排雷修复。下载前请务必阅读：
+>
+> 1. **请勿使用 `v0.2.11-alpha`**：该版本存在已确认的**巨人山顶烧树主线剧情死锁**（`ag.burn-erdtree` 无法推进 / 选项异常），且包含下方导航缺陷。
+> 2. **重大导航缺陷（ERNav）**：当前部分地下城存在无法跳上的垂直“飞天爬墙”路线（例如雾谷地下墓地 `m40_00_00_00` 因移动钉板乘具吸附失效导致指示垂直爬墙 5 米）以及局部穿模/顺序错乱。我们已暂停 ERNav 扩展，正在全库逐一清查并定点修复每一条异常路线。
+> 3. **当前已发布版本中问题最少的临时选择**：
+>    - **`v0.2.9-alpha`（当前最稳妥的临时版本）**：**没有** `v0.2.11` 的烧树死锁，也**没有** `v0.2.10` 引入的法姆·亚兹拉 3 处跳崖回退，且已包含 DX12 崩溃修复、Steam 退出解绑与 15 米致死落差保护。已知不足：HUD CPU 占用偏高、部分废墟地窖石门/索尔城穿墙尚未修复，且仍残余少量局部地下城高跳异常路线。
+>    - **`v0.2.10-alpha`（备选）**：无烧树死锁且修了 24 扇地窖石门与索尔城穿墙，但在法姆·亚兹拉存在 3 处危险跳崖回退，行经该区域请留意脚下。
+> 4. **后续计划**：在烧树死锁、全部“飞天”高跳路线与已知 P1 导航故障逐一查实修净并通过验收前，不会再推送新版本。非常抱歉给大家带来糟糕的体验。
+
+---
 
 **Author / 作者:** Floundering Musician (鱼店音乐人)  
 **Showcase Video / 演示视频:** https://www.youtube.com/watch?v=u2s9sCck4_A  
