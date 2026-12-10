@@ -476,6 +476,21 @@ def _edge_detail(edge, reverse: bool, req: dict):
         kinds = ["lift_b" if k == "lift_a" else ("lift_a" if k == "lift_b" else k) for k in kinds[::-1]]
         if seg_link_ids and len(seg_link_ids) == len(kinds):
             seg_link_ids = seg_link_ids[::-1]
+    if edge.kind == "trace_lift":
+        _b0_cl = str(row.get("boardingState") or "a")
+        _bd_cl = ("b" if _b0_cl == "a" else "a") if reverse else _b0_cl
+        _lid_cl = str(row.get("liftId") or "")
+        _call_pt = row.get("callToApproach") if reverse else row.get("callFromApproach")
+        if (
+            isinstance(_call_pt, (list, tuple))
+            and len(_call_pt) == 3
+            and live_lifts.get(_lid_cl, "unknown") not in (_bd_cl, "moving")
+            and math.dist([float(v) for v in _call_pt], [float(v) for v in line[0]]) > 0.25
+        ):
+            line = [[float(v) for v in _call_pt], *line]
+            kinds = [f"lift_{_bd_cl}", *kinds]
+            if seg_link_ids:
+                seg_link_ids = [f"{lid}:call", *seg_link_ids]
 
     has_explicit_points = bool(row.get("points"))
     meta_list = []
@@ -1448,6 +1463,24 @@ def ernav_dungeon_corridor(
                     _hit_idx = np.flatnonzero(_big_dy)[_d2 <= 1.25 * 1.25]
                     if len(_hit_idx):
                         denied[_hit_idx] = True
+        # Surgical per-edge exclusion support: honor reviewed-action-blocks.json / blockedTransitions
+        # on directed baked dungeon ledges (matches exact kind + from/to within 0.45m; zero global change).
+        _bt_baked = [x for x in (request.get("blockedTransitions") or ()) if isinstance(x, dict) and isinstance(x.get("from"), list) and len(x["from"]) == 3 and isinstance(x.get("to"), list) and len(x["to"]) == 3]
+        if _bt_baked and hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
+            _kmap_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump", "spring": "spring", "spring_drop": "spring"}
+            _la0_b = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
+            _la1_b = np.asarray([la[1] for la in mesh.ledge_anchors], dtype=np.float64)
+            for _bad in _bt_baked:
+                _bk = str(_bad.get("kind") or "")
+                _bf = np.asarray(_bad["from"], dtype=np.float64)
+                _btp = np.asarray(_bad["to"], dtype=np.float64)
+                _df2 = np.sum((_la0_b - _bf) ** 2, axis=1)
+                _dt2 = np.sum((_la1_b - _btp) ** 2, axis=1)
+                _cands = np.flatnonzero((_df2 <= 0.45 * 0.45) & (_dt2 <= 0.45 * 0.45))
+                for _ci in _cands:
+                    _lk_c = _kmap_b.get(str(mesh.ledge_kind[int(_ci)]), str(mesh.ledge_kind[int(_ci)]))
+                    if not _bk or _bk == _lk_c or (_bk in ("jump", "step_jump") and _lk_c in ("jump", "step_jump")):
+                        denied[int(_ci)] = True
 
     # Snap start & target onto Format-2 polygons
     live_snapped: list[float] | None = None
@@ -1990,6 +2023,16 @@ def ernav_dungeon_corridor(
 
             # Exempt a ridden lift's own shaft barrier when checking door crossings
             edge_pids = _ridden_lift_pids([m for m in meta_e if m is not None])
+
+            if (
+                edge.kind == "trace_lift"
+                and u_raw >= 0
+                and math.dist(pts_e[0], edge.end if rev else edge.start) > 0.25
+                and hasattr(b_blk0, "resolve_many")
+            ):
+                _u_call = int(b_blk0.resolve_many(np.asarray([pts_e[0]], dtype=np.float64) + mesh.offset, r=1.2, up=1.0, down=1.0)[0])
+                if _u_call >= 0:
+                    u_raw = _u_call
 
             u_split = _route_split_poly(u_raw, pts_e[0]) if u_raw >= 0 else -1
             v_split = _route_split_poly(v_raw, pts_e[-1]) if v_raw >= 0 else -1
@@ -4285,6 +4328,19 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
                     sk_seq = list(reversed(trow["segmentKinds"])) if rev_tr else list(trow["segmentKinds"])
                 else:
                     sk_seq = [def_k] * (len(p_seq) - 1)
+                _ow_call = trow.get("callToApproach") if rev_tr else trow.get("callFromApproach")
+                _ow_seg_ids = list(reversed(trow["segmentLinkIds"])) if (rev_tr and trow.get("segmentLinkIds")) else list(trow.get("segmentLinkIds") or ())
+                if (
+                    isinstance(_ow_call, (list, tuple))
+                    and len(_ow_call) == 3
+                    and live_lift_states.get(lid_tr, "unknown") not in (bd_st, "moving")
+                ):
+                    _ow_call_w = rs.normalize(tmap_r, _ow_call)[1].tolist()
+                    if math.dist(_ow_call_w, p_seq[0]) > 0.25:
+                        p_seq = [_ow_call_w, *p_seq]
+                        sk_seq = [def_k, *sk_seq]
+                        if _ow_seg_ids:
+                            _ow_seg_ids = [f"{trow['id']}:call", *_ow_seg_ids]
                 tid_full = str(trow["id"]) + (":return" if rev_tr else ":forward")
                 if blocked_strs and (tid_full in blocked_strs or str(trow["id"]) in blocked_strs):
                     continue
@@ -4293,7 +4349,7 @@ def collect_overworld_curated_links(req: dict, expected_world: str, lo_x: int, h
                     "pts_w": p_seq,
                     "pts_er": [[p[0] + 128.0, p[1], p[2] + 128.0] for p in p_seq],
                     "seg_kinds": sk_seq,
-                    "seg_ids": list(reversed(trow["segmentLinkIds"])) if (rev_tr and trow.get("segmentLinkIds")) else list(trow.get("segmentLinkIds") or ()),
+                    "seg_ids": _ow_seg_ids,
                     "has_pts": True,
                     "is_curated": True,
                     "prioritized": True,
@@ -5771,6 +5827,25 @@ def _try_ernav_cross_world_entrance(
                     if leg2.get("waitingForLift"):
                         out["waitingForLift"] = leg2["waitingForLift"]
                     return out
+                # P1 c4d9e8d1: When the goal IS the closed entrance door right at interiorPosition
+                # (e.g. Belurat main gate mechanism.m20_00_00_00.main-door.20000542, 1.2m from door centre),
+                # leg1 already reaches the exterior operable front of that closed door; leg2 fails inside
+                # the dungeon (navmesh_disconnected / target_across_closed_door) because the door is still
+                # closed. Return leg1 directly without partialRoute=True so OfflineNavigator.ParseReady
+                # publishes it cleanly instead of throwing and crash-looping route_server.py.
+                if (
+                    req.get("targetKind") == "door_operation"
+                    and math.dist(target_w, [float(v) for v in int_pos]) <= 2.5
+                ):
+                    out_door = dict(leg1)
+                    out_door["target"] = list(leg1["points"][-1])
+                    out_door["finalTarget"] = [round(target_w[k] + offset[k], 4) for k in range(3)]
+                    if isinstance(leg2, dict) and isinstance(leg2.get("doorOperationTarget"), dict):
+                        out_door["doorOperationTarget"] = leg2["doorOperationTarget"]
+                    if (isinstance(leg2, dict) and leg2.get("operation")) or ent.get("instruction"):
+                        out_door["operation"] = (leg2.get("operation") if isinstance(leg2, dict) else None) or ent.get("instruction")
+                    out_door.pop("partialRoute", None)
+                    return out_door
             # Entrance without interiorPosition (portal / chest / lift cutscene spot): guide to entrance spot
             out_spot = dict(leg1)
             out_spot["target"] = list(leg1["points"][-1])
@@ -5879,7 +5954,7 @@ def _try_ernav_cross_world_entrance(
                 if not (isinstance(pos_e, list) and len(pos_e) == 3):
                     continue
                 if has_int_pos and eid not in _WARP_ENTRANCE_IDS and not ent.get("warpCutscene"):
-                    dd_cands.append((pos_e, int_pos, f"ernav.entrance.{tw}"))
+                    dd_cands.append((pos_e, int_pos, f"ernav.entrance.{tw}", ent))
                 elif eid in _WARP_ENTRANCE_IDS or bool(ent.get("warpCutscene")):
                     dd_spot_cands.append((pos_e, ent))
             elif ent.get("interiorMap") == world and ent.get("map") == tw and ent.get("exitEnabled") is True and has_int_pos:
@@ -5890,16 +5965,16 @@ def _try_ernav_cross_world_entrance(
                 if not (isinstance(pos_dst, list) and len(pos_dst) == 3):
                     continue
                 if eid not in _WARP_ENTRANCE_IDS and not ent.get("warpCutscene"):
-                    dd_cands.append((int_pos, pos_dst, f"ernav.exit.{world}"))
+                    dd_cands.append((int_pos, pos_dst, f"ernav.exit.{world}", ent))
                 else:
                     dd_spot_cands.append((int_pos, ent))
-        for pos_src, pos_dst, act_id_dd in dd_cands:
+        for pos_src, pos_dst, act_id_dd, ent_dd in dd_cands:
             leg1 = sub_plan_fn(dict(req, map=world, start=list(start_w), targetMap=world, target=[float(v) for v in pos_src], bounds=None, continuation=None, _snapEntranceCollar=True))
             if not leg1 or leg1.get("state") != "ready" or not leg1.get("points"):
                 continue
             leg2 = sub_plan_fn(dict(req, map=tw, start=[float(v) for v in pos_dst], targetMap=tw, target=list(target_w), bounds=None, continuation=None, _snapStartCollar=True))
             if leg2 and leg2.get("state") == "ready" and leg2.get("points"):
-                offset = [float(pos_src[k]) - float(pos_dst[k]) for k in range(3)]
+                offset = [0.0, 0.0, 0.0] if (ent_dd.get("sharedFrame") or rs.same_siofra_frame(world, tw)) else [float(pos_src[k]) - float(pos_dst[k]) for k in range(3)]
                 pts2_s, acts2_s, tgt2_s = _shift_route_by_offset(leg2, offset)
                 ent_act = {
                     "id": act_id_dd,

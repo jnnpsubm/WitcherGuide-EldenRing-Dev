@@ -65,11 +65,12 @@ sealed class GuideMapOverlay:Window {
   void AppendFlag(string? fl){if(string.IsNullOrEmpty(fl)||!seenFlags.Add(fl))return;var st=FlagState(sample,fl);fpFlags.Append(fl).Append('=').Append(st==true?'1':st==false?'0':'?').Append(';');}
   foreach(var pt in candidatePoints){AppendFlag(pt.flag);AppendFlag(pt.whenFlag);AppendFlag(pt.unlessFlag);}
   AppendFlag(pickedGrace?.flag);
-  if(primary?.plan?.target is {Length:>0} ptTarget)foreach(var tf in ptTarget.Split(','))AppendFlag(tf.Trim());
+  foreach(var st in stepList)if(st.plan?.target is {Length:>0} stTarget&&(ReferenceEquals(st,primary)||st.plan.mode is "all_flags_true" or "any_flags_true"))foreach(var tf in stTarget.Split(','))AppendFlag(tf.Trim());
   if(primary!=null)foreach(var ss in summonSigns)if(ss.stepIds!=null&&Array.IndexOf(ss.stepIds,primary.id)>=0){AppendFlag(ss.whenFlag);AppendFlag(ss.unlessFlag);AppendFlag(ss.summonedFlag);}
   var rya=RyaManorApproach.Resolve(primary?.id,sample);
   var rod=RoderikaRoundtableApproach.Resolve(primary?.id,sample);
   var agOut=AcademyGateApproach.ResolveOutside(primary?.id,sample);
+  AppendFlag(rod?.GraceFlag);AppendFlag(agOut?.GraceFlag);
   fpFlags.Append('|').Append(rya?.ToString()??"").Append('|').Append(rod?.Id??"").Append('|').Append(agOut?.StepId??"");
   var fingerprint=fpFlags.ToString();
   lastTargets=DateTime.UtcNow;

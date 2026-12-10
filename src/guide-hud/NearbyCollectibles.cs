@@ -12,9 +12,19 @@ sealed record NearbyResult(WorldAnnotation[] annotations,string[] watchIds,int c
 // is required: inventory ownership and a similarly named item are insufficient.
 sealed class NearbyCollectibles {
  internal const int Limit=64,WatchLimit=128;
+ const float CellSize=128f;
  sealed record Candidate(string id,string stepId,string moduleId,string title,string flag,string map,float[] position,string source);
+ readonly struct IndexedCandidate {
+  public readonly Candidate c;
+  public readonly float wx,wy,wz;
+  public readonly bool isOverworld;
+  public IndexedCandidate(Candidate c,float wx,float wy,float wz,bool isOverworld){this.c=c;this.wx=wx;this.wy=wy;this.wz=wz;this.isOverworld=isOverworld;}
+ }
  readonly Candidate[] catalog;
- NearbyCollectibles(Candidate[] candidates){catalog=candidates;}
+ readonly Dictionary<string,IndexedCandidate[]> fixedByDungeon=new(StringComparer.Ordinal);
+ readonly Dictionary<(string prefix,int gx,int gz),List<IndexedCandidate>> fixedOverworldGrid=new();
+ readonly Dictionary<string,List<Candidate>> catalogByFlag=new(StringComparer.Ordinal);
+ NearbyCollectibles(Candidate[] candidates){catalog=candidates;BuildSpatialIndex();}
  internal static string ClassifySource(string? kind,string? model)=>
   kind is "treasure" or "gathering"||(kind=="scripted-reward"&&string.Equals(model,"c4191",StringComparison.OrdinalIgnoreCase))?"fixed":"enemy_drop";
  public NearbyCollectibles(GuideLibrary library,string root){
@@ -37,49 +47,138 @@ sealed class NearbyCollectibles {
    if(flag=="0"||flag!=t.flag)return null;
    return new Candidate(t.sourceId,t.stepId,row.module.id,row.step.title,flag,t.map,position,ClassifySource(kind,model));
   }).Where(c=>c!=null).Select(c=>c!).DistinctBy(c=>c.id+":"+c.flag+":"+c.stepId).ToArray();
+  BuildSpatialIndex();
+ }
+ void BuildSpatialIndex(){
+  var dungeonLists=new Dictionary<string,List<IndexedCandidate>>(StringComparer.Ordinal);
+  foreach(var c in catalog){
+   if(!catalogByFlag.TryGetValue(c.flag,out var flList)){flList=new List<Candidate>();catalogByFlag[c.flag]=flList;}
+   flList.Add(c);
+   if(c.source!="fixed"||c.map.Length!=12||c.position.Length!=3||!float.IsFinite(c.position[0])||!float.IsFinite(c.position[1])||!float.IsFinite(c.position[2]))continue;
+   var prefix=c.map[..3];
+   if(prefix is "m60" or "m61"){
+    if(!WorldMapFrame.TryOriginXZ(c.map,out var ox,out var oz))continue;
+    var wx=c.position[0]+ox;var wy=c.position[1];var wz=c.position[2]+oz;
+    var gx=(int)MathF.Floor(wx/CellSize);var gz=(int)MathF.Floor(wz/CellSize);
+    var key=(prefix,gx,gz);
+    if(!fixedOverworldGrid.TryGetValue(key,out var cell)){cell=new List<IndexedCandidate>();fixedOverworldGrid[key]=cell;}
+    cell.Add(new IndexedCandidate(c,wx,wy,wz,true));
+   }else{
+    if(!dungeonLists.TryGetValue(c.map,out var dl)){dl=new List<IndexedCandidate>();dungeonLists[c.map]=dl;}
+    dl.Add(new IndexedCandidate(c,c.position[0],c.position[1],c.position[2],false));
+   }
+  }
+  foreach(var kv in dungeonLists)fixedByDungeon[kv.Key]=kv.Value.ToArray();
  }
  internal static bool? Flag(JsonElement sample,string id){
   var geometry=id.StartsWith("geo|",StringComparison.Ordinal);return sample.TryGetProperty(geometry?"geometry":"flags",out var flags)&&flags.TryGetProperty(geometry?id[4..]:id,out var value)&&value.ValueKind is JsonValueKind.True or JsonValueKind.False?value.GetBoolean():null;
  }
  internal static float[]? Local(string source,float[] p,string map){
-  if(p.Length!=3||p.Any(x=>!float.IsFinite(x))||source.Length!=12||map.Length!=12)return null;
+  if(p.Length!=3||!float.IsFinite(p[0])||!float.IsFinite(p[1])||!float.IsFinite(p[2])||source.Length!=12||map.Length!=12)return null;
   if(source==map)return p;
   if(source[..3]!=map[..3]||source[..3] is not ("m60" or "m61"))return null;
-  try{var a=WorldMapFrame.Origin(source);var b=WorldMapFrame.Origin(map);return new[]{p[0]+a[0]-b[0],p[1],p[2]+a[2]-b[2]};}catch{return null;}
+  if(!WorldMapFrame.TryOriginXZ(source,out var ax,out var az)||!WorldMapFrame.TryOriginXZ(map,out var bx,out var bz))return null;
+  return new[]{p[0]+ax-bx,p[1],p[2]+az-bz};
  }
  public NearbyResult Observe(FixedGuide guide,JsonElement sample,string? activeGoalId=null){
   if(!sample.TryGetProperty("map",out var m)||!sample.TryGetProperty("position",out var pos))return new(Array.Empty<WorldAnnotation>(),Array.Empty<string>(),0,"position_unavailable");
-  var map=m.GetString()??"";var player=new[]{pos.GetProperty("x").GetSingle(),pos.GetProperty("y").GetSingle(),pos.GetProperty("z").GetSingle()};
-  double Distance(string source,float[] p){var local=Local(source,p,map);return local==null?double.MaxValue:local.Zip(player,(a,b)=>(double)(a-b)*(a-b)).Sum();}
-  var modules=guide.Profile.modules.ToHashSet();var steps=guide.Library.modules.SelectMany(x=>x.steps).ToDictionary(s=>s.id);
-  var near=catalog.Where(c=>c.source=="fixed"&&modules.Contains(c.moduleId)&&Distance(c.map,c.position)<=80*80).OrderBy(c=>Distance(c.map,c.position)).ToArray();
+  var map=m.GetString()??"";
+  var px=pos.GetProperty("x").GetSingle();var py=pos.GetProperty("y").GetSingle();var pz=pos.GetProperty("z").GetSingle();
+  bool mapValid=map.Length==12;
+  string? overworldPrefix=mapValid&&(map.StartsWith("m60_",StringComparison.Ordinal)||map.StartsWith("m61_",StringComparison.Ordinal))?map[..3]:null;
+  float pox=0,poz=0;
+  bool overworldOk=overworldPrefix!=null&&WorldMapFrame.TryOriginXZ(map,out pox,out poz);
+  float pwx=overworldOk?px+pox:px,pwy=py,pwz=overworldOk?pz+poz:pz;
+  double DistanceSq(string source,float[] p){
+   if(!mapValid||p.Length!=3||!float.IsFinite(p[0])||!float.IsFinite(p[1])||!float.IsFinite(p[2])||source.Length!=12)return double.MaxValue;
+   if(source==map){double dx=p[0]-px,dy=p[1]-py,dz=p[2]-pz;return dx*dx+dy*dy+dz*dz;}
+   if(!overworldOk||!source.StartsWith(overworldPrefix!,StringComparison.Ordinal)||!WorldMapFrame.TryOriginXZ(source,out var ax,out var az))return double.MaxValue;
+   double wx=(p[0]+ax-pox)-px,wy=p[1]-py,wz=(p[2]+az-poz)-pz;return wx*wx+wy*wy+wz*wz;
+  }
+  static double LocalDistSq(string srcA,float[] pA,string srcB,float[] pB){
+   if(pA.Length!=3||pB.Length!=3||srcA.Length!=12||srcB.Length!=12)return double.MaxValue;
+   if(srcA==srcB){double lx=pA[0]-pB[0],ly=pA[1]-pB[1],lz=pA[2]-pB[2];return lx*lx+ly*ly+lz*lz;}
+   if(srcA[..3]!=srcB[..3]||srcA[..3] is not ("m60" or "m61"))return double.MaxValue;
+   if(!WorldMapFrame.TryOriginXZ(srcA,out var ax,out var az)||!WorldMapFrame.TryOriginXZ(srcB,out var bx,out var bz))return double.MaxValue;
+   double ox=(pA[0]+ax-bx)-pB[0],oy=pA[1]-pB[1],oz=(pA[2]+az-bz)-pB[2];return ox*ox+oy*oy+oz*oz;
+  }
+  var modules=guide.ProfileModuleSet;var steps=guide.StepsById;
+  var nearHits=new List<(Candidate c,double d2)>();
+  if(overworldOk){
+   var gx=(int)MathF.Floor(pwx/CellSize);var gz=(int)MathF.Floor(pwz/CellSize);
+   for(var dxCell=-1;dxCell<=1;dxCell++)
+   for(var dzCell=-1;dzCell<=1;dzCell++){
+    if(!fixedOverworldGrid.TryGetValue((overworldPrefix!,gx+dxCell,gz+dzCell),out var cell))continue;
+    for(var i=0;i<cell.Count;i++){
+     var ic=cell[i];
+     if(!modules.Contains(ic.c.moduleId))continue;
+     double dx=ic.wx-pwx,dy=ic.wy-pwy,dz=ic.wz-pwz;
+     double d2=dx*dx+dy*dy+dz*dz;
+     if(d2<=6400.0)nearHits.Add((ic.c,d2));
+    }
+   }
+  }else if(mapValid&&fixedByDungeon.TryGetValue(map,out var dList)){
+   for(var i=0;i<dList.Length;i++){
+    var ic=dList[i];
+    if(!modules.Contains(ic.c.moduleId))continue;
+    double dx=ic.wx-px,dy=ic.wy-py,dz=ic.wz-pz;
+    double d2=dx*dx+dy*dy+dz*dz;
+    if(d2<=6400.0)nearHits.Add((ic.c,d2));
+   }
+  }
+  nearHits.Sort(static (a,b)=>a.d2.CompareTo(b.d2));
+  var watchSet=new HashSet<string>(StringComparer.Ordinal);
   var watch=new List<string>();var annotations=new List<WorldAnnotation>();
-  foreach(var c in near){
-   if(Flag(sample,c.flag)==true)continue;
-   if(!watch.Contains(c.flag)&&watch.Count<WatchLimit)watch.Add(c.flag);var step=steps[c.stepId];
-   var now=c.moduleId==guide.Module.id&&guide.PrerequisitesMet(step)&&!guide.IsUnavailable(step)&&!guide.ManualSkipped.Any(s=>s.id==step.id)&&(step.phaseFlags??Array.Empty<string>()).All(f=>Flag(sample,f)==true)&&(step.phaseAnyFlags is not {Length:>0}||step.phaseAnyFlags.Any(f=>Flag(sample,f)==true));
-   annotations.Add(new(c.id,c.map,c.position,c.source,now?"current":"later",Flag(sample,c.flag)!=null,c.title,c.stepId));
+  var nearFlagsById=new Dictionary<string,string>(nearHits.Count,StringComparer.Ordinal);
+  var curModuleId=guide.Module.id;
+  for(var i=0;i<nearHits.Count;i++){
+   var c=nearHits[i].c;
+   nearFlagsById[c.id]=c.flag;
+   var flagVal=Flag(sample,c.flag);
+   if(flagVal==true)continue;
+   if(watch.Count<WatchLimit&&watchSet.Add(c.flag))watch.Add(c.flag);
+   var step=steps[c.stepId];
+   var now=c.moduleId==curModuleId&&guide.PrerequisitesMet(step)&&!guide.IsUnavailable(step)&&!guide.IsManuallySkipped(step.id);
+   if(now&&step.phaseFlags is {Length:>0} pf){for(var pi=0;pi<pf.Length;pi++)if(Flag(sample,pf[pi])!=true){now=false;break;}}
+   if(now&&step.phaseAnyFlags is {Length:>0} paf){bool any=false;for(var pi=0;pi<paf.Length;pi++)if(Flag(sample,paf[pi])==true){any=true;break;}if(!any)now=false;}
+   annotations.Add(new(c.id,c.map,c.position,c.source,now?"current":"later",flagVal!=null,c.title,c.stepId));
   }
   var groundState="reader_unavailable";
   if(sample.TryGetProperty("groundLoot",out var ground)&&ground.TryGetProperty("known",out var known)&&known.ValueKind==JsonValueKind.True){
    groundState=ground.GetProperty("state").GetString()??"unknown";
    foreach(var item in ground.GetProperty("entries").EnumerateArray()){
-    var source=item.GetProperty("source").GetString()??"unknown_drop";var nativeMap=item.GetProperty("map").GetString()??"";var p=item.GetProperty("position").EnumerateArray().Select(x=>x.GetSingle()).ToArray();if(Distance(nativeMap,p)>80*80)continue;
+    var source=item.GetProperty("source").GetString()??"unknown_drop";var nativeMap=item.GetProperty("map").GetString()??"";
+    var posEl=item.GetProperty("position");
+    var p=new float[3];var idx=0;foreach(var v in posEl.EnumerateArray())if(idx<3)p[idx++]=v.GetSingle();
+    if(idx!=3||DistanceSq(nativeMap,p)>6400.0)continue;
     var flag=item.GetProperty("flag").GetString()??"0";var readable=uint.TryParse(flag,out var f)&&f is >0 and <uint.MaxValue;
-    if(readable&&Flag(sample,flag)==true)continue;
-    if(readable&&!watch.Contains(flag)&&watch.Count<WatchLimit)watch.Add(flag);
-    var match=annotations.FindIndex(a=>near.Any(c=>c.id==a.id&&c.flag==flag)&&Distance(a.map,a.position)<double.MaxValue&&Local(a.map,a.position,nativeMap) is { } q&&q.Zip(p,(u,v)=>(u-v)*(u-v)).Sum()<9);
+    var flagVal=readable?Flag(sample,flag):null;
+    if(readable&&flagVal==true)continue;
+    if(readable&&watch.Count<WatchLimit&&watchSet.Add(flag))watch.Add(flag);
+    var match=-1;
+    for(var ai=0;ai<annotations.Count;ai++){
+     var a=annotations[ai];
+     if(nearFlagsById.TryGetValue(a.id,out var nf)&&nf==flag&&DistanceSq(a.map,a.position)<double.MaxValue&&LocalDistSq(a.map,a.position,nativeMap,p)<9.0){match=ai;break;}
+    }
     if(match>=0){var old=annotations[match];annotations[match]=old with{position=p,map=nativeMap,source=source};continue;}
-    var bound=catalog.FirstOrDefault(c=>modules.Contains(c.moduleId)&&c.flag==flag&&Local(c.map,c.position,nativeMap) is { } q&&q.Zip(p,(u,v)=>(u-v)*(u-v)).Sum()<(source=="enemy_drop"?10000:9));
-    var schedule=bound==null?"unlisted":bound.moduleId==guide.Module.id?"current":"later";
-    annotations.Add(new(item.GetProperty("id").GetString()!,nativeMap,p,source,schedule,!readable||Flag(sample,flag)!=null,bound?.title??(source=="enemy_drop"?"怪物实际掉落":source=="fixed"?"固定物品·未收录":"掉落物·来源待确认"),bound?.stepId));
+    Candidate? bound=null;
+    if(catalogByFlag.TryGetValue(flag,out var flagCandidates)){
+     double maxD2=source=="enemy_drop"?10000.0:9.0;
+     for(var ci=0;ci<flagCandidates.Count;ci++){
+      var fc=flagCandidates[ci];
+      if(modules.Contains(fc.moduleId)&&LocalDistSq(fc.map,fc.position,nativeMap,p)<maxD2){bound=fc;break;}
+     }
+    }
+    var schedule=bound==null?"unlisted":bound.moduleId==curModuleId?"current":"later";
+    annotations.Add(new(item.GetProperty("id").GetString()!,nativeMap,p,source,schedule,!readable||flagVal!=null,bound?.title??(source=="enemy_drop"?"怪物实际掉落":source=="fixed"?"固定物品·未收录":"掉落物·来源待确认"),bound?.stepId));
    }
   }else if(sample.TryGetProperty("groundLoot",out ground)&&ground.TryGetProperty("state",out var state))groundState=state.GetString()??groundState;
+  if(annotations.Count==0)return new(Array.Empty<WorldAnnotation>(),watch.ToArray(),0,groundState);
   // Multiple rewards on one corpse need one visible symbol, with any pending
   // source keeping it present. Prefer the current visit when sources overlap.
-  var grouped=annotations.GroupBy(a=>a.map+":"+string.Join(',',a.position.Select(v=>MathF.Round(v*5))))
-   .Select(g=>g.OrderBy(a=>activeGoalId!=null&&a.goalId==activeGoalId?-1:a.schedule=="current"?0:a.schedule=="later"?1:2).First()).OrderBy(a=>Distance(a.map,a.position)).ToArray();
-  return new(grouped.Take(Limit).ToArray(),watch.Distinct().Take(WatchLimit).ToArray(),grouped.Length,groundState);
+  var grouped=annotations.GroupBy(a=>(a.map,(int)MathF.Round(a.position[0]*5),(int)MathF.Round(a.position[1]*5),(int)MathF.Round(a.position[2]*5)))
+   .Select(g=>g.OrderBy(a=>activeGoalId!=null&&a.goalId==activeGoalId?-1:a.schedule=="current"?0:a.schedule=="later"?1:2).First()).OrderBy(a=>DistanceSq(a.map,a.position)).ToArray();
+  return new(grouped.Length<=Limit?grouped:grouped[..Limit],watch.ToArray(),grouped.Length,groundState);
  }
  public static void Tests(){
   var sample=JsonSerializer.SerializeToElement(new{flags=new Dictionary<string,bool>{{"1",true},{"2",false}},geometry=new Dictionary<string,bool>{{"map:part",false}}});

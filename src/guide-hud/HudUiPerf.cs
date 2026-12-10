@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -66,8 +67,43 @@ internal static class HudUiPerf {
   }
  }
 
+ sealed class CoalescedFileWriter {
+  readonly object gate=new();
+  string? pending;
+  bool draining;
+  public void Enqueue(string path,string content){
+   bool start=false;
+   lock(gate){
+    pending=content;
+    if(!draining){draining=true;start=true;}
+   }
+   if(!start)return;
+   _=Task.Run(()=>{
+    while(true){
+     string? next;
+     lock(gate){
+      next=pending;
+      pending=null;
+      if(next==null){draining=false;return;}
+     }
+     try{WriteTextAtomic(path,next);}catch{}
+    }
+   });
+  }
+  public bool IsBusy{get{lock(gate)return draining||pending!=null;}}
+ }
+ static readonly ConcurrentDictionary<string,CoalescedFileWriter> asyncWriters=new(StringComparer.OrdinalIgnoreCase);
+
  public static void WriteTextAtomicAsync(string path,string content){
-  _=Task.Run(()=>{try{WriteTextAtomic(path,content);}catch{}});
+  var full=Path.GetFullPath(path);
+  asyncWriters.GetOrAdd(full,_=>new CoalescedFileWriter()).Enqueue(full,content);
+ }
+
+ internal static void WaitForPendingAsyncWrite(string path,int timeoutMs=5000){
+  var full=Path.GetFullPath(path);
+  if(!asyncWriters.TryGetValue(full,out var w))return;
+  var deadline=Environment.TickCount64+timeoutMs;
+  while(w.IsBusy&&Environment.TickCount64<deadline)Thread.Sleep(5);
  }
 
  public static bool ApplyBelowNormalPriority(Process? proc){
@@ -105,10 +141,13 @@ internal static class HudUiPerf {
    }
   }
 
-  public JsonDocument? TryDequeue(){
+  public JsonDocument? TryDequeue()=>TryDequeue(out _);
+
+  public JsonDocument? TryDequeue(out bool wasUrgent){
    lock(gate){
-    if(priorityQueue.Count>0)return priorityQueue.Dequeue();
-    if(latestSample!=null){var d=latestSample;latestSample=null;return d;}
+    if(priorityQueue.Count>0){wasUrgent=true;return priorityQueue.Dequeue();}
+    if(latestSample!=null){wasUrgent=false;var d=latestSample;latestSample=null;return d;}
+    wasUrgent=false;
     return null;
    }
   }
@@ -121,6 +160,43 @@ internal static class HudUiPerf {
     latestSample=null;
    }
   }
+ }
+
+ public static bool ShouldRunSteadySampleTick(bool urgent,long nowMs,ref long lastTickMs,long minIntervalMs=60){
+  if(urgent||lastTickMs==0||nowMs-lastTickMs>=minIntervalMs){
+   lastTickMs=nowMs;
+   return true;
+  }
+  return false;
+ }
+
+ public static string StripDistanceSuffix(string? text){
+  if(string.IsNullOrEmpty(text))return "";
+  int idx=text.LastIndexOf(" · 距目的地 ",StringComparison.Ordinal);
+  if(idx>=0)return text[..idx];
+  idx=text.LastIndexOf(" · ",StringComparison.Ordinal);
+  if(idx>=0&&text.EndsWith(" m",StringComparison.Ordinal)){
+   var span=text.AsSpan(idx+3,text.Length-idx-5);
+   if(span.Length>0){
+    bool numeric=true;
+    for(int i=0;i<span.Length;i++){char c=span[i];if(!((c>='0'&&c<='9')||c=='.')){numeric=false;break;}}
+    if(numeric)return text[..idx];
+   }
+  }
+  return text;
+ }
+
+ public static bool ShouldCommitThrottledNavStatus(string? nextText,string? currentText,long nowMs,ref long lastCommitMs,long distanceThrottleMs=500){
+  var next=nextText??"";
+  var cur=currentText??"";
+  if(string.Equals(next,cur,StringComparison.Ordinal))return false;
+  var nextBase=StripDistanceSuffix(next);
+  var curBase=StripDistanceSuffix(cur);
+  if(!string.Equals(nextBase,curBase,StringComparison.Ordinal)||lastCommitMs==0||nowMs-lastCommitMs>=distanceThrottleMs){
+   lastCommitMs=nowMs;
+   return true;
+  }
+  return false;
  }
 
  public static void Tests(){
@@ -174,6 +250,9 @@ internal static class HudUiPerf {
   try{
    WriteTextAtomic(tmpPath,"{\"ok\":true}");
    if(File.ReadAllText(tmpPath)!="{\"ok\":true}")throw new Exception("Atomic write content mismatch");
+   for(int i=0;i<50;i++)WriteTextAtomicAsync(tmpPath,$"{{\"seq\":{i}}}");
+   WaitForPendingAsyncWrite(tmpPath);
+   if(File.ReadAllText(tmpPath)!="{\"seq\":49}")throw new Exception("Coalesced WriteTextAtomicAsync lost final payload: "+File.ReadAllText(tmpPath));
   }finally{
    try{if(File.Exists(tmpPath))File.Delete(tmpPath);}catch{}
   }
@@ -197,6 +276,23 @@ internal static class HudUiPerf {
   // 7. ApplyBelowNormalPriority safety on null
   if(ApplyBelowNormalPriority(null))throw new Exception("ApplyBelowNormalPriority(null) should return false");
 
-  Console.WriteLine("12 HUD UI perf, coalescing, adaptive map overlay & status dedup checks passed");
+  // 8. Steady-state 16.6Hz sample tick throttle & immediate urgent passthrough
+  long lastTick=0;
+  if(!ShouldRunSteadySampleTick(false,1000,ref lastTick,60))throw new Exception("Initial steady tick blocked");
+  if(ShouldRunSteadySampleTick(false,1030,ref lastTick,60))throw new Exception("Steady tick fired before 60ms interval");
+  if(!ShouldRunSteadySampleTick(true,1035,ref lastTick,60))throw new Exception("Urgent tick blocked during cooldown");
+  if(ShouldRunSteadySampleTick(false,1080,ref lastTick,60))throw new Exception("Steady tick fired 45ms after urgent");
+  if(!ShouldRunSteadySampleTick(false,1095,ref lastTick,60))throw new Exception("Steady tick did not fire after 60ms");
+
+  // 9. Distance-only nav status throttling (prevents 15-20Hz UpdateLayeredWindow DWM redraws while walking)
+  long lastNav=0;
+  if(!ShouldCommitThrottledNavStatus("导航 [ERNav]：路线已生成 · 距目的地 74 米","",1000,ref lastNav,500))throw new Exception("Initial nav status blocked");
+  if(ShouldCommitThrottledNavStatus("导航 [ERNav]：路线已生成 · 距目的地 74 米","导航 [ERNav]：路线已生成 · 距目的地 74 米",1600,ref lastNav,500))throw new Exception("Identical nav status committed");
+  if(ShouldCommitThrottledNavStatus("导航 [ERNav]：路线已生成 · 距目的地 73 米","导航 [ERNav]：路线已生成 · 距目的地 74 米",1200,ref lastNav,500))throw new Exception("Distance-only change committed before 500ms");
+  if(!ShouldCommitThrottledNavStatus("导航 [ERNav]：路线已生成 · 距目的地 72 米","导航 [ERNav]：路线已生成 · 距目的地 74 米",1500,ref lastNav,500))throw new Exception("Distance-only change did not commit at 500ms");
+  if(!ShouldCommitThrottledNavStatus("导航：需先完成接驳 · 传送赐福","导航 [ERNav]：路线已生成 · 距目的地 72 米",1550,ref lastNav,500))throw new Exception("Prefix/state change was throttled");
+  if(ShouldCommitThrottledNavStatus("Nav [ERNav]: Route ready · 73 m","Nav [ERNav]: Route ready · 74 m",1700,ref lastNav,500))throw new Exception("EN distance-only change committed before 500ms");
+
+  Console.WriteLine("15 HUD UI perf, coalescing, 16Hz throttle, nav-distance throttle, adaptive map overlay & status dedup checks passed");
  }
 }

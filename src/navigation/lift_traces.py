@@ -89,9 +89,15 @@ def links(rows,req,world):
   if row.get('phase') and row['phase'] not in flags:continue
   if not row.get('source') or len(row['points'])<2:raise ValueError('Lift trace missing source')
   for reverse in ([False,True] if row.get('bidirectional',True) else [False]):
-   points=list(reversed(row['points'])) if reverse else row['points']
+   points=list(reversed(row['points'])) if reverse else list(row['points'])
    boarding=row.get('boardingState','a');boarding=('b' if boarding=='a' else 'a') if reverse else boarding
-   out.append(dict(id=row['id']+(':return' if reverse else ':forward'),kind='lift_b' if boarding=='b' else 'lift_a',points=points,**{'from':points[0],'to':points[-1]},segmentKinds=list(reversed(row.get('segmentKinds',[]))) if reverse and row.get('segmentKinds') else row.get('segmentKinds',['lift_b' if boarding=='b' else 'lift_a']*(len(points)-1)),segmentLinkIds=row.get('segmentLinkIds'),operatorControlled=row.get('operatorControlled',False),transport=row['id'],transportState=states.get(row['liftId'],'unknown'),boardingState=boarding,operation=row['instruction'],_preferred=True,liftId=row['liftId'],twoWayCall=two_way(row['liftId'],flags)))
+   seg_kinds=list(reversed(row.get('segmentKinds',[]))) if reverse and row.get('segmentKinds') else list(row.get('segmentKinds',['lift_b' if boarding=='b' else 'lift_a']*(len(points)-1)))
+   seg_ids=(list(reversed(row['segmentLinkIds'])) if reverse else list(row['segmentLinkIds'])) if row.get('segmentLinkIds') else None
+   call_pt=row.get('callToApproach') if reverse else row.get('callFromApproach')
+   if isinstance(call_pt,(list,tuple)) and len(call_pt)==3 and states.get(row['liftId'],'unknown') not in (boarding,'moving') and math.dist(call_pt,points[0])>.25:
+    points=[[float(v) for v in call_pt]]+points;seg_kinds=['lift_b' if boarding=='b' else 'lift_a']+seg_kinds
+    if seg_ids is not None:seg_ids=[row['id']+':call']+seg_ids
+   out.append(dict(id=row['id']+(':return' if reverse else ':forward'),kind='lift_b' if boarding=='b' else 'lift_a',points=points,**{'from':points[0],'to':points[-1]},segmentKinds=seg_kinds,segmentLinkIds=seg_ids,operatorControlled=row.get('operatorControlled',False),transport=row['id'],transportState=states.get(row['liftId'],'unknown'),boardingState=boarding,operation=row['instruction'],_preferred=True,liftId=row['liftId'],twoWayCall=two_way(row['liftId'],flags)))
  return out
 def gate_boarding(result,start):
  if result.get('state')!='ready':return result
@@ -103,6 +109,8 @@ def gate_boarding(result,start):
   result['operation']=first['operation'];return result
  # R218 (Ticket ext-20261207-150014-a245c265): every unlocked/passable lift emits the unified full polyline
  # [entry_lever -> entry_pad -> vertical shaft -> exit_pad -> exit_lever] regardless of platform state (a/b/moving/unknown).
+ if first['transportState']=='moving':
+  result['operation']='电梯正在运行，请等平台停稳再登上。'+(first.get('operation') or '');return result
  if first['transportState']!='locked':
   result['operation']='平台不在这层时，先按这层的呼叫机关，等平台停稳再上。'+(first.get('operation') or '');return result
  points=first['points'];shaft=points[1:-1]

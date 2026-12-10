@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Linq;
 namespace GuideTestHud;
 
 // Runtime BlockId prints version bits as decimal: _16 is file variant _10.
 // V44 cannot rebase that suffix. Adapt outgoing render data only; planning stays global.
 static class WorldMapFrame {
+ static readonly ConcurrentDictionary<string,(float x,float z)> OriginCache=new(StringComparer.Ordinal);
  internal static WorldTarget[] AlignWithRoute(string map,WorldTarget[] targets,OfflineRoute? route){
   var world=map.StartsWith("m60_")||map.StartsWith("m61_")?map[..3]+"_00_00_00":map;
   if(targets.Length==0||route==null||route.goalId!=targets[0].id||route.map!=world)return targets;
@@ -13,12 +15,22 @@ static class WorldMapFrame {
   // and completion. The native renderer compares both target and frame.
   return new[]{targets[0] with{map=route.map,position=route.target,bounds=null}};
  }
- internal static float[] Origin(string map){
+ internal static (float x,float z) OriginXZ(string map){
+  if(OriginCache.TryGetValue(map,out var cached))return cached;
   var p=map[1..].Split('_').Select(int.Parse).ToArray();
   var lod=p[3]>=16?p[3]&15:p[3];
   if(lod>2)throw new ArgumentException("Unsupported map scale");
   var scale=1<<lod;
-  return new[]{(p[1]+.5f)*scale*256-128,0f,(p[2]+.5f)*scale*256-128};
+  var value=((p[1]+.5f)*scale*256-128,(p[2]+.5f)*scale*256-128);
+  OriginCache[map]=value;
+  return value;
+ }
+ internal static bool TryOriginXZ(string map,out float x,out float z){
+  try{var v=OriginXZ(map);x=v.x;z=v.z;return true;}catch{x=0;z=0;return false;}
+ }
+ internal static float[] Origin(string map){
+  var (x,z)=OriginXZ(map);
+  return new[]{x,0f,z};
  }
  internal static (WorldTarget[],OfflineRoute?) ForV44(string map,WorldTarget[] targets,OfflineRoute? route){
   if(map.Length!=12||!(map.StartsWith("m60_")||map.StartsWith("m61_"))||!int.TryParse(map.AsSpan(10,2),out var version)||version<16)return(targets,route);

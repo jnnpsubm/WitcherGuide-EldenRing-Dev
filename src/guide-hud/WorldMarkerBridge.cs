@@ -18,7 +18,7 @@ sealed record WorldTarget(string id,string map,float[] position,string kind,Acce
 
 sealed record TraversalLadder(string id,string map,float[] from,float[] to,string disableTopFlag,string disableBottomFlag,string? requiredOpenFlag=null);
 sealed record LadderLibrary(int schemaVersion,TraversalLadder[] links);
-sealed record DungeonEntrance(string interiorMap,string map,float[] position,string evidence,float[]? interiorPosition=null,float? targetMinY=null,bool exitEnabled=true,bool entryEnabled=true,float[]? exteriorExitPosition=null,string[]? goalIds=null,AccessRegion[]? exitRegions=null,string[]? exitGoalIds=null,int? transformRow=null);
+sealed record DungeonEntrance(string interiorMap,string map,float[] position,string evidence,float[]? interiorPosition=null,float? targetMinY=null,bool exitEnabled=true,bool entryEnabled=true,float[]? exteriorExitPosition=null,string[]? goalIds=null,AccessRegion[]? exitRegions=null,string[]? exitGoalIds=null,int? transformRow=null,bool sharedFrame=false);
 sealed record TraversalLift(string id,string fromMap,string toMap,float[] fromPosition,float[] toPosition,string positionFlag,string busyFlag,string? unlockFlag=null,float[]? platformBottomPosition=null,string? unlockFromSide=null);
 sealed record LiftLibrary(int schemaVersion,TraversalLift[] links);
 sealed record WorldLift(string id,string map,float[] from,float[] to,string state,bool stateOnly=false,string? otherMap=null,string? dockState=null);
@@ -57,7 +57,10 @@ sealed class WorldMarkerBridge:IDisposable {
  static RouteCorridor[] LoadCorridors(){try{using var d=JsonDocument.Parse(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/visit-plans.json")));return d.RootElement.GetProperty("rules").Deserialize<RouteCorridor[]>()??Array.Empty<RouteCorridor>();}catch{return Array.Empty<RouteCorridor>();}}
  readonly GuideAccessStage[] accessStages=GuideAccessStages.Load();readonly NavigationCombatGate combatGate=new();bool combatHidden=false;bool remoteWorldHidden=false;bool gameMenuOpen;readonly OfflineNavigator offline;bool ownsOffline=true;readonly CancellationTokenSource stop=new();readonly Task runTask;readonly object gate=new();readonly string session=Guid.NewGuid().ToString("N");
  public void SetRemoteWorld(bool inRemoteWorld){lock(gate)remoteWorldHidden=inRemoteWorld;}
- readonly WorldTargetLibrary? library;readonly Dictionary<string,string[]> targetMapsByStep=new();readonly string settingsPath=Path.Combine(Hud.Root,"world-markers-settings.json");
+ readonly WorldTargetLibrary? library;readonly Dictionary<string,WorldTargetSource[]> targetsByStepId=new(StringComparer.Ordinal);readonly WorldTargetSource[] graceTargetSources=Array.Empty<WorldTargetSource>();readonly Dictionary<string,RecoveryGrace[]> nearestGracesCache=new(StringComparer.Ordinal);readonly Dictionary<string,string[]> targetMapsByStep=new();readonly string settingsPath=Path.Combine(Hud.Root,"world-markers-settings.json");
+ static readonly object remSuffixLock=new();static OfflineRoute? remCachedRoute;static double[]? remCachedSuffix;
+ long lastVideoFlagsMs;string lastVideoFlagsKey="";
+ long lastNearbyWriteMs;string lastNearbyWriteKey="";
  WorldTarget[] selected=Array.Empty<WorldTarget>();string[] upcomingPrefetchMaps=Array.Empty<string>();long updated;ulong sequence;volatile bool connected;bool disposed;
  int loadRunning,attemptedPid;WorldAnnotation[] selectedAnnotations=Array.Empty<WorldAnnotation>();long annotationsUpdated;
  string currentMap="";float[]? currentPosition;
@@ -93,18 +96,27 @@ sealed class WorldMarkerBridge:IDisposable {
   return new RecoveryGrace(tg.Value.flag,tg.Value.name,"",Array.Empty<float>());
  }
  public RecoveryGrace[] NearestGraces(GuideStep? step){
-  var target=step!=null?library?.targets.FirstOrDefault(t=>t.stepId==step.id):null;
-  var wt=target!=null?new WorldTarget(target.stepId,target.map,target.position,target.kind):selected.FirstOrDefault();
+  WorldTarget? wt=null;
+  if(step!=null&&targetsByStepId.TryGetValue(step.id,out var stepArr)&&stepArr.Length>0){
+   var target=stepArr[0];
+   wt=new WorldTarget(target.stepId,target.map,target.position,target.kind);
+  }else{
+   wt=selected.FirstOrDefault();
+  }
   if(wt==null)return Array.Empty<RecoveryGrace>();
   var exclude=step?.plan?.mode=="flag_true"?step.plan.target:null;
+  var cacheKey=$"{wt.id}|{wt.map}|{exclude??""}";
+  lock(gate){if(nearestGracesCache.TryGetValue(cacheKey,out var cached))return cached;}
   bool SameWorld(string a,string b)=>a==b||(a.StartsWith("m60_")&&b.StartsWith("m60_"))||(a.StartsWith("m61_")&&b.StartsWith("m61_"));
   float[] WorldPos(string m,float[] p){if(!(m.StartsWith("m60_")||m.StartsWith("m61_")))return p;var o=WorldMapFrame.Origin(m);return new[]{p[0]+o[0],p[1],p[2]+o[2]};}
   var tp=WorldPos(wt.map,wt.position);
   double Score(string m,float[] p){var q=WorldPos(m,p);double dx=q[0]-tp[0],dy=q[1]-tp[1],dz=q[2]-tp[2];return Math.Sqrt(dx*dx+dy*dy+dz*dz)+4*Math.Abs(dy);}
   var handoffGraces=offline.VerifiedHandoffGraces(wt.id).Where(g=>g.flag!=exclude).Select(g=>new RecoveryGrace(g.flag,g.name,"",Array.Empty<float>()));
-  var authored=(library?.targets.Where(t=>t.kind=="grace"&&t.flag!=exclude&&SameWorld(t.map,wt.map)).GroupBy(t=>t.flag).Select(g=>g.First()).Select(t=>new RecoveryGrace(t.flag,recoveryTitles.GetValueOrDefault(t.stepId,t.stepId),t.map,t.position))??Enumerable.Empty<RecoveryGrace>());
+  var authored=graceTargetSources.Where(t=>t.flag!=exclude&&SameWorld(t.map,wt.map)).Select(t=>new RecoveryGrace(t.flag,recoveryTitles.GetValueOrDefault(t.stepId,t.stepId),t.map,t.position));
   var geo=nativeRecovery.Candidates(wt).Where(g=>g.flag!=exclude).Concat(authored).DistinctBy(g=>g.flag).OrderBy(g=>Score(g.map,g.position));
-  return handoffGraces.Concat(geo).DistinctBy(g=>g.flag).Take(8).ToArray();
+  var result=handoffGraces.Concat(geo).DistinctBy(g=>g.flag).Take(8).ToArray();
+  lock(gate){if(nearestGracesCache.Count>512)nearestGracesCache.Clear();nearestGracesCache[cacheKey]=result;}
+  return result;
  }
  public string[] TraversalWatchIds()=>Settings.pathDots?ladderSources.SelectMany(l=>new[]{l.disableTopFlag,l.disableBottomFlag,l.requiredOpenFlag??"0"}).Concat(liftSources.SelectMany(l=>new[]{l.positionFlag,l.busyFlag,l.unlockFlag??"0"})).Concat(doorSources.Select(d=>d.openFlag)).Concat(entranceOperations.Where(o=>o.openFlag!=null).Select(o=>o.openFlag!)).Concat(passageFlags).Concat(mechanisms.WatchIds(currentMap)).Concat(NpcSummonSigns.WatchIds(summonSigns)).Concat(nativeRecovery.Candidates(selected.FirstOrDefault()).Select(g=>g.flag)).Concat(NearestGraces(null).Select(g=>g.flag)).Where(id=>id!="0").Distinct().ToArray():NpcSummonSigns.WatchIds(summonSigns).Concat(NearestGraces(null).Select(g=>g.flag)).Where(id=>id!="0").Distinct().ToArray();
  static bool LadderEndEnabled(string id,JsonElement sample)=>id=="0"||sample.TryGetProperty("flags",out var flags)&&flags.TryGetProperty(id,out var state)&&state.ValueKind==JsonValueKind.False;
@@ -185,20 +197,36 @@ sealed class WorldMarkerBridge:IDisposable {
  static double Dist3D(float[] a,float[] b){double dx=a[0]-b[0],dy=a[1]-b[1],dz=a[2]-b[2];return Math.Sqrt(dx*dx+dy*dy+dz*dz);}
  internal static double? ComputeRemainingMeters(string playerMap,float[]? playerPos,OfflineRoute? route,WorldTarget? fallbackTarget){
   var playerWorld=ToWorldPoint(playerMap,playerPos);
-  if(route?.points is {Length:>0} pts&&pts.All(p=>p is {Length:3}&&p.All(float.IsFinite))){
-   var n=pts.Length;var suffix=new double[n];
-   for(int i=n-2;i>=0;i--)suffix[i]=suffix[i+1]+Dist3D(pts[i],pts[i+1]);
+  if(route?.points is {Length:>0} pts){
+   var n=pts.Length;
+   double[]? suffix=null;
+   lock(remSuffixLock){
+    if(ReferenceEquals(remCachedRoute,route))suffix=remCachedSuffix;
+   }
+   if(suffix==null){
+    for(int i=0;i<n;i++){var p=pts[i];if(p is not {Length:3}||!float.IsFinite(p[0])||!float.IsFinite(p[1])||!float.IsFinite(p[2]))return null;}
+    suffix=new double[n];
+    for(int i=n-2;i>=0;i--)suffix[i]=suffix[i+1]+Dist3D(pts[i],pts[i+1]);
+    lock(remSuffixLock){remCachedRoute=route;remCachedSuffix=suffix;}
+   }
    if(playerWorld is var (pw,pp)){
     if(pw!=route.map)return null;
     if(n==1)return Dist3D(pp,pts[0]);
-    double bestDist=double.PositiveInfinity,bestRem=suffix[0];
+    double px=pp[0],py=pp[1],pz=pp[2];
+    double bestDistSq=double.PositiveInfinity,bestRem=suffix[0];
     for(int i=1;i<n;i++){
      var a=pts[i-1];var b=pts[i];
-     double vx=b[0]-a[0],vy=b[1]-a[1],vz=b[2]-a[2],lenSq=vx*vx+vy*vy+vz*vz;
-     double t=lenSq<1e-6?0:Math.Clamp(((pp[0]-a[0])*vx+(pp[1]-a[1])*vy+(pp[2]-a[2])*vz)/lenSq,0.0,1.0);
-     var q=new[]{(float)(a[0]+vx*t),(float)(a[1]+vy*t),(float)(a[2]+vz*t)};
-     var d=Dist3D(pp,q);
-     if(d<bestDist-1e-4){bestDist=d;bestRem=d+Dist3D(q,b)+suffix[i];}
+     double ax=a[0],ay=a[1],az=a[2],bx=b[0],by=b[1],bz=b[2];
+     double vx=bx-ax,vy=by-ay,vz=bz-az,lenSq=vx*vx+vy*vy+vz*vz;
+     double t=lenSq<1e-6?0:Math.Clamp(((px-ax)*vx+(py-ay)*vy+(pz-az)*vz)/lenSq,0.0,1.0);
+     double qx=ax+vx*t,qy=ay+vy*t,qz=az+vz*t;
+     double dx=px-qx,dy=py-qy,dz=pz-qz;
+     double dSq=dx*dx+dy*dy+dz*dz;
+     if(dSq<bestDistSq-1e-6){
+      bestDistSq=dSq;
+      double rdx=qx-bx,rdy=qy-by,rdz=qz-bz;
+      bestRem=Math.Sqrt(dSq)+Math.Sqrt(rdx*rdx+rdy*rdy+rdz*rdz)+suffix[i];
+     }
     }
     return bestRem;
    }
@@ -315,7 +343,7 @@ sealed class WorldMarkerBridge:IDisposable {
   recoveryTitles=(preloadedGuide??FixedGuide.Load()).modules.SelectMany(m=>m.steps).GroupBy(s=>s.id).ToDictionary(g=>g.Key,g=>g.First().title);
   attemptedPid=initialAttemptedPid;
   offline=reuseOffline??new OfflineNavigator();
-  try{library=JsonSerializer.Deserialize<WorldTargetLibrary>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/world-marker-targets.json")));if(library?.schemaVersion!=1)throw new Exception("世界点格式不匹配");foreach(var g in library.targets.GroupBy(t=>t.stepId))targetMapsByStep[g.Key]=g.Select(x=>NormalizeTileMapId(x.map,x.position)).Where(m=>!string.IsNullOrEmpty(m)&&m.Length==12).Distinct(StringComparer.Ordinal).ToArray();}catch(Exception e){LastError=e.Message;}
+  try{library=JsonSerializer.Deserialize<WorldTargetLibrary>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/world-marker-targets.json")));if(library?.schemaVersion!=1)throw new Exception("世界点格式不匹配");foreach(var g in library.targets.GroupBy(t=>t.stepId)){var arr=g.ToArray();targetsByStepId[g.Key]=arr;targetMapsByStep[g.Key]=arr.Select(x=>NormalizeTileMapId(x.map,x.position)).Where(m=>!string.IsNullOrEmpty(m)&&m.Length==12).Distinct(StringComparer.Ordinal).ToArray();}graceTargetSources=library.targets.Where(t=>t.kind=="grace").GroupBy(t=>t.flag).Select(g=>g.First()).ToArray();}catch(Exception e){LastError=e.Message;}
   Reload();runTask=Task.Run(Run);EnsureBackend();if(!UiI18n.InSelfTest&&Settings.pathDots)offline.Prewarm();
  }
  internal int AttemptedPid=>attemptedPid;
@@ -330,7 +358,19 @@ sealed class WorldMarkerBridge:IDisposable {
   var ladderPosition=hasSamplePosition?new[]{lp.GetProperty("x").GetSingle(),lp.GetProperty("y").GetSingle(),lp.GetProperty("z").GetSingle()}:new float[3];
   lock(gate)selectedLadders=OrderLadders(ladderSources.Where(l=>LadderEndEnabled(l.disableTopFlag,sample)&&LadderEndEnabled(l.disableBottomFlag,sample)&&(l.requiredOpenFlag==null||Done(sample,l.requiredOpenFlag))),ladderMap,ladderPosition);
   lock(gate){selectedSprings=SpiritSprings.Select(springSources,sample);unknownSpringFlags=springSources.Where(r=>SpiritSprings.State(r,sample)=="unknown").Select(r=>r.requiredOpenFlag!).ToArray();}
-  var ids=steps.Take(24).Select(s=>s.id).ToHashSet();var counts=library?.targets.GroupBy(p=>p.stepId).ToDictionary(g=>g.Key,g=>g.Count())??new();var targets=library?.targets.Where(p=>ids.Contains(p.stepId)&&TargetPending(stepList.FirstOrDefault(s=>s.id==p.stepId)?.plan,p.flag,counts.GetValueOrDefault(p.stepId),sample)).GroupBy(p=>p.stepId+":"+p.sourceId).Select(g=>g.First()).Take(24).Select(p=>new WorldTarget(p.stepId,p.map,p.position,p.kind)).ToArray()??Array.Empty<WorldTarget>();
+  var targetList=new List<WorldTarget>(4);
+  var seenSrc=new HashSet<string>(StringComparer.Ordinal);
+  foreach(var st in stepList){
+   if(!targetsByStepId.TryGetValue(st.id,out var entries))continue;
+   var cnt=entries.Length;
+   foreach(var p in entries){
+    if(!TargetPending(st.plan,p.flag,cnt,sample))continue;
+    if(!seenSrc.Add(p.stepId+":"+p.sourceId))continue;
+    targetList.Add(new WorldTarget(p.stepId,p.map,p.position,p.kind));
+    if(targetList.Count>=24)break;
+   }
+  }
+  var targets=targetList.ToArray();
   if(targets.Length==1&&RyaManorApproach.Resolve(targets[0].id,sample) is {} rya){targets[0]=RyaManorApproach.Approach(targets[0],rya);encounterHint="可选：与此处菈雅交谈并接受接引；进入大厅后点亮赐福。";}
   if(stepList.Length==1&&RoderikaRoundtableApproach.Resolve(stepList[0].id,sample) is {} rod){targets=new[]{RoderikaRoundtableApproach.Target(rod)};encounterHint=rod.Instruction;}
   if(stepList.Length==1){targets=ResolveLiftMechanismTarget(stepList[0],targets,liftSources,sample,out var liftMechHint);if(liftMechHint.Length>0)encounterHint=liftMechHint;}
@@ -354,11 +394,17 @@ sealed class WorldMarkerBridge:IDisposable {
   targets=EntranceOperations.Resolve(targets,sample,entranceOperations,out entranceHint);
   lock(gate)openEntranceFlags=entranceOperations.Where(o=>o.openFlag!=null).Select(o=>o.openFlag!).Concat(passageFlags).Concat(liftSources.Where(l=>!string.IsNullOrWhiteSpace(l.unlockFlag)&&l.unlockFlag!="0").Select(l=>l.unlockFlag!)).Select(f=>Done(sample,f)?f:sample.TryGetProperty("flags",out var sf)&&sf.TryGetProperty(f,out var sv)&&sv.ValueKind==JsonValueKind.False?"!"+f:null).Where(f=>f!=null).Select(f=>f!).Distinct().ToArray();
   routingToEntrance=false;if(targets.Length==0||!LinkedLiftRoutes.Supports(targets[0],activeMap))targets=ResolveEntrance(targets,activeMap,entrances,out routingToEntrance,ladderPosition);if(sample.TryGetProperty("position",out var location))targets=GuideAccessStages.Resolve(targets,activeMap,new[]{location.GetProperty("x").GetSingle(),location.GetProperty("y").GetSingle(),location.GetProperty("z").GetSingle()},accessStages);targets=targets.Select(t=>t with{bounds=t.kind=="visit_entry"?null:t.kind=="side_stair_approach"?corridors.FirstOrDefault(r=>r.stepIds.Contains("native.grace.71004")&&r.bounds.map==t.map)?.bounds:corridors.FirstOrDefault(r=>r.stepIds.Contains(t.id)&&r.bounds.map==t.map)?.bounds}).ToArray();targets=targets.Select(t=>t with{policy=visitPolicies.GetValueOrDefault(t.id)}).ToArray();if(targets.FirstOrDefault()?.policy?.mode=="instructions_only"){visitNavigationWarning="本段访问路线待核对：保留收集目标与入口说明，暂不绘制猜测通路。";targets=Array.Empty<WorldTarget>();}transitionKind=targets.FirstOrDefault()?.kind??"";
-  var authoredRecovery=library?.targets.Where(t=>t.kind=="grace"&&Done(sample,t.flag)).GroupBy(t=>t.flag).Select(g=>g.First()).Select(t=>new RecoveryGrace(t.flag,recoveryTitles.GetValueOrDefault(t.stepId,t.stepId),t.map,t.position))??Enumerable.Empty<RecoveryGrace>();
+  var authoredRecovery=graceTargetSources.Where(t=>Done(sample,t.flag)).Select(t=>new RecoveryGrace(t.flag,recoveryTitles.GetValueOrDefault(t.stepId,t.stepId),t.map,t.position));
   offline.SetRecoveryGraces(nativeRecovery.Candidates(targets.FirstOrDefault()).Where(g=>Done(sample,g.flag)).Concat(authoredRecovery).DistinctBy(g=>g.flag).ToArray());
-  var videoFlags=sample.TryGetProperty("flags",out var vf)&&vf.ValueKind==JsonValueKind.Object?vf.EnumerateObject().ToDictionary(x=>x.Name,x=>x.Value.ValueKind==JsonValueKind.True?(bool?)true:x.Value.ValueKind==JsonValueKind.False?(bool?)false:null):new Dictionary<string,bool?>();
+  var vfNow=Environment.TickCount64;
+  var vfKey=(targets.FirstOrDefault()?.id??"")+"|"+activeMap;
+  Dictionary<string,bool?>? videoFlags=null;
+  if(vfKey!=lastVideoFlagsKey||vfNow-lastVideoFlagsMs>=500){
+   lastVideoFlagsKey=vfKey;lastVideoFlagsMs=vfNow;
+   videoFlags=sample.TryGetProperty("flags",out var vf)&&vf.ValueKind==JsonValueKind.Object?vf.EnumerateObject().ToDictionary(x=>x.Name,x=>x.Value.ValueKind==JsonValueKind.True?(bool?)true:x.Value.ValueKind==JsonValueKind.False?(bool?)false:null):new Dictionary<string,bool?>();
+  }
   var prefetchCandidates=ExtractPrefetchMaps(activeMap,upcomingSteps,targetMapsByStep);
-  lock(gate){videoRouteFlags=videoFlags;mechanisms.Update(activeMap,sample,selectedLifts,selectedLadders);selected=targets;upcomingPrefetchMaps=prefetchCandidates;currentMap=activeMap;currentPosition=hasSamplePosition?(float[])ladderPosition.Clone():null;updated=Stopwatch.GetTimestamp();}
+  lock(gate){if(videoFlags!=null)videoRouteFlags=videoFlags;mechanisms.Update(activeMap,sample,selectedLifts,selectedLadders);selected=targets;upcomingPrefetchMaps=prefetchCandidates;currentMap=activeMap;currentPosition=hasSamplePosition?(float[])ladderPosition.Clone():null;updated=Stopwatch.GetTimestamp();}
  }
  internal static bool PreferLayerEntrance(WorldTarget target,string map,DungeonEntrance[] entries)=>entries.Any(e=>e.entryEnabled&&e.interiorMap==target.map&&e.targetMinY is float min&&target.position[1]>=min&&map.StartsWith(e.map[..4],StringComparison.Ordinal));
  internal static WorldTarget[] ResolveEntrance(WorldTarget[] targets,string map,DungeonEntrance[] entrances,out bool entrance,float[]? position=null){
@@ -374,7 +420,7 @@ sealed class WorldMarkerBridge:IDisposable {
   if(entry==null)return targets;
   // The planner joins both walking legs for a native map conversion. Keep the real goal
   // when there is one applicable mouth or an explicit goal-bound entrance.
-  if(position is {Length:3} && entry.interiorPosition is {Length:3} && entry.transformRow.HasValue && entry.targetMinY==null){
+  if(position is {Length:3} && entry.interiorPosition is {Length:3} && (entry.transformRow.HasValue || entry.sharedFrame) && entry.targetMinY==null){
    bool uniqueMouth=entry.goalIds?.Contains(targets[0].id)==true || entrances.Count(e=>e.entryEnabled && e.interiorMap==entry.interiorMap && map.StartsWith(e.map[..4],StringComparison.Ordinal))==1;
    if(uniqueMouth)return targets;
   }
@@ -389,7 +435,13 @@ sealed class WorldMarkerBridge:IDisposable {
  }
  public void SetAnnotations(NearbyResult nearby,JsonElement sample){
   lock(gate){selectedAnnotations=nearby.annotations;annotationsUpdated=Stopwatch.GetTimestamp();currentMap=sample.GetProperty("map").GetString()??"";combatHidden=combatGate.Hidden(sample,Environment.TickCount64);gameMenuOpen=!sample.TryGetProperty("ui",out var ui)||!ui.TryGetProperty("known",out var known)||known.ValueKind!=JsonValueKind.True||ui.GetProperty("menuOpen").GetBoolean()||MenuVisibility.HudSuppressed(sample);}
-  try{File.WriteAllText(Path.Combine(Hud.Root,"nearby-collectibles-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,map=currentMap,nearby.candidates,nearby.groundState,nearby.annotations,nearby.watchIds}));}catch(IOException){}
+  var nbNow=Environment.TickCount64;
+  var nbKey=$"{currentMap}|{nearby.candidates}|{nearby.groundState}|{nearby.annotations.Length}|{nearby.watchIds.Length}";
+  if(nbKey!=lastNearbyWriteKey||nbNow-lastNearbyWriteMs>=500){
+   lastNearbyWriteKey=nbKey;lastNearbyWriteMs=nbNow;
+   var payload=JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,map=currentMap,nearby.candidates,nearby.groundState,nearby.annotations,nearby.watchIds});
+   HudUiPerf.WriteTextAtomicAsync(Path.Combine(Hud.Root,"nearby-collectibles-status.json"),payload);
+  }
  }
  bool externalHidden;
  public void SetExternalHidden(bool hidden){lock(gate)externalHidden=hidden;}
@@ -479,6 +531,10 @@ sealed class WorldMarkerBridge:IDisposable {
    if(ResolveEntrance(target,exterior,new[]{entry},out via,pos)[0].kind!="entrance"||!via)throw new Exception("Unverified or layered mouth skipped its staged approach");
   }
   if(ResolveEntrance(target,exterior,new[]{generic,generic with{position=new[]{2f,3f,4f}}},out via,pos)[0].kind!="entrance"||!via)throw new Exception("Ambiguous generic entrances skipped mouth selection");
+  // R227 Ticket ext-20261210-114041-92ed4c67: shared-frame dungeon-to-dungeon goal-bound entrance (Ashen Capital manhole m11_05 -> m35_00) keeps far-side target so ERNav emits the first drop into the well.
+  var wellTarget=new[]{new WorldTarget("native.pickup.35007030","m35_00_00_00",new[]{-155.68f,-84.424f,-202.077f},"item")};
+  var wellEntry=new DungeonEntrance("m35_00_00_00","m11_05_00_00",new[]{-157.85f,-45.49f,-201.18f},"fixture",new[]{-155.68f,-72.34f,-203.28f},exitEnabled:false,entryEnabled:true,goalIds:new[]{"native.pickup.35007030"},sharedFrame:true);
+  if(ResolveEntrance(wellTarget,"m11_05_00_00",new[]{wellEntry},out via,new[]{-159.59f,-45.36f,-202.11f})[0]!=wellTarget[0]||via)throw new Exception("Shared-frame manhole entrance truncated well drop at rim");
  }
  static void SeparateEntranceTests(){
   ContinuousEntranceTests();

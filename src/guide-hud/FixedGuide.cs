@@ -31,12 +31,29 @@ sealed partial class FixedGuide {
  readonly VisitPlans visits;
  public string VisitSummary=>visits.Summary(Module.id);
  public string VisitDescription=>visits.Description(Module.id)+(VisitBacklog.Length>0?"\n已确认需要回访：\n"+string.Join("\n",VisitBacklog):"");
- public string[] VisitBacklog=>Profile.modules.TakeWhile(id=>id!=Module.id).Where(id=>visits.For(id)!=null).Select(id=>Library.modules.Single(m=>m.id==id)).Select(m=>new{m.title,n=m.steps.Count(s=>PublishedDefinition(s)&&stable.ContainsKey(s.id)&&!IsDone(s)&&!IsUnavailable(s))}).Where(x=>x.n>0).Select(x=>x.title+"："+x.n+"项未完成").ToArray();
+ public string[] VisitBacklog=>Profile.modules.TakeWhile(id=>id!=Module.id).Where(id=>visits.For(id)!=null).Select(id=>modulesById[id]).Select(m=>new{m.title,n=m.steps.Count(s=>stable.ContainsKey(s.id)&&PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s))}).Where(x=>x.n>0).Select(x=>x.title+"："+x.n+"项未完成").ToArray();
  public VisitAnchor? ReturnAnchor=>visits.For(Module.id)?.exit.anchor;
  public bool HasVisitPlan=>visits.For(Module.id)!=null;
  public GuideLibrary Library{get;}
- public GuideProfile Profile=>Library.guides.Single(x=>x.id==progress.guideId);
- public GuideModule Module=>Library.modules.Single(x=>x.id==progress.moduleId);
+ readonly Dictionary<string,GuideProfile> guidesById=new(StringComparer.Ordinal);
+ readonly Dictionary<string,GuideModule> modulesById=new(StringComparer.Ordinal);
+ readonly Dictionary<string,GuideStep> stepsById=new(StringComparer.Ordinal);
+ readonly Dictionary<string,GuideModule> stepOwnerById=new(StringComparer.Ordinal);
+ readonly Dictionary<string,HashSet<string>> profileModuleSets=new(StringComparer.Ordinal);
+ readonly Dictionary<string,Dictionary<string,int>> profileModuleIndices=new(StringComparer.Ordinal);
+ readonly Dictionary<string,GuideStep[]> trackedStepsByGuide=new(StringComparer.Ordinal);
+ readonly Dictionary<string,Dictionary<string,int>> completedPoolOrderByGuide=new(StringComparer.Ordinal);
+ readonly Dictionary<string,GuideChoice> choicesById=new(StringComparer.Ordinal);
+ readonly string[] allChoiceFlags;
+ readonly GuideStep[] phasedSteps;
+ readonly GuideStep[] doorSteps;
+ internal IReadOnlyDictionary<string,GuideStep> StepsById=>stepsById;
+ internal IReadOnlySet<string> ProfileModuleSet=>profileModuleSets[progress.guideId];
+ internal bool IsManuallySkipped(string stepId)=>progress.manualSkips is {Count:>0} skips&&skips.Contains(stepId);
+ int ProfileModuleIndex(string moduleId)=>profileModuleIndices[progress.guideId].TryGetValue(moduleId,out var idx)?idx:-1;
+ bool ProfileContainsModule(string moduleId)=>profileModuleSets[progress.guideId].Contains(moduleId);
+ public GuideProfile Profile=>guidesById[progress.guideId];
+ public GuideModule Module=>modulesById[progress.moduleId];
  readonly string? file;FixedProgress progress;bool initialized;readonly Dictionary<int,FixedProgress> slotProgress=new();
  public int? CurrentSlot=>progress.slot;
  public int? ClearCount=>progress.clearCount;
@@ -52,7 +69,49 @@ sealed partial class FixedGuide {
  public static bool IsRemoteWorld(JsonElement sample)=>sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("session",out var ses)&&ses.ValueKind==JsonValueKind.Object&&ses.TryGetProperty("remote",out var rem)&&rem.ValueKind==JsonValueKind.True;
  public void ResetDetectedSession(){observedGeometry.Clear();sessionConfirmedCompleted.Clear();lastDispatchedStep=null;Reset();}
  public List<GuideStep> NewlyCompleted{get;}=new();
- public FixedGuide(GuideLibrary library,string? file=null,VisitPlans? visitPlans=null,CollectionCatalog? collectionCatalogOverride=null,string[]? defaultDisabledCategories=null){Library=library;this.file=file;Validate(library);visits=visitPlans??VisitPlans.Load(library);visits.Validate(library);var dependencyStack=new Stack<string>(visits.DeclaredPrerequisiteGoals);while(dependencyStack.TryPop(out var dependencyId)){if(!executionGoals.Add(dependencyId))continue;var dependency=Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==dependencyId);foreach(var child in dependency.requires.Concat(visits.PrerequisiteIds(dependencyId)))dependencyStack.Push(child);}var profile=library.guides.Single(x=>x.id==library.defaultGuideId);progress=new(profile.id,profile.modules[0],null,null);
+ public FixedGuide(GuideLibrary library,string? file=null,VisitPlans? visitPlans=null,CollectionCatalog? collectionCatalogOverride=null,string[]? defaultDisabledCategories=null){
+  Library=library;this.file=file;Validate(library);
+  foreach(var g in library.guides)guidesById[g.id]=g;
+  var phasedList=new List<GuideStep>();
+  var doorList=new List<GuideStep>();
+  foreach(var m in library.modules){
+   modulesById[m.id]=m;
+   var isDoors=m.id=="navigation.doors";
+   foreach(var s in m.steps){
+    stepsById[s.id]=s;
+    stepOwnerById[s.id]=m;
+    if(isDoors)doorList.Add(s);
+    if(s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0}||s.revisitWhenFlags is {Length:>0})phasedList.Add(s);
+   }
+  }
+  phasedSteps=phasedList.ToArray();
+  doorSteps=doorList.ToArray();
+  foreach(var ch in library.choices??new())choicesById[ch.id]=ch;
+  allChoiceFlags=(library.choices??new()).SelectMany(c=>c.options).SelectMany(OptionFlags).Distinct(StringComparer.Ordinal).ToArray();
+  visits=visitPlans??VisitPlans.Load(library);visits.Validate(library);
+  var dependencyStack=new Stack<string>(visits.DeclaredPrerequisiteGoals);
+  while(dependencyStack.TryPop(out var dependencyId)){if(!executionGoals.Add(dependencyId))continue;var dependency=stepsById[dependencyId];foreach(var child in dependency.requires.Concat(visits.PrerequisiteIds(dependencyId)))dependencyStack.Push(child);}
+  foreach(var g in library.guides){
+   var modSet=new HashSet<string>(g.modules,StringComparer.Ordinal);
+   profileModuleSets[g.id]=modSet;
+   var idxMap=new Dictionary<string,int>(g.modules.Length,StringComparer.Ordinal);
+   for(var i=0;i<g.modules.Length;i++)idxMap[g.modules[i]]=i;
+   profileModuleIndices[g.id]=idxMap;
+   var tracked=new List<GuideStep>();
+   var seenTracked=new HashSet<string>(StringComparer.Ordinal);
+   foreach(var m in library.modules){if(!modSet.Contains(m.id))continue;foreach(var s in m.steps)if(s.trackAcrossChapters&&seenTracked.Add(s.id))tracked.Add(s);}
+   foreach(var s in doorSteps)if(seenTracked.Add(s.id))tracked.Add(s);
+   trackedStepsByGuide[g.id]=tracked.ToArray();
+   var poolOrder=new Dictionary<string,int>(StringComparer.Ordinal);
+   var ord=0;
+   void AddPoolStep(GuideStep st){if(!poolOrder.ContainsKey(st.id))poolOrder[st.id]=ord++;}
+   var seenPoolMod=new HashSet<string>(StringComparer.Ordinal);
+   foreach(var mid in g.modules)if(seenPoolMod.Add(mid)&&modulesById.TryGetValue(mid,out var pm))foreach(var st in pm.steps)AddPoolStep(st);
+   if(seenPoolMod.Add("navigation.doors"))foreach(var st in doorSteps)AddPoolStep(st);
+   foreach(var m in library.modules)foreach(var st in m.steps)if(st.phaseFlags is {Length:>0}||st.phaseAnyFlags is {Length:>0}||st.revisitWhenFlags is {Length:>0}||executionGoals.Contains(st.id))AddPoolStep(st);
+   completedPoolOrderByGuide[g.id]=poolOrder;
+  }
+  var profile=guidesById[library.defaultGuideId];progress=new(profile.id,profile.modules[0],null,null);
   if(file!=null)try{var saved=JsonSerializer.Deserialize<FixedProgress>(File.ReadAllText(file));if(saved!=null){var relocated=Relocate(saved);if(library.guides.Any(x=>x.id==relocated.guideId&&x.modules.Contains(relocated.moduleId)))progress=relocated;}}catch{}
   if(file!=null)try{var savedSlots=JsonSerializer.Deserialize<Dictionary<int,FixedProgress>>(File.ReadAllText(file+".slots.json"));if(savedSlots!=null)foreach(var pair in savedSlots)if(pair.Key is >=0 and <=9&&pair.Value.slot==pair.Key){var relocated=Relocate(pair.Value);if(library.guides.Any(g=>g.id==relocated.guideId&&g.modules.Contains(relocated.moduleId)))slotProgress[pair.Key]=relocated;}}catch{}
   if(progress.slot is int migrated){if(slotProgress.TryGetValue(migrated,out var own))progress=own;else slotProgress[migrated]=progress;}progress=Relocate(progress);foreach(var k in slotProgress.Keys.ToList())slotProgress[k]=Relocate(slotProgress[k]);
@@ -188,8 +247,8 @@ sealed partial class FixedGuide {
  }
  string? NextModuleOf(VisitPlan plan){
   if(!Profile.followProfileOrder)return plan.nextModule;
-  var i=Array.IndexOf(Profile.modules,Module.id);if(i<0)return null;
-  for(var j=i+1;j<Profile.modules.Length;j++){var m=Library.modules.Single(x=>x.id==Profile.modules[j]);if(m.steps.Count==0&&m.catchUpBefore is not {Length:>0})continue;return m.id;}
+  var i=ProfileModuleIndex(Module.id);if(i<0)return null;
+  for(var j=i+1;j<Profile.modules.Length;j++){var m=modulesById[Profile.modules[j]];if(m.steps.Count==0&&m.catchUpBefore is not {Length:>0})continue;return m.id;}
   return null;
  }
  // 2026-10-15 Yura regression: a pin set while an earlier ordered step was guarded off
@@ -198,11 +257,36 @@ sealed partial class FixedGuide {
  bool OrderedEarlierPending(GuideStep pinned)=>(Module.orderedCollection||visits.For(Module.id) is {ordered:true})&&Module.steps.Any(s=>s.id==pinned.id)&&Module.steps.TakeWhile(s=>s.id!=pinned.id).Any(s=>PublishedDefinition(s)&&!IsDone(s)&&(!IsUnavailable(s)||GuardUnlockable(s)&&visits.PrerequisiteIds(s.id).Length>0)&&(PrerequisitesMet(s)||visits.PrerequisiteIds(s.id).Length>0)&&GuardsKnown(s)&&stable.ContainsKey(s.id));
  static bool PublishedDefinition(GuideStep s)=>s.status=="ready"&&s.locationVerified&&s.detectorReady&&s.plan!=null;
  IEnumerable<GuideModule> WindowModules(){
-  if(visits.For(Module.id) is VisitPlan plan){yield return Module;var nextId=NextModuleOf(plan);if(plan.dispatchReady&&!Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))&&nextId!=null&&Profile.modules.Contains(nextId))yield return Library.modules.Single(m=>m.id==nextId);yield break;}
-  var start=Array.IndexOf(Profile.modules,Module.id);var pendingModules=0;for(var i=start;i<Profile.modules.Length;i++){var m=Library.modules.Single(x=>x.id==Profile.modules[i]);if(m.steps.Count==0){if(i==start)yield return m;continue;}if(i>start&&pendingModules>0&&(m.isolatedVisit||Module.isolatedVisit))yield break;if(i>start&&!m.steps.Any(PublishedDefinition))yield break;var pending=m.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s));if(i==start||pending)yield return m;if(!m.steps.Any(PublishedDefinition))yield break;if(pending)pendingModules++;if(m.isolatedVisit&&pending)yield break;if(pendingModules>=3)yield break;}}
- IEnumerable<GuideStep> Relevant(){var all=Library.modules.SelectMany(m=>m.steps).ToDictionary(s=>s.id);var found=new HashSet<string>();var tracked=Library.modules.Where(m=>Profile.modules.Contains(m.id)).SelectMany(m=>m.steps).Where(s=>s.trackAcrossChapters).Concat(Library.modules.Where(m=>m.id=="navigation.doors").SelectMany(m=>m.steps));var history=HasVisitPlan?Profile.modules.TakeWhile(id=>id!=Module.id).Where(id=>visits.For(id)!=null).SelectMany(id=>Library.modules.Single(m=>m.id==id).steps):Enumerable.Empty<GuideStep>();var phased=Library.modules.SelectMany(m=>m.steps).Where(s=>s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0}||s.revisitWhenFlags is {Length:>0});var catchUps=(Module.catchUpBefore??Array.Empty<string>()).Where(Profile.modules.Contains).SelectMany(id=>Library.modules.Single(m=>m.id==id).steps);var pending=new Stack<GuideStep>(EligibleCollectionCatchUps().SelectMany(c=>c.stepIds).Distinct().Select(id=>all[id]).Concat(phased).Concat(WindowModules().SelectMany(m=>m.steps).Concat(tracked).Concat(history).Concat(catchUps).Concat((Module.collectionInsertions??new()).SelectMany(r=>r.stepIds).Distinct().Select(id=>all[id]))));while(pending.Count>0){var s=pending.Pop();if(!found.Add(s.id))continue;yield return s;foreach(var id in s.requires.Concat(visits.PrerequisiteIds(s.id)).Concat(s.storyRequires??Array.Empty<string>()).Concat(s.irreversibleCheckpoint?.affectedSteps??Array.Empty<string>()))pending.Push(all[id]);}}
- public string[] PendingReviewTitles=>(progress.pendingReviews??new()).Distinct().Where(id=>Profile.modules.Contains(id)).Select(id=>Library.modules.Single(m=>m.id==id).title).ToArray();
- public string ReturnHint=>progress.returnToModule!=null&&Profile.modules.Contains(progress.returnToModule)?"完成当前回访后，恢复："+Library.modules.Single(m=>m.id==progress.returnToModule).title:"";
+  if(visits.For(Module.id) is VisitPlan plan){yield return Module;var nextId=NextModuleOf(plan);if(plan.dispatchReady&&!Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))&&nextId!=null&&ProfileContainsModule(nextId))yield return modulesById[nextId];yield break;}
+  var start=ProfileModuleIndex(Module.id);var pendingModules=0;for(var i=start;i<Profile.modules.Length;i++){var m=modulesById[Profile.modules[i]];if(m.steps.Count==0){if(i==start)yield return m;continue;}if(i>start&&pendingModules>0&&(m.isolatedVisit||Module.isolatedVisit))yield break;if(i>start&&!m.steps.Any(PublishedDefinition))yield break;var pending=m.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s));if(i==start||pending)yield return m;if(!m.steps.Any(PublishedDefinition))yield break;if(pending)pendingModules++;if(m.isolatedVisit&&pending)yield break;if(pendingModules>=3)yield break;}}
+ IEnumerable<GuideStep> Relevant(){
+  var found=new HashSet<string>(StringComparer.Ordinal);
+  var pending=new Stack<GuideStep>();
+  var modSet=profileModuleSets[progress.guideId];
+  foreach(var c in EligibleCollectionCatchUps())foreach(var id in c.stepIds)pending.Push(stepsById[id]);
+  foreach(var s in phasedSteps)pending.Push(s);
+  foreach(var m in WindowModules())foreach(var s in m.steps)pending.Push(s);
+  foreach(var s in trackedStepsByGuide[progress.guideId])pending.Push(s);
+  if(HasVisitPlan){
+   foreach(var id in Profile.modules){
+    if(id==Module.id)break;
+    if(visits.For(id)!=null)foreach(var s in modulesById[id].steps)pending.Push(s);
+   }
+  }
+  if(Module.catchUpBefore is {Length:>0} cb)foreach(var id in cb)if(modSet.Contains(id))foreach(var s in modulesById[id].steps)pending.Push(s);
+  if(Module.collectionInsertions is {Count:>0} ins)foreach(var r in ins)foreach(var id in r.stepIds)pending.Push(stepsById[id]);
+  while(pending.Count>0){
+   var s=pending.Pop();
+   if(!found.Add(s.id))continue;
+   yield return s;
+   foreach(var id in s.requires)pending.Push(stepsById[id]);
+   foreach(var id in visits.PrerequisiteIds(s.id))pending.Push(stepsById[id]);
+   if(s.storyRequires is {Length:>0} sr)foreach(var id in sr)pending.Push(stepsById[id]);
+   if(s.irreversibleCheckpoint?.affectedSteps is {Length:>0} af)foreach(var id in af)pending.Push(stepsById[id]);
+  }
+ }
+ public string[] PendingReviewTitles=>progress.pendingReviews is not {Count:>0}?Array.Empty<string>():progress.pendingReviews.Distinct().Where(ProfileContainsModule).Select(id=>modulesById[id].title).ToArray();
+ public string ReturnHint=>progress.returnToModule!=null&&ProfileContainsModule(progress.returnToModule)?"完成当前回访后，恢复："+modulesById[progress.returnToModule].title:"";
  public void ScheduleReturn(string afterStep,string moduleId,string? returnStep=null){if(!Profile.modules.Contains(moduleId)||!Module.steps.Any(s=>s.id==afterStep))throw new Exception("回访计划引用无效");progress=progress with{returnAfterStep=afterStep,returnToModule=moduleId,returnToStep=returnStep};Save();}
  public bool BloodstainViewed=>stable.GetValueOrDefault("story:rogier-bloodstain");
  public static IEnumerable<string> GuardFlags(GuideStep s)=>(s.unavailableIf??Array.Empty<string>()).Concat(s.unavailableUnless??Array.Empty<string>()).Concat(s.phaseFlags??Array.Empty<string>()).Concat(s.phaseAnyFlags??Array.Empty<string>()).Concat(s.revisitWhenFlags??Array.Empty<string>()).Concat((s.unavailableWhenAll??Array.Empty<string>()).Select(x=>x.TrimStart('!')));
@@ -210,11 +294,16 @@ sealed partial class FixedGuide {
  bool ConjunctionUnavailable(GuideStep s)=>s.unavailableWhenAll is {Length:>0}&&s.unavailableWhenAll.All(condition=>stable.TryGetValue("guard:"+condition.TrimStart('!'),out var value)&&value==!condition.StartsWith('!'));
  public bool IsNgPlusExcluded(GuideStep s)=>s.maxClearCount is int maxCc&&progress.clearCount is int curCc&&curCc>maxCc;
  public int CurrentModuleNgPlusSkippedCount=>Module.steps.Count(s=>PublishedDefinition(s)&&!IsDone(s)&&IsNgPlusExcluded(s));
- bool OwnGuardUnavailable(GuideStep s)=>(s.buildWeaponBaseId!=null&&stable.TryGetValue("build:"+s.id,out var equipped)&&!equipped)||(s.unavailableUnless??Array.Empty<string>()).Any(id=>stable.TryGetValue("guard:"+id,out var available)&&!available)||(s.unavailableIf??Array.Empty<string>()).Any(id=>stable.GetValueOrDefault("guard:"+id))||ConjunctionUnavailable(s)||ChoiceExcluded(s)||IsCategoryFiltered(s)||IsNgPlusExcluded(s);
+ bool OwnGuardUnavailable(GuideStep s){
+  if(s.buildWeaponBaseId!=null&&stable.TryGetValue("build:"+s.id,out var equipped)&&!equipped)return true;
+  if(s.unavailableUnless is {Length:>0} uu){for(var i=0;i<uu.Length;i++)if(stable.TryGetValue("guard:"+uu[i],out var available)&&!available)return true;}
+  if(s.unavailableIf is {Length:>0} ui){for(var i=0;i<ui.Length;i++)if(stable.GetValueOrDefault("guard:"+ui[i]))return true;}
+  return ConjunctionUnavailable(s)||ChoiceExcluded(s)||IsCategoryFiltered(s)||IsNgPlusExcluded(s);
+ }
  // ---- story branch choices (StepChoice / GuideChoice) ----
- GuideChoice? ChoiceGroup(string id)=>Library.choices?.FirstOrDefault(c=>c.id==id);
- static IEnumerable<string> OptionFlags(ChoiceOption o)=>(o.decidedByAnyFlags is {Length:>0}?o.decidedByAnyFlags:new[]{o.decidedByFlag}).Where(f=>!string.IsNullOrWhiteSpace(f)).Distinct();
- IEnumerable<string> ChoiceFlags()=>(Library.choices??new()).SelectMany(c=>c.options).SelectMany(OptionFlags).Distinct();
+ GuideChoice? ChoiceGroup(string id)=>choicesById.GetValueOrDefault(id);
+ internal static IEnumerable<string> OptionFlags(ChoiceOption o)=>(o.decidedByAnyFlags is {Length:>0}?o.decidedByAnyFlags:new[]{o.decidedByFlag}).Where(f=>!string.IsNullOrWhiteSpace(f)).Distinct();
+ IEnumerable<string> ChoiceFlags()=>allChoiceFlags;
  public bool IsChoiceInteractive(GuideChoice g)=>g.minClearCount is not int minCc||(progress.clearCount??0)>=minCc;
  public bool IsChoiceInteractive(string group)=>ChoiceGroup(group) is {} g&&IsChoiceInteractive(g);
  public bool ChoiceFlagsKnown(string group)=>ChoiceGroup(group)?.options.All(o=>OptionFlags(o).All(f=>stable.ContainsKey("guard:"+f)))??true;
@@ -239,7 +328,12 @@ sealed partial class FixedGuide {
   if(progress.slot!=expectedSlot||!(progress.choices?.ContainsKey(group)??false)||!ChoiceFlagsKnown(group)||ChoiceDecidedByFlag(group)!=null)return false;
   var kept=new Dictionary<string,string>(progress.choices!);kept.Remove(group);progress=progress with{choices=kept,preferredStep=null};Save();return true;
  }
- public bool IsUnavailable(GuideStep s)=>!IsDone(s)&&(OwnGuardUnavailable(s)||s.requires.Any(id=>{var r=Library.modules.SelectMany(m=>m.steps).Single(p=>p.id==id);return IsUnavailable(r)&&!GuardUnlockable(r);}));
+ public bool IsUnavailable(GuideStep s){
+  if(IsDone(s))return false;
+  if(OwnGuardUnavailable(s))return true;
+  for(var i=0;i<s.requires.Length;i++){var r=stepsById[s.requires[i]];if(IsUnavailable(r)&&!GuardUnlockable(r))return true;}
+  return false;
+ }
  // A declared guard-unlock path remains recoverable after its prerequisites are detected: the native transition may still await a
  // refresh. This only preserves the parent's resolver path; the guarded goal itself stays unavailable. Resolve checks unknown flags,
  // phase, actual completion, equipment and irreversible protection before dispatch, and never turns a manual skip into completion.
@@ -247,10 +341,16 @@ sealed partial class FixedGuide {
   if(IsDetected(s)||s.guardUnlocks is not {Length:>0}||s.buildWeaponBaseId!=null&&stable.TryGetValue("build:"+s.id,out var equipped)&&!equipped||(s.unavailableIf??Array.Empty<string>()).Any(id=>stable.GetValueOrDefault("guard:"+id))||ConjunctionUnavailable(s))return false;
   var closed=(s.unavailableUnless??Array.Empty<string>()).Where(id=>stable.TryGetValue("guard:"+id,out var available)&&!available).ToArray();
   return closed.Length>0&&closed.All(id=>s.guardUnlocks.Any(u=>u.flag==id))
-   &&s.requires.All(id=>{var r=Library.modules.SelectMany(m=>m.steps).Single(p=>p.id==id);return !IsUnavailable(r)||GuardUnlockable(r);});
+   &&s.requires.All(id=>{var r=stepsById[id];return !IsUnavailable(r)||GuardUnlockable(r);});
  }
- bool AwaitingGuardRefresh(GuideStep s)=>GuardUnlockable(s)&&GuardsKnown(s)&&PhaseKnown(s)&&PhaseActive(s)&&s.guardUnlocks!.SelectMany(u=>u.bySteps).All(id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(p=>p.id==id)));
- bool GuardsKnown(GuideStep s)=>(s.buildWeaponBaseId==null||stable.ContainsKey("build:"+s.id))&&(s.unavailableUnless??Array.Empty<string>()).Concat(s.unavailableIf??Array.Empty<string>()).Concat((s.unavailableWhenAll??Array.Empty<string>()).Select(x=>x.TrimStart('!'))).All(id=>stable.ContainsKey("guard:"+id));
+ bool AwaitingGuardRefresh(GuideStep s)=>GuardUnlockable(s)&&GuardsKnown(s)&&PhaseKnown(s)&&PhaseActive(s)&&s.guardUnlocks!.SelectMany(u=>u.bySteps).All(id=>IsDetected(stepsById[id]));
+ bool GuardsKnown(GuideStep s){
+  if(s.buildWeaponBaseId!=null&&!stable.ContainsKey("build:"+s.id))return false;
+  if(s.unavailableUnless is {Length:>0} uu){for(var i=0;i<uu.Length;i++)if(!stable.ContainsKey("guard:"+uu[i]))return false;}
+  if(s.unavailableIf is {Length:>0} ui){for(var i=0;i<ui.Length;i++)if(!stable.ContainsKey("guard:"+ui[i]))return false;}
+  if(s.unavailableWhenAll is {Length:>0} uw){for(var i=0;i<uw.Length;i++)if(!stable.ContainsKey("guard:"+uw[i].TrimStart('!')))return false;}
+  return true;
+ }
  public GuideStep[] Unavailable=>Module.steps.Where(s=>IsUnavailable(s)&&!IsCategoryFiltered(s)&&!IsNgPlusExcluded(s)).ToArray();
  public static string[] Flags(GoalPlan? p)=>p?.mode==ShopStock.Mode?ShopStock.Flags(p.target):p?.mode=="region_arrival"?ArrivalRegions.Flags(p.target):p?.mode is "geometry_true" or "all_geometry_true"?p.target.Split(',').Select(id=>"geo|"+id).ToArray():p?.mode is "flag_true" or "flag_false" or "all_flags_true" or "any_flags_true"?p.target.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries):Array.Empty<string>();
  public void Reset(){samples.Clear();stable.Clear();lastSample=default;readSince=default;readModule=null;sectionSeen.Clear();}
@@ -272,7 +372,7 @@ sealed partial class FixedGuide {
   if(progress.releasedRevisits?.Contains(s.id)??false){revisitHold[s.id]="";return true;}
   if(s.immediateOnSameMap&&!string.IsNullOrEmpty(currentMap)){
    var stepMap=StepPrimaryMap(s);
-   var ownerMapMatch=string.IsNullOrEmpty(stepMap)&&(Library.modules.FirstOrDefault(x=>x.steps.Any(p=>p.id==s.id))?.maps.Contains(currentMap)??false);
+   var ownerMapMatch=string.IsNullOrEmpty(stepMap)&&(stepOwnerById.TryGetValue(s.id,out var ownerM)&&ownerM.maps.Contains(currentMap));
    if((!string.IsNullOrEmpty(stepMap)&&stepMap==currentMap)||ownerMapMatch){revisitHold[s.id]="";return true;}
   }
   // Ticket 20261126-175414-f8929393 & 20261130-125157-e38a7a57: follow-up steps in a multi-step revisit chain
@@ -282,41 +382,54 @@ sealed partial class FixedGuide {
    var inh=s.requires.Select(r=>revisitHold.GetValueOrDefault(r)).FirstOrDefault(m=>m!=null);
    if(inh==null&&s.requires.Any(r=>progress.releasedRevisits?.Contains(r)??false))inh="";
    if(inh==null){
-    var owner=Library.modules.FirstOrDefault(x=>x.steps.Any(p=>p.id==s.id));
-    if(owner!=null&&s.requires.Any(r=>owner.steps.Any(p=>p.id==r&&(p.phaseFlags is {Length:>0}||p.phaseAnyFlags is {Length:>0}||p.revisitWhenFlags is {Length:>0})&&IsDetected(p))))inh="";
+    if(stepOwnerById.TryGetValue(s.id,out var owner)&&s.requires.Any(r=>owner.steps.Any(p=>p.id==r&&(p.phaseFlags is {Length:>0}||p.phaseAnyFlags is {Length:>0}||p.revisitWhenFlags is {Length:>0})&&IsDetected(p))))inh="";
    }
    revisitHold[s.id]=mid=inh??Module.id;
   }
-  var m=Library.modules.FirstOrDefault(x=>x.id==mid);
+  var m=modulesById.GetValueOrDefault(mid);
   return m==null||!SectionBusy(m)||Module.id!=mid;   // the section is collected, or the guide has already left it: no endless hold
  }
- bool PhaseActive(GuideStep step)=>(step.phaseFlags??Array.Empty<string>()).All(id=>stable.GetValueOrDefault("guard:"+id))&&(step.phaseAnyFlags is not {Length:>0}||step.phaseAnyFlags.Any(id=>stable.GetValueOrDefault("guard:"+id)));
- bool PhaseKnown(GuideStep step)=>(step.phaseFlags??Array.Empty<string>()).Concat(step.phaseAnyFlags??Array.Empty<string>()).All(id=>stable.ContainsKey("guard:"+id));
+ bool PhaseActive(GuideStep step){
+  if(step.phaseFlags is {Length:>0} pf){for(var i=0;i<pf.Length;i++)if(!stable.GetValueOrDefault("guard:"+pf[i]))return false;}
+  if(step.phaseAnyFlags is {Length:>0} paf){var any=false;for(var i=0;i<paf.Length;i++)if(stable.GetValueOrDefault("guard:"+paf[i])){any=true;break;}if(!any)return false;}
+  return true;
+ }
+ bool PhaseKnown(GuideStep step){
+  if(step.phaseFlags is {Length:>0} pf){for(var i=0;i<pf.Length;i++)if(!stable.ContainsKey("guard:"+pf[i]))return false;}
+  if(step.phaseAnyFlags is {Length:>0} paf){for(var i=0;i<paf.Length;i++)if(!stable.ContainsKey("guard:"+paf[i]))return false;}
+  return true;
+ }
  bool PhaseDeferred(GuideStep step)=>PhaseKnown(step)&&!PhaseActive(step);
- bool IsDetected(GuideStep step)=>PhaseActive(step)&&stable.GetValueOrDefault(step.id);
- bool IsDone(GuideStep step)=>IsDetected(step)||(progress.manualSkips?.Contains(step.id)??false);
+ bool IsDetected(GuideStep step)=>stable.TryGetValue(step.id,out var v)&&v&&PhaseActive(step);
+ bool IsDone(GuideStep step)=>IsDetected(step)||(progress.manualSkips is {Count:>0} skips&&skips.Contains(step.id));
  // A known unavailable phase deliberately has no completion sample. It is
  // deferred, not unread and not completed; keep its guards watched for revisit.
  bool VisitResolved(GuideStep s)=>PublishedDefinition(s)&&GuardsKnown(s)&&(IsUnavailable(s)||PhaseDeferred(s)||(stable.ContainsKey(s.id)&&IsDone(s)));
- public GuideStep[] ManualSkipped=>(progress.manualSkips??new()).Select(id=>Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==id)).OfType<GuideStep>().ToArray();
+ public GuideStep[] ManualSkipped=>progress.manualSkips is not {Count:>0}?Array.Empty<GuideStep>():progress.manualSkips.Where(stepsById.ContainsKey).Select(id=>stepsById[id]).ToArray();
  public bool SkipManually(string id,int expectedSlot){
   if(!initialized||progress.slot!=expectedSlot||DateTimeOffset.UtcNow-lastSample>TimeSpan.FromSeconds(3))return false;
-  var step=Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==id);
-  if(step==null||!PublishedDefinition(step)||IsDone(step)||!PrerequisitesMet(step))return false;
+  if(!stepsById.TryGetValue(id,out var step)||!PublishedDefinition(step)||IsDone(step)||!PrerequisitesMet(step))return false;
   progress=progress with{manualSkips=(progress.manualSkips??new()).Append(id).Distinct().ToList(),preferredStep=progress.preferredStep==id?null:progress.preferredStep};Save();return true;
  }
  public bool UndoManualSkip(string id,int expectedSlot){
   if(progress.slot!=expectedSlot||!(progress.manualSkips?.Contains(id)??false))return false;
-  var owner=Library.modules.First(m=>m.steps.Any(s=>s.id==id));
+  var owner=stepOwnerById[id];
   progress=progress with{manualSkips=progress.manualSkips!.Where(s=>s!=id).ToList()};
-  var ownerIdx=Array.IndexOf(Profile.modules,owner.id);
-  var currentIdx=Array.IndexOf(Profile.modules,progress.moduleId);
+  var ownerIdx=ProfileModuleIndex(owner.id);
+  var currentIdx=ProfileModuleIndex(progress.moduleId);
   if(ownerIdx>=0&&(currentIdx<0||ownerIdx<=currentIdx))progress=progress with{moduleId=owner.id,preferredStep=id};
   Reset();Save();return true;
  }
- public bool PrerequisitesMet(GuideStep step)=>IrreversibleChecks.Cleared(step.irreversibleCheckpoint,id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id)))&&step.requires.All(id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==id)))&&visits.PrerequisiteIds(step.id).All(id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==id)))&&(step.storyRequires??Array.Empty<string>()).All(id=>{var s=Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==id);return IsDone(s)||IsUnavailable(s);});
- public GuideStep[] CollectionVisitSteps(GuideStep step)=>step.collectionVisit==null?new[]{step}:new[]{step}.Concat(Library.modules.Where(m=>Profile.modules.Contains(m.id)).SelectMany(m=>m.steps).Where(s=>s.id!=step.id&&s.collectionVisit==step.collectionVisit&&PublishedDefinition(s)).OrderBy(IsDetected)).ToArray();
- public string PrerequisiteNames(GuideStep step)=>string.Join("、",step.requires.Concat(visits.PrerequisiteIds(step.id)).Concat(step.storyRequires??Array.Empty<string>()).Concat(step.irreversibleCheckpoint?.affectedSteps??Array.Empty<string>()).Distinct().Select(id=>Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==id).title))+(step.irreversibleCheckpoint is {coverageComplete:false}?"；不可逆操作的受影响清单尚未核对完整":"");
+ public bool PrerequisitesMet(GuideStep step){
+  if(step.irreversibleCheckpoint!=null&&!IrreversibleChecks.Cleared(step.irreversibleCheckpoint,id=>IsDetected(stepsById[id])))return false;
+  for(var i=0;i<step.requires.Length;i++)if(!IsDetected(stepsById[step.requires[i]]))return false;
+  var vPrereqs=visits.PrerequisiteIds(step.id);
+  for(var i=0;i<vPrereqs.Length;i++)if(!IsDetected(stepsById[vPrereqs[i]]))return false;
+  if(step.storyRequires is {Length:>0} sr){for(var i=0;i<sr.Length;i++){var s=stepsById[sr[i]];if(!IsDone(s)&&!IsUnavailable(s))return false;}}
+  return true;
+ }
+ public GuideStep[] CollectionVisitSteps(GuideStep step)=>step.collectionVisit==null?new[]{step}:new[]{step}.Concat(Library.modules.Where(m=>ProfileContainsModule(m.id)).SelectMany(m=>m.steps).Where(s=>s.id!=step.id&&s.collectionVisit==step.collectionVisit&&PublishedDefinition(s)).OrderBy(IsDetected)).ToArray();
+ public string PrerequisiteNames(GuideStep step)=>string.Join("、",step.requires.Concat(visits.PrerequisiteIds(step.id)).Concat(step.storyRequires??Array.Empty<string>()).Concat(step.irreversibleCheckpoint?.affectedSteps??Array.Empty<string>()).Distinct().Select(id=>stepsById[id].title))+(step.irreversibleCheckpoint is {coverageComplete:false}?"；不可逆操作的受影响清单尚未核对完整":"");
  // Visit execution dependencies reuse the global atomic goal definitions. The
  // interrupted goal stays pinned in its original module; no completion or
  // chapter position is manufactured when dispatching a prerequisite.
@@ -326,7 +439,11 @@ sealed partial class FixedGuide {
   var parent=ordered?Module.steps.FirstOrDefault(s=>PublishedDefinition(s)&&!IsDone(s)&&Retain(s)&&!(PhaseDeferred(s)&&visits.PrerequisiteIds(s.id).Length==0)):
    pending.FirstOrDefault(s=>s.id==progress.preferredStep&&Retain(s))??pending.FirstOrDefault(s=>PublishedDefinition(s)&&Retain(s)&&!(PhaseDeferred(s)&&visits.PrerequisiteIds(s.id).Length==0));
   if(parent==null||visits.PrerequisiteIds(parent.id).Length==0||IsDone(parent)||!Retain(parent))return null;
-  var all=Library.modules.SelectMany(m=>m.steps).ToDictionary(s=>s.id);var chain=new HashSet<string>();
+  if(parent.choice is {} pc&&ChoiceGroup(pc.group) is {} pg&&IsChoiceInteractive(pg)){
+   if(!ChoiceFlagsKnown(pc.group))return new("waiting",null,done,Module.steps.Count,0,new(){parent},"正在读取“"+pg.title+"”的真实状态");
+   if(ChosenOption(pc.group)==null)return new("choice_pending",null,done,Module.steps.Count,1,new(){parent},"请先选择："+pg.title);
+  }
+  var all=stepsById;var chain=new HashSet<string>();
   FixedDecision Block(string kind,string detail,List<GuideStep>? retained=null)=>new(kind,null,done,Module.steps.Count,1,retained??new(){parent},detail+"；保留原目标“"+parent.title+"”及已完成记录。");
   FixedDecision? Resolve(string id,List<GuideStep> following){
    if(!chain.Add(id))return Block("prerequisites_pending","前置依赖出现循环，停止下发");
@@ -358,7 +475,7 @@ sealed partial class FixedGuide {
  }
  // Catch-up groups reuse the normal atomic steps. Chapter, pinned goal and
  // completion records are preserved; only the active group is saved per slot.
- IEnumerable<CollectionCatchUp> EligibleCollectionCatchUps()=> (Library.collectionCatchUps??new()).Where(c=>c.id==progress.activeCollectionCatchUp||Array.IndexOf(Profile.modules,c.afterModuleId)>=0&&Array.IndexOf(Profile.modules,Module.id)>Array.IndexOf(Profile.modules,c.afterModuleId));
+ IEnumerable<CollectionCatchUp> EligibleCollectionCatchUps()=> (Library.collectionCatchUps??new()).Where(c=>c.id==progress.activeCollectionCatchUp||ProfileModuleIndex(c.afterModuleId) is int ai&&ai>=0&&ProfileModuleIndex(Module.id)>ai);
  FixedDecision? CollectionCatchUpDecision(JsonElement snapshot){
   var map=snapshot.TryGetProperty("map",out var m)&&m.ValueKind==JsonValueKind.String?m.GetString():null;
   if(map==null)return null;
@@ -367,7 +484,7 @@ sealed partial class FixedGuide {
   var selected=groups.FirstOrDefault(c=>c.id==progress.activeCollectionCatchUp);
   if(progress.activeCollectionCatchUp!=null&&selected==null){progress=progress with{activeCollectionCatchUp=null};Save();}
   if(selected!=null&&!selected.startMapPrefixes.Any(prefix=>map.StartsWith(prefix,StringComparison.Ordinal))&&!selected.visitMaps.Contains(map))return null;
-  var all=Library.modules.SelectMany(m=>m.steps).ToDictionary(s=>s.id);
+  var all=stepsById;
   FixedDecision Wait(GuideStep step)=>new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){step},"正在核对补收物品的真实状态，原攻略进度保持不变。");
   foreach(var group in selected!=null?new[]{selected}:groups.Where(Field)){
    if(selected==null&&progress.returnToModule!=null)break;
@@ -389,6 +506,7 @@ sealed partial class FixedGuide {
  // Stop on the choice instead; nothing of either branch is dispatched and no line is drawn until the player chooses.
  public FixedDecision Evaluate(JsonElement snapshot,DateTimeOffset now){
   var d=EvaluateCore(snapshot,now);PendingChoice=null;
+  if(d.kind=="choice_pending"&&d.next.FirstOrDefault()?.choice is {} pc&&ChoiceGroup(pc.group) is {} pg&&IsChoiceInteractive(pg)){PendingChoice=pg;return d;}
   if(d.kind=="active"&&d.step!=null)lastDispatchedStep=d.step;
   if(d.kind!="active"||d.step?.choice is not {} c||ChoiceGroup(c.group) is not {} g)return d;
   if(!IsChoiceInteractive(g))return d;
@@ -404,7 +522,7 @@ sealed partial class FixedGuide {
   // (GameMan+0xbca == 1), CSFD4VirtualMemoryFlag holds the host/invasion world's flags rather than the player's own world.
   // Preserve current active goal & progress without reading host flags, and pause ground navigation until returning home.
   if(IsRemoteWorld(snapshot)){
-   var kept=Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==progress.preferredStep)??lastDispatchedStep;
+   var kept=(progress.preferredStep!=null&&stepsById.TryGetValue(progress.preferredStep,out var ps)?ps:null)??lastDispatchedStep;
    return new("remote_world",kept,Module.steps.Count(IsDone),Module.steps.Count,0,new(),"当前处于入侵/协助世界，已暂停导航与旗标判定，返回本世界后自动恢复。");
   }
   if(!snapshot.TryGetProperty("hp",out var hp)||hp.GetInt32()<=0)return new("waiting",null,0,Module.steps.Count,0,new(),"角色死亡或加载中，暂不推进");
@@ -453,24 +571,23 @@ sealed partial class FixedGuide {
   List<string>? prunedRevisits=progress.releasedRevisits;
   bool revisitsDirty=false;
   if(progress.releasedRevisits is {Count:>0}){
-   var allStepsMap=Library.modules.SelectMany(m=>m.steps).ToDictionary(s=>s.id);
-   var keptRev=progress.releasedRevisits.Where(id=>allStepsMap.TryGetValue(id,out var st)&&!IsDone(st)&&!IsUnavailable(st)).ToList();
+   var keptRev=progress.releasedRevisits.Where(id=>stepsById.TryGetValue(id,out var st)&&!IsDone(st)&&!IsUnavailable(st)).ToList();
    if(keptRev.Count!=progress.releasedRevisits.Count){prunedRevisits=keptRev.Count>0?keptRev:null;revisitsDirty=true;}
   }
   if(rollback||modDoneDirty||revisitsDirty){progress=progress with{preferredStep=rollback?null:progress.preferredStep,moduleConfirmedDone=modDoneSet.Count>0?modDoneSet.ToList():null,releasedRevisits=prunedRevisits};Save();}
   // Every assignment keeps the pinned goal inside the current module. A pin outside it was saved under an older library in which the
   // goal has since moved to another module (TRI-001: Harp Bow 580320 moved behind the Shaded Castle visit); drop it so the moved goal
   // waits for its new place instead of pre-empting this chapter. Completion records and manual skips are untouched.
-  if(progress.preferredStep is string pin&&!Module.steps.Any(s=>s.id==pin)){progress=progress with{preferredStep=null};Save();}
+  if(progress.preferredStep is string pin&&!modStepIds.Contains(pin)){progress=progress with{preferredStep=null};Save();}
   NewlyCompleted.AddRange(Completed.Where(s=>knownBefore.Contains(s.id)&&!completedBefore.Contains(s.id)));
   var isolatedCollectionBusy=Module.isolatedVisit&&Module.steps.DistinctBy(s=>s.collectionVisit is string cv?"visit:"+cv:"step:"+s.id).SelectMany(CollectionVisitSteps).DistinctBy(s=>s.id).Any(s=>PublishedDefinition(s)&&!IsDetected(s)&&!IsUnavailable(s));
-  var localBusy=isolatedCollectionBusy||Module.orderedCollection&&SectionBusy(Module)||visits.For(Module.id) is VisitPlan localVisit&&(Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&GuardsKnown(s)&&EquipmentReadiness.Met(s.equipmentRequirement,snapshot)&&IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id))))||!VisitPlans.AtExit(localVisit,snapshot));
+  var localBusy=isolatedCollectionBusy||Module.orderedCollection&&SectionBusy(Module)||visits.For(Module.id) is VisitPlan localVisit&&(Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&GuardsKnown(s)&&EquipmentReadiness.Met(s.equipmentRequirement,snapshot)&&IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(stepsById[id])))||!VisitPlans.AtExit(localVisit,snapshot));
   var collectionCatchUp=CollectionCatchUpDecision(snapshot);if(collectionCatchUp!=null)return collectionCatchUp;
   var curMap=snapshot.TryGetProperty("map",out var curMapEl)&&curMapEl.ValueKind==JsonValueKind.String?curMapEl.GetString():null;
-  var revisit=Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>(!s.deferDuringVisit||!localBusy)&&(s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0}||s.revisitWhenFlags is {Length:>0})&&(s.revisitWhenFlags??Array.Empty<string>()).All(f=>stable.GetValueOrDefault("guard:"+f))&&!Module.steps.Any(x=>x.id==s.id)&&PublishedDefinition(s)&&PhaseActive(s)&&stable.ContainsKey(s.id)&&!IsDone(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&RevisitHoldReleased(s,curMap));
+  var revisit=phasedSteps.FirstOrDefault(s=>(!s.deferDuringVisit||!localBusy)&&(s.revisitWhenFlags is not {Length:>0}||s.revisitWhenFlags.All(f=>stable.GetValueOrDefault("guard:"+f)))&&!modStepIds.Contains(s.id)&&PublishedDefinition(s)&&PhaseActive(s)&&stable.ContainsKey(s.id)&&!IsDone(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&RevisitHoldReleased(s,curMap));
   if(revisit!=null){
    if(!(progress.releasedRevisits?.Contains(revisit.id)??false)){progress=progress with{releasedRevisits=(progress.releasedRevisits??new()).Append(revisit.id).Distinct().ToList()};Save();}
-   var revOwner=Library.modules.FirstOrDefault(m=>m.steps.Any(x=>x.id==revisit.id));var revChain=new HashSet<string>{revisit.id};var revNext=new List<GuideStep>();
+   var revOwner=stepOwnerById.GetValueOrDefault(revisit.id);var revChain=new HashSet<string>{revisit.id};var revNext=new List<GuideStep>();
    if(revOwner!=null)foreach(var rs in revOwner.steps.SkipWhile(x=>x.id!=revisit.id).Skip(1))if(rs.requires.Any(revChain.Contains)&&PublishedDefinition(rs)&&!IsDone(rs)&&!IsUnavailable(rs)){revChain.Add(rs.id);if(revNext.Count<5)revNext.Add(rs);}
    return new("active",revisit,Module.steps.Count(IsDone),Module.steps.Count,0,revNext,"剧情变化后的回访收集；完成后返回原攻略目标。");
   }
@@ -478,7 +595,7 @@ sealed partial class FixedGuide {
   // exit to wait for, so it never returned: the window walked forward from it and returnToModule/returnAfterStep stayed set for good (stale
   // "完成当前回访后，恢复" hint, later catch-ups blocked). A loose catch-up returns once every published goal of it is done or unavailable.
   var completedReturnVisit=progress.returnAfterStep=="visit:"+Module.id&&(visits.For(Module.id) is VisitPlan returnVisit?VisitPlans.AtExit(returnVisit,snapshot)&&Module.steps.All(s=>VisitResolved(s)):Module.steps.All(s=>!PublishedDefinition(s)||IsDone(s)||IsUnavailable(s)));
-  if(progress.returnAfterStep!=null&&progress.returnToModule!=null&&Profile.modules.Contains(progress.returnToModule)&&(completedReturnVisit||Library.modules.SelectMany(m=>m.steps).Any(s=>s.id==progress.returnAfterStep&&IsDone(s)&&PrerequisitesMet(s)))){
+  if(progress.returnAfterStep!=null&&progress.returnToModule!=null&&ProfileContainsModule(progress.returnToModule)&&(completedReturnVisit||(stepsById.TryGetValue(progress.returnAfterStep,out var retSt)&&IsDone(retSt)&&PrerequisitesMet(retSt)))){
    var visits=new List<string>(progress.pendingReviews??new());visits.Add(Module.id);
    var deferred=new List<string>(progress.deferredVisitModules??new());if(Module.temporaryRevisit)deferred.Add(Module.id);
    progress=progress with{moduleId=progress.returnToModule,preferredStep=progress.returnToStep,pendingReviews=visits.Distinct().ToList(),returnAfterStep=null,returnToModule=null,returnToStep=null,deferredVisitModules=deferred.Distinct().ToList(),moduleConfirmedDone=null};Reset();Save();
@@ -488,7 +605,7 @@ sealed partial class FixedGuide {
   // Enter only explicitly authored catch-up visits with an observed outstanding
   // target, and resume this chapter after the whole visit and its physical exit.
   if(progress.returnToModule==null&&Module.catchUpBefore is {Length:>0}&&(Module.catchUpOutsideMaps is not {Length:>0}||snapshot.TryGetProperty("map",out var catchupMap)&&catchupMap.ValueKind==JsonValueKind.String&&!Module.catchUpOutsideMaps.Contains(catchupMap.GetString()!))){
-   var catchup=Module.catchUpBefore.Where(Profile.modules.Contains).Select(id=>Library.modules.Single(m=>m.id==id)).FirstOrDefault(m=>m.steps.Any(s=>PublishedDefinition(s)&&stable.ContainsKey(s.id)&&GuardsKnown(s)&&!IsDone(s)&&!IsUnavailable(s)));
+   var catchup=Module.catchUpBefore.Where(ProfileContainsModule).Select(id=>modulesById[id]).FirstOrDefault(m=>m.steps.Any(s=>PublishedDefinition(s)&&stable.ContainsKey(s.id)&&GuardsKnown(s)&&!IsDone(s)&&!IsUnavailable(s)));
    if(catchup!=null){var origin=Module.id;progress=progress with{moduleId=catchup.id,preferredStep=null,returnAfterStep="visit:"+catchup.id,returnToModule=origin,returnToStep=progress.preferredStep,moduleConfirmedDone=null};Reset();Save();return new("waiting",null,0,Module.steps.Count,0,new(),"接入已确认遗漏的补充区域："+catchup.title+"；清理并离开后自动恢复原流程。");}
   }
   // A streaming boundary can temporarily remove a detector, not the goal.
@@ -501,7 +618,7 @@ sealed partial class FixedGuide {
    if(insertion.whenPassing is {} near && !ArrivalRegions.Matches(near,snapshot))continue;
    if(insertion.outsideMaps is {Length:>0}&&snapshot.TryGetProperty("map",out var currentMap)&&insertion.outsideMaps.Contains(currentMap.GetString()!))continue;
    foreach(var id in insertion.stepIds){
-    var earlier=Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==id);
+    var earlier=stepsById[id];
     if(!PublishedDefinition(earlier)||IsDone(earlier)||IsUnavailable(earlier)||!PrerequisitesMet(earlier))continue;
     if(!stable.ContainsKey(id)||!GuardsKnown(earlier)||!PhaseKnown(earlier))return new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){earlier},"正在核对调整到前面的收集项，保留原目标等待真实状态。");
     return new("active",earlier,Module.steps.Count(IsDone),Module.steps.Count,0,new(),"先完成本段调整到前面的收集，完成后接续原目标。");
@@ -511,7 +628,7 @@ sealed partial class FixedGuide {
    var firstOrdered=Module.steps.FirstOrDefault(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s)&&PrerequisitesMet(s));
    if(firstOrdered!=null&&(!stable.ContainsKey(firstOrdered.id)||!GuardsKnown(firstOrdered)||!PhaseKnown(firstOrdered)))return new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){firstOrdered},"正在核对前面的收集项，确认后按顺序接续。");
   }
-  var pinned=Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==progress.preferredStep);
+  var pinned=progress.preferredStep!=null&&stepsById.TryGetValue(progress.preferredStep,out var pinnedStep)?pinnedStep:null;
   if(pinned!=null&&PublishedDefinition(pinned)&&!IsDone(pinned)&&!IsUnavailable(pinned)&&!PhaseDeferred(pinned)&&PrerequisitesMet(pinned)&&EquipmentReadiness.Met(pinned.equipmentRequirement,snapshot)&&!OrderedEarlierPending(pinned)){
    var following=WindowModules().SelectMany(m=>m.steps).SkipWhile(s=>s.id!=pinned.id).Skip(1).Where(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s)).Take(5).ToList();
    return new("active",pinned,Module.steps.Count(IsDone),Module.steps.Count,0,following,stable.ContainsKey(pinned.id)?"保持当前目标，完成后接续":"目标暂未加载，保留原导航等待检测恢复");
@@ -525,12 +642,12 @@ sealed partial class FixedGuide {
   // handoff. Advance one observed-complete visit at a time, preserving its
   // exit gate and requiring fresh observations before proceeding farther.
   if(visits.For(Module.id) is {dispatchReady:true} completeVisit&&NextModuleOf(completeVisit) is string completeNextId&&VisitPlans.AtExit(completeVisit,snapshot)&&Module.steps.All(s=>VisitResolved(s))){
-   var nextVisit=visits.For(completeNextId);var nextModule=Library.modules.Single(m=>m.id==completeNextId);
-   if(nextVisit?.dispatchReady==true&&Profile.modules.Contains(nextModule.id)&&nextModule.steps.Count==0&&nextModule.catchUpBefore is {Length:>0}){
+   var nextVisit=visits.For(completeNextId);var nextModule=modulesById[completeNextId];
+   if(nextVisit?.dispatchReady==true&&ProfileContainsModule(nextModule.id)&&nextModule.steps.Count==0&&nextModule.catchUpBefore is {Length:>0}){
     progress=progress with{moduleId=nextModule.id,preferredStep=null,moduleConfirmedDone=null};Reset();Save();
     return new("waiting",null,0,0,0,new(),"开始核对已安排的补充回访；不会把未完成区域标为完成。");
    }
-   if(nextVisit?.dispatchReady==true&&Profile.modules.Contains(nextModule.id)&&nextModule.steps.Count>0&&nextModule.steps.All(s=>VisitResolved(s))){
+   if(nextVisit?.dispatchReady==true&&ProfileContainsModule(nextModule.id)&&nextModule.steps.Count>0&&nextModule.steps.All(s=>VisitResolved(s))){
     progress=progress with{moduleId=nextModule.id,preferredStep=null,moduleConfirmedDone=null};Save();
     return new("waiting",null,nextModule.steps.Count(IsDone),nextModule.steps.Count,0,new(),"下一段已按实际标记收集完成，正在接续后续访问。");
    }
@@ -538,8 +655,8 @@ sealed partial class FixedGuide {
    // sweep) handed over nothing, so the guide sat at content_pending although later modules still had goals (slot 3: 302 done, 303 pending).
    // Hand over to that module; the loose-module window then scans forward past completed modules. An empty catch-up visit hands over only
    // after every catch-up goal it watches has a settled reading, so an outstanding catch-up is still dispatched first.
-   bool CatchUpSettled(){if(Module.catchUpBefore is not {Length:>0})return true;var watched=Relevant().Select(s=>s.id).ToHashSet();return Module.catchUpBefore.Where(Profile.modules.Contains).SelectMany(id=>Library.modules.Single(m=>m.id==id).steps).Where(s=>PublishedDefinition(s)&&watched.Contains(s.id)).All(s=>stable.ContainsKey(s.id)&&GuardsKnown(s));}
-   if(nextVisit==null&&Profile.modules.Contains(nextModule.id)&&CatchUpSettled()){
+   bool CatchUpSettled(){if(Module.catchUpBefore is not {Length:>0})return true;var watched=Relevant().Select(s=>s.id).ToHashSet();return Module.catchUpBefore.Where(ProfileContainsModule).SelectMany(id=>modulesById[id].steps).Where(s=>PublishedDefinition(s)&&watched.Contains(s.id)).All(s=>stable.ContainsKey(s.id)&&GuardsKnown(s));}
+   if(nextVisit==null&&ProfileContainsModule(nextModule.id)&&CatchUpSettled()){
     progress=progress with{moduleId=nextModule.id,preferredStep=null,moduleConfirmedDone=null};Save();
     return new("waiting",null,nextModule.steps.Count(IsDone),nextModule.steps.Count,0,new(),"本段已完成，接续后续区域。");
    }
@@ -547,10 +664,10 @@ sealed partial class FixedGuide {
   // When a loose module and every intervening module up to an empty catch-up hub are already resolved,
   // hand over to the catch-up hub directly instead of scanning past it into distant modules whose detectors may still be unread.
   if(visits.For(Module.id)==null&&Module.steps.Count>0&&Module.steps.All(s=>!PublishedDefinition(s)||VisitResolved(s))){
-   var curIdx=Array.IndexOf(Profile.modules,Module.id);
+   var curIdx=ProfileModuleIndex(Module.id);
    if(curIdx>=0){
     for(var j=curIdx+1;j<Profile.modules.Length;j++){
-     var nextM=Library.modules.Single(x=>x.id==Profile.modules[j]);
+     var nextM=modulesById[Profile.modules[j]];
      if(nextM.steps.Count==0&&nextM.catchUpBefore is {Length:>0}){
       progress=progress with{moduleId=nextM.id,preferredStep=null,moduleConfirmedDone=null};Reset();Save();
       return new("waiting",null,0,0,0,new(),"开始核对已安排的补充回访；不会把未完成区域标为完成。");
@@ -577,25 +694,27 @@ sealed partial class FixedGuide {
   if(readModule!=Module.id){readModule=Module.id;moduleSince=lastSample;}
   if((lastSample-readSince<TimeSpan.FromSeconds(20)||lastSample-moduleSince<TimeSpan.FromSeconds(20))&&Module.steps.Any(s=>PublishedDefinition(s)&&s.detectorReady&&s.plan is {mode:"flag_true" or "all_flags_true" or "any_flags_true"}&&!stable.ContainsKey(s.id)&&PhaseActive(s)&&!IsUnavailable(s)))
    return new("waiting",null,done,Module.steps.Count,0,new(),"正在核对本段目标的完成状态");
+  if(Module.steps.Any(s=>PublishedDefinition(s)&&s.detectorReady&&!IsDone(s)&&s.plan is {mode:"flag_true" or "all_flags_true" or "any_flags_true" or "region_arrival"}&&!stable.ContainsKey(s.id)&&PhaseActive(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&Acceptance.Known(s.plan,snapshot)))
+   return new("waiting",null,done,Module.steps.Count,0,new(),"正在核对本段目标的完成状态");
   bool Published(GuideStep s)=>s.status=="ready"&&s.locationVerified&&s.detectorReady&&s.plan!=null&&(stable.ContainsKey(s.id)||s.plan.mode is "geometry_true" or "all_geometry_true");
   bool Ready(GuideStep s){
-   var owner=Library.modules.Single(m=>m.steps.Any(x=>x.id==s.id));var contract=visits.For(owner.id);
+   var owner=stepOwnerById[s.id];var contract=visits.For(owner.id);
    // Ticket 20261123-142824-9b9b6133: a PhaseDeferred step (e.g. story.gostoc.stalker.talk-1 placed inside ordered stormveil.side-path
    // with phaseAnyFlags=[10009510,10009511,10009513,10009360]) has no stable sample while its phase is inactive; ordered dispatch must skip
    // PhaseDeferred steps just like VisitResolved does, and OrderedEarlierPending will preempt as soon as its phase flag turns on.
    if(contract!=null&&(!contract.dispatchReady||contract.ordered&&owner.steps.FirstOrDefault(x=>PublishedDefinition(x)&&!IsDone(x)&&!IsUnavailable(x)&&!PhaseDeferred(x))?.id!=s.id))return false;
-   return IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id)))&&EquipmentReadiness.Met(s.equipmentRequirement,snapshot)&&Published(s)&&!IsDone(s)&&PrerequisitesMet(s)&&!IsUnavailable(s)&&GuardsKnown(s);
+   return IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(stepsById[id]))&&EquipmentReadiness.Met(s.equipmentRequirement,snapshot)&&Published(s)&&!IsDone(s)&&PrerequisitesMet(s)&&!IsUnavailable(s)&&GuardsKnown(s);
   }
   if(visits.For(Module.id) is VisitPlan finished&&!Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))&&NextModuleOf(finished) is string finishedNextId&&visits.For(finishedNextId) is {dispatchReady:false} unreviewed){
    if(!(progress.pendingReviews??new()).Contains(unreviewed.moduleId)){var reviews=(progress.pendingReviews??new()).Append(unreviewed.moduleId).Distinct().ToList();progress=progress with{pendingReviews=reviews};Save();}
-   return new("visit_review_required",null,done,Module.steps.Count,unreviewed.stepIds.Length,new(),"下一段“"+Library.modules.Single(m=>m.id==unreviewed.moduleId).title+"”尚未核对访问流程。"+unreviewed.reviewReason);
+   return new("visit_review_required",null,done,Module.steps.Count,unreviewed.stepIds.Length,new(),"下一段“"+modulesById[unreviewed.moduleId].title+"”尚未核对访问流程。"+unreviewed.reviewReason);
   }
   var ready=pending.Where(Ready).ToList();
-  var previousStep=Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==progress.preferredStep);if(previousStep?.collectionVisit is string visit){var local=ready.Where(s=>s.collectionVisit==visit).ToList();if(local.Count>0)ready=local.Concat(ready.Where(s=>s.collectionVisit!=visit)).ToList();}
+  var previousStep=progress.preferredStep!=null&&stepsById.TryGetValue(progress.preferredStep,out var prevSt)?prevSt:null;if(previousStep?.collectionVisit is string visit){var local=ready.Where(s=>s.collectionVisit==visit).ToList();if(local.Count>0)ready=local.Concat(ready.Where(s=>s.collectionVisit!=visit)).ToList();}
   var preferred=ready.FirstOrDefault(s=>s.id==progress.preferredStep);if(preferred!=null&&!HasVisitPlan&&!Module.orderedCollection){ready.Remove(preferred);ready.Insert(0,preferred);}
   if(Module.orderedCollection||visits.For(Module.id) is {ordered:true}){var first=Module.steps.FirstOrDefault(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s));if(first!=null)ready=Ready(first)?new(){first}:new();}
   if(ready.Count>0){
-   var owner=Library.modules.Single(m=>m.steps.Any(s=>s.id==ready[0].id));
+   var owner=stepOwnerById[ready[0].id];
    // Claude 2026-10-30 (ticket 20261030-203221): moving on to the next section picks ready[0] and switches in the same evaluation, so the
    // settle wait above (which looks at the current section) never saw 76504. Before switching, give the next section the same 20 s for
    // the flags of its goals to settle, counted from the first time the guide looked at it.
@@ -606,8 +725,8 @@ sealed partial class FixedGuide {
    }
    if(owner.id!=Module.id&&Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&(!PhaseKnown(s)||!GuardsKnown(s)||!IsUnavailable(s)&&!PhaseDeferred(s)&&!stable.ContainsKey(s.id))))return new("waiting",null,done,Module.steps.Count,0,new(),"正在核对尚未读取的目标与人物状态");
    if(owner.id!=Module.id){
-    var sIdx=Array.IndexOf(Profile.modules,Module.id);var eIdx=Array.IndexOf(Profile.modules,owner.id);
-    if(sIdx>=0&&eIdx>sIdx+1&&Profile.modules.Skip(sIdx+1).Take(eIdx-sIdx-1).Select(id=>Library.modules.Single(m=>m.id==id)).SelectMany(m=>m.steps).Any(s=>PublishedDefinition(s)&&(s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0})&&(!PhaseKnown(s)||!GuardsKnown(s)||PhaseActive(s)&&!IsDone(s)&&!IsUnavailable(s)&&!stable.ContainsKey(s.id))))
+    var sIdx=ProfileModuleIndex(Module.id);var eIdx=ProfileModuleIndex(owner.id);
+    if(sIdx>=0&&eIdx>sIdx+1&&Profile.modules.Skip(sIdx+1).Take(eIdx-sIdx-1).Select(id=>modulesById[id]).SelectMany(m=>m.steps).Any(s=>PublishedDefinition(s)&&(s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0})&&(!PhaseKnown(s)||!GuardsKnown(s)||PhaseActive(s)&&!IsDone(s)&&!IsUnavailable(s)&&!stable.ContainsKey(s.id))))
      return new("waiting",null,done,Module.steps.Count,0,new(),"正在核对中间章节的阶段状态");
    }
    // Ticket 20261122-145322-bbed4ca6: during an NPC invasion or phantom session (e.g. Magnus in varre.questline),
@@ -616,11 +735,11 @@ sealed partial class FixedGuide {
    if(owner.id!=Module.id&&pinned!=null&&PublishedDefinition(pinned)&&!IsDone(pinned)&&!IsUnavailable(pinned)&&!PhaseDeferred(pinned)&&!PrerequisitesMet(pinned))
     return new("prerequisites_pending",null,done,Module.steps.Count,1,new(){pinned},"当前目标前置状态暂未读到（如处于入侵/协助世界），保留原章节进度；返回本世界后自动接续。");
    if(owner.id!=Module.id){
-    var start=Array.IndexOf(Profile.modules,Module.id);var end=Array.IndexOf(Profile.modules,owner.id);
-    var catchUpHub=end>start?Profile.modules.Skip(start+1).Take(end-start-1).Select(id=>Library.modules.Single(m=>m.id==id)).FirstOrDefault(m=>m.steps.Count==0&&m.catchUpBefore is {Length:>0}):null;
+    var start=ProfileModuleIndex(Module.id);var end=ProfileModuleIndex(owner.id);
+    var catchUpHub=end>start?Profile.modules.Skip(start+1).Take(end-start-1).Select(id=>modulesById[id]).FirstOrDefault(m=>m.steps.Count==0&&m.catchUpBefore is {Length:>0}):null;
     if(catchUpHub!=null){progress=progress with{moduleId=catchUpHub.id,preferredStep=null,moduleConfirmedDone=null};Reset();Save();return new("waiting",null,0,0,0,new(),"开始核对已安排的补充回访；不会把未完成区域标为完成。");}
     var reviews=new List<string>(progress.pendingReviews??new());
-    foreach(var skippedId in Profile.modules.Skip(start).Take(end-start)){var skipped=Library.modules.Single(m=>m.id==skippedId);if(skipped.steps.Count>0&&(!skipped.coverageComplete||skipped.steps.Any(s=>s.required&&!IsDone(s))))reviews.Add(skipped.id);}
+    foreach(var skippedId in Profile.modules.Skip(start).Take(end-start)){var skipped=modulesById[skippedId];if(skipped.steps.Count>0&&(!skipped.coverageComplete||skipped.steps.Any(s=>s.required&&!IsDone(s))))reviews.Add(skipped.id);}
     var autoDetour=owner.temporaryRevisit&&!Profile.followProfileOrder;
     progress=progress with{moduleId=owner.id,pendingReviews=reviews.Distinct().ToList(),preferredStep=null,returnToModule=autoDetour?(progress.returnToModule??Module.id):progress.returnToModule,returnToStep=autoDetour?(progress.returnToStep??progress.preferredStep):progress.returnToStep,returnAfterStep=autoDetour?ready[0].id:progress.returnAfterStep,moduleConfirmedDone=null};Save();
    }
@@ -634,20 +753,36 @@ sealed partial class FixedGuide {
   if(pending.Any(s=>PublishedDefinition(s)&&!GuardsKnown(s)))return new("waiting",null,done,Module.steps.Count,0,new(),"正在核对人物当前状态");
   var equipmentLocked=pending.Where(s=>Published(s)&&!EquipmentReadiness.Met(s.equipmentRequirement,snapshot)).ToArray();
   if(equipmentLocked.Length>0)return new("equipment_pending",null,done,Module.steps.Count,equipmentLocked.Length,new(),"已保留为强化后回访："+string.Join("、",equipmentLocked.Select(s=>s.equipmentRequirement!.name+"＋"+s.equipmentRequirement.level).Distinct())+"；取得矿石不等于已完成强化。继续其他已安排地点即可。");
-  var unsafeStep=pending.FirstOrDefault(s=>Published(s)&&s.irreversibleCheckpoint!=null&&!IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id))));
-  if(unsafeStep!=null)return new("irreversible_pending",null,done,Module.steps.Count,1,new(),IrreversibleChecks.Explain(unsafeStep.irreversibleCheckpoint!,id=>IsDetected(Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id)))+" 待核对项目："+string.Join("、",unsafeStep.irreversibleCheckpoint!.affectedSteps.Select(id=>Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id)).Where(s=>!IsDone(s)).Select(s=>s.title)));
+  var unsafeStep=pending.FirstOrDefault(s=>Published(s)&&s.irreversibleCheckpoint!=null&&!IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(stepsById[id])));
+  if(unsafeStep!=null)return new("irreversible_pending",null,done,Module.steps.Count,1,new(),IrreversibleChecks.Explain(unsafeStep.irreversibleCheckpoint!,id=>IsDetected(stepsById[id]))+" 待核对项目："+string.Join("、",unsafeStep.irreversibleCheckpoint!.affectedSteps.Select(id=>stepsById[id]).Where(s=>!IsDone(s)).Select(s=>s.title)));
   var locked=pending.Where(s=>Published(s)&&!PrerequisitesMet(s)&&!IsUnavailable(s)).ToArray();
   if(locked.Length>0)return new("prerequisites_pending",null,done,Module.steps.Count,locked.Length,new(),"这组目标需要先完成："+string.Join("；",locked.Select(PrerequisiteNames).Distinct())+"。已保留为后续回访，不会当作已经取得。");
   if(pending.Any(IsUnavailable))return new("story_unavailable",null,done,Module.steps.Count,pending.Count(IsUnavailable),new(),"本段有受当前剧情状态限制的目标，已保留为未完成。可在区域清单查看其他已安排章节。");
   if(pending.Any(s=>s.required))return new("content_pending",null,done,Module.steps.Count,pending.Count(s=>s.required),new(),"已编排的路线暂时到这里，后续指引还需补齐；未核对的收集点已保留，没有标成全清。");
-  var modPos=Array.IndexOf(Profile.modules,Module.id);
-  var hasLaterPending=modPos>=0&&Profile.modules.Skip(modPos+1).Select(id=>Library.modules.Single(m=>m.id==id)).Any(m=>m.steps.Any(s=>!IsDone(s)&&((PublishedDefinition(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))||s.required)));
+  var modPos=ProfileModuleIndex(Module.id);
+  var hasLaterPending=modPos>=0&&Profile.modules.Skip(modPos+1).Select(id=>modulesById[id]).Any(m=>m.steps.Any(s=>!IsDone(s)&&((PublishedDefinition(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))||s.required)));
   if(!pending.Any()&&!hasLaterPending&&VisitBacklog.Length==0&&modPos>=0&&Profile.modules.Length>1)return new("guide_complete",null,done,Module.steps.Count,0,new(),"本周目已全部收集完毕，可以开启新周目");
   if(!Module.coverageComplete)return new("content_pending",null,done,Module.steps.Count,0,new(),"已编排的路线暂时到这里，后续指引还需补齐；未核对的收集点已保留，没有标成全清。");
   if(Module.id==Profile.modules[^1]&&VisitBacklog.Length==0)return new("guide_complete",null,done,Module.steps.Count,0,new(),"本周目已全部收集完毕，可以开启新周目");
   return new("chapter_complete",null,done,Module.steps.Count,0,new(),"本章已编排项目完成，可选择下一章节");
  }
- public IEnumerable<GuideStep> Completed=>Profile.modules.Concat(Library.modules.Where(m=>m.id=="navigation.doors").Select(m=>m.id)).Distinct().SelectMany(id=>Library.modules.Single(m=>m.id==id).steps).Concat(Library.modules.SelectMany(m=>m.steps).Where(s=>s.phaseFlags is {Length:>0}||s.phaseAnyFlags is {Length:>0}||s.revisitWhenFlags is {Length:>0}||executionGoals.Contains(s.id))).DistinctBy(s=>s.id).Where(IsDetected);
+ public IEnumerable<GuideStep> Completed{
+  get{
+   if(stable.Count==0)return Array.Empty<GuideStep>();
+   var poolOrder=completedPoolOrderByGuide[progress.guideId];
+   var hits=new List<(int order,GuideStep step)>();
+   foreach(var kv in stable){
+    if(!kv.Value||!poolOrder.TryGetValue(kv.Key,out var ord))continue;
+    var s=stepsById[kv.Key];
+    if(PhaseActive(s))hits.Add((ord,s));
+   }
+   if(hits.Count==0)return Array.Empty<GuideStep>();
+   hits.Sort(static (a,b)=>a.order.CompareTo(b.order));
+   var result=new GuideStep[hits.Count];
+   for(var i=0;i<hits.Count;i++)result[i]=hits[i].step;
+   return result;
+  }
+ }
  void Save(){progress=progress with{appliedRelocations=(progress.appliedRelocations??new()).Concat((Library.relocations??new()).Select(r=>r.id)).Distinct().ToList()};if(progress.slot is int slot)slotProgress[slot]=progress;if(file==null)return;var slotsTemp=file+".slots.tmp";File.WriteAllText(slotsTemp,JsonSerializer.Serialize(slotProgress,new JsonSerializerOptions{WriteIndented=true}));File.Move(slotsTemp,file+".slots.json",true);var temp=file+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(progress,new JsonSerializerOptions{WriteIndented=true}));File.Move(temp,file,true);}
  public static void GuardUnlockTests(){
   GuideStep S(string id,string flag,string status="ready")=>new(id,id,new(id,"flag_true",flag,"fixture",""),status,true,status=="ready",true,new[]{"fixture"},Array.Empty<string>());
@@ -1519,8 +1654,32 @@ sealed partial class FixedGuide {
      throw new Exception("R222 d2133b97 16007350 must precede 16007360");
     if(mIds.IndexOf("native.pickup.16007490")>=mIds.IndexOf("native.pickup.540592"))
      throw new Exception("R222 5f316f90 16007490 must precede 540592");
+    // R226 tickets: #1 diallos-jarburg 4-step atomic split, #3/#5/#7 collect_earlier reorders, #6 varre pre-Mohgwyn, #8 P1 Fire Giant grace 76509 prereq on 76510, #9 burn-erdtree-flame choice
+    var evIds=shipped222.modules.Single(m=>m.id=="event.revisits").steps.Select(s=>s.id).ToList();
+    if(!(evIds.IndexOf("revisit.diallos-jarburg")>=0&&evIds.IndexOf("revisit.diallos-jarburg")<evIds.IndexOf("revisit.diallos-jarburg.jarbairn")&&evIds.IndexOf("revisit.diallos-jarburg.jarbairn")<evIds.IndexOf("revisit.diallos-jarburg.grace-reload")&&evIds.IndexOf("revisit.diallos-jarburg.grace-reload")<evIds.IndexOf("revisit.diallos-jarburg.wounded")&&evIds.IndexOf("revisit.diallos-jarburg.wounded")<evIds.IndexOf("revisit.diallos-remains")))
+     throw new Exception("R226 #1 revisit.diallos-jarburg 4-step atomic split order invalid");
+    var snowIds=shipped222.modules.Single(m=>m.id=="snowfield.sweep.76551").steps.Select(s=>s.id).ToList();
+    if(snowIds.IndexOf("native.pickup.1048577800")<0||snowIds.IndexOf("native.pickup.1048577800")>=snowIds.IndexOf("native.pickup.1048557900"))
+     throw new Exception("R226 #3 1048577800 (Golden Seed) must precede 1048557900 in snowfield.sweep.76551");
+    var forlornIds=shipped222.modules.Single(m=>m.id=="missing.cave-of-the-forlorn").steps.Select(s=>s.id).ToList();
+    if(forlornIds.IndexOf("native.pickup.1050577300")>=forlornIds.IndexOf("native.pickup.1050567300"))
+     throw new Exception("R226 #5 1050577300 must precede 1050567300 in missing.cave-of-the-forlorn");
+    foreach(var gProf in shipped222.guides){
+     var gm=gProf.modules.ToList();
+     if(gm.IndexOf("varre.questline")<0||gm.IndexOf("varre.questline")>=gm.IndexOf("mohgwyn.ae1-blood-pool"))
+      throw new Exception("R226 #6 varre.questline must precede mohgwyn.ae1-blood-pool in "+gProf.id);
+    }
+    var af6Ids=shipped222.modules.Single(m=>m.id=="haligtree.af6-rampart-1").steps.Select(s=>s.id).ToList();
+    if(af6Ids.IndexOf("native.pickup.15007540")>=af6Ids.IndexOf("native.pickup.15007530"))
+     throw new Exception("R226 #7 15007540 must precede 15007530 in haligtree.af6-rampart-1");
+    var burnMod=shipped222.modules.Single(m=>m.id=="ag.burn-erdtree");
+    var step76510=burnMod.steps.Single(s=>s.id=="native.grace.76510");
+    if(!step76510.requires.Contains("native.grace.76509"))
+     throw new Exception("R226 #8 P1 native.grace.76510 must require native.grace.76509");
+    if(!burnMod.steps.Any(s=>s.id=="ag.burn-erdtree.accept-frenzied"&&s.choice?.group=="burn-erdtree-flame"))
+     throw new Exception("R226 #9 ag.burn-erdtree missing burn-erdtree-flame choice step");
    }
   }
-  File.WriteAllText(Path.Combine(Hud.Root,"fixed-guide-tests.json"),"{\"passed\":68,\"failed\":0}");
+  File.WriteAllText(Path.Combine(Hud.Root,"fixed-guide-tests.json"),"{\"passed\":75,\"failed\":0}");
  }
 }

@@ -1,11 +1,11 @@
-# Security, Privacy & Binary-to-Source Mapping (`v0.2.11-alpha`)
+# Security, Privacy & Binary-to-Source Mapping (`v0.2.12-alpha`)
 
-- **Full Portable Archive:** `WitcherGuide-v0.2.11-alpha.7z` (`2,759,233,412` bytes / `2.570 GiB`)
-  - **SHA256:** `5a1a1e250fc57253c4be8028ca395f546b8d4ea4c38a5e69c15c52172f5b4add`
-- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.10-alpha` → `v0.2.11-alpha`):** `WitcherGuide-Update-v0.2.11-alpha.zip` (`448,262,840` bytes / `427.49 MiB`, 145 files)
-  - **SHA256:** `f32ce66676a2cd523dc8c39f59051893a4726690904bbf6c9acfb11cb68e2e0c`
+- **Full Portable Archive (Reference):** `WitcherGuide-v0.2.12-alpha.7z` (`2,759,239,487` bytes / `2.570 GiB`)
+  - **SHA256:** `f313ee6ac175e2a012738c67a8a422546b6e4ba7d14ac091cc07b29a15361db3`
+- **Scheme A Cumulative Update Package (`v0.2.0-alpha`–`v0.2.11-alpha` → `v0.2.12-alpha`):** `WitcherGuide-Update-v0.2.12-alpha.zip` (`450,113,492` bytes / `429.26 MiB`, 150 files)
+  - **SHA256:** `21d291a92824ae1ae9c49f981f5eac6d268193359a68831b4d2fa3d9e15264d6`
   - **Zero unsigned updater `.exe`:** Uses plaintext auditable `Apply-Update.bat` + `Apply-Update.ps1` + `update-manifest.json` with pre-write and post-write SHA-256 verification, standalone temp-folder detection (`Test-IsStandaloneUpdateDir`), hard-blocking (`exit 5`) ONLY for `eldenring.exe`, and automatic closing of WitcherGuide's own companion processes (`EldenSaveHotkeys`, `GuideTestHud`, `MemoryProbe`, `WitcherGuide`, `WitcherGuide-Settings`) once the game is closed.
-- **Upstream Content Release:** `agy-round226r3-dev-14tickets-hudperf-farum-ashen-v0211-20261210` (`2b9f5053155faea619650b1dc8760a6ca6bc0ea946322b6588b21f55ace04905`)
+- **Upstream Content Release:** `agy-round228-dev-p1-m40-c4d9-skyjump-v0212-20261210` (`72844d63a7562b63ea892ae215b65bf1c8e2670d324fe82757f96bf34d8888e6`)
 
 ## Security & Transparency Guarantees
 
@@ -16,16 +16,16 @@
 5. **Official Offline Loader:** Uses unmodified `Mod Engine 3` (`me3-0.13.0`, MIT/Apache-2.0) with `start_online = false` (Easy Anti-Cheat disabled, offline single-player only).
 6. **Zero Copyrighted Game Assets, Zero Host Paths, Zero SteamIDs:** Verified by unbounded full-archive privacy scan (`4,390` tracked / `4,391` unpacked files scanned, `0` SteamIDs, `0` `.sl2`/`.co2` saves, `0` local host paths, `0` raw game assets).
 
-## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.11-alpha`)
+## Custom Compiled Binaries & Helper Scripts -> Source Mapping (`v0.2.12-alpha`)
 
-| Artifact inside `WitcherGuide-v0.2.11-alpha.7z` | Source Location in This Repo | SHA256 |
+| Artifact inside `WitcherGuide-v0.2.12-alpha.7z` | Source Location in This Repo | SHA256 |
 |---|---|---|
 | `WitcherGuide.exe` | `src/installer/WitcherGuide/` | `042860715115063814f1f40faf9948c5bf9834631a3eed7d05c072413aa33904` |
 | `WitcherGuide-Settings.exe` | `src/installer/WitcherGuideSettings/` | `4d1f8df94b9c34dd7aa21f8928a8c9de550a06ec4c34d95873cd13212099799e` |
 | `Uninstall-WitcherGuide.exe` | `src/installer/UninstallWitcherGuide/` | `12c91221da6a2c81d4a4aa1c5cfeb9fefb0faefffc2e104a71195939cc1e1d5f` |
 | `app/ground-guide/elden_ground_guide.dll` | `src/elden-ground-guide/` | `b44a718a724288580c86db32151fe87353a6fa0a22ce2289e72b1bafb1a47733` |
 | `app/hud-bin/GuideTestHud.exe` | `src/guide-hud/` | `b6acf6651625d4174e43db137dc8c4f25af53065b6a1f359a6b06820746c1663` |
-| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `bf707a09813bb42d7eb13fbcbdda3c9d83eceebff986edc1f67e87db20acbb97` |
+| `app/hud-bin/GuideTestHud.dll` | `src/guide-hud/ (+ src/guide-hud/portable/)` | `8e2ef2b9ca9ad44bc41066e3ae88f29f23af112c26c2dafea3c89a17510551e6` |
 | `app/hud-bin/launch_detached_hud.py` | `tools/launch_detached_hud.py` | `002e90fc4ab086a1728540c67ac660b3e7a151b34906b4711a05e488d1b6c9d6` |
 | `app/memory-bin/MemoryProbe.exe` | `src/memory-probe/` | `b2618b16972c01e97b4bc3d70c3f5dc9591cc07b38e3c11ffbf7125891d5ab77` |
 | `app/memory-bin/MemoryProbe.dll` | `src/memory-probe/` | `8df2ff801762fa00ad4d5098f72b3b88bffa10c8807c6307821dfaf5b9a5dc43` |
@@ -34,7 +34,7 @@
 
 ## Unmodified Third-Party Open-Source Binaries
 
-| Binary inside `WitcherGuide-v0.2.11-alpha.7z` | Upstream Source & License | SHA256 |
+| Binary inside `WitcherGuide-v0.2.12-alpha.7z` | Upstream Source & License | SHA256 |
 |---|---|---|
 | `mods/me3-0.13.0/bin/me3.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `203a726ab40ecac6ee9deaba1aa96f741d87e12def549cdeb48f99e5fe16d52d` |
 | `mods/me3-0.13.0/bin/me3-launcher.exe` | `garyttierney/me3 v0.13.0 (MIT/Apache-2.0)` | `4195535ac8448d20e620bc911772a18fc75462e4c36668968164842d787d0011` |

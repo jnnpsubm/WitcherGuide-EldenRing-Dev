@@ -31,7 +31,7 @@ sealed partial class Hud {
   HudUiPerf.SetVisibility(summonBanner,Visibility.Collapsed);
  }
  readonly TextBlock visitSummary=new(){Foreground=Brushes.LightSteelBlue,FontSize=12,TextWrapping=TextWrapping.Wrap,MaxHeight=42,Margin=new Thickness(0,3,0,3)};
- bool updatingPickers,showFixedOverview;string fixedWatch="",fixedUiKey="",fixedActive="",fixedWatchKey="",fixedSuppressedDoorsKey="";long lastWatchRebuildMs;
+ bool updatingPickers,showFixedOverview;string fixedWatch="",fixedUiKey="",fixedActive="",fixedWatchKey="",fixedSuppressedDoorsKey="";long lastWatchRebuildMs,lastNavStatusCommitMs;
  readonly HashSet<string> seenFixedCompleted=new();string historyContext="";bool historyPrimed;
  void AddGuidePickers(StackPanel grid){
   DetectorIntegrity.Validate(fixedGuide.Library,Root);
@@ -54,7 +54,7 @@ sealed partial class Hud {
   nearbyCollectibles=new(fixedGuide.Library,Root);
   ApplyReleaseVersionBadge(versionBadgeText,versionBadge,Root);
   try{File.WriteAllText(Path.Combine(Root,"loaded-content-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,processId=Environment.ProcessId,hotReloaded=true,ready=fixedGuide.Library.modules.Sum(m=>m.steps.Count(x=>x.status=="ready")),modules=fixedGuide.Library.modules.ToDictionary(m=>m.id,m=>m.steps.Count(x=>x.status=="ready")),librarySha256=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(Root,"data/guides/library.json"))))}));}catch{}
-  fixedActive="";fixedUiKey="";fixedWatch="";historyPrimed=false;seenFixedCompleted.Clear();
+  fixedActive="";fixedUiKey="";fixedWatch="";historyPrimed=false;seenFixedCompleted.Clear();cachedSafetyPolicies=null;lastRouteSafetyKey="";
   try{guideMap?.Close();guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_reload_failed",new{error=ex.Message});}
   try{
    var oldMarkers=worldMarkers;
@@ -87,11 +87,16 @@ sealed partial class Hud {
   var nearestGraces=worldMarkers?.NearestGraces(decision.step)??Array.Empty<RecoveryGrace>();
   var activeTravelGrace=worldMarkers?.ActiveTravelGrace(decision.step);
   var watchNowMs=Environment.TickCount64;
-  var watchInputKey=fixedGuide.Module.id+"|"+decision.step?.id+"|"+map+"|"+(activeTravelGrace?.flag??"")+"|"+nearestGraces.Length+"|"+nearby.watchIds.Length+"|"+(nearby.watchIds.Length>0?nearby.watchIds[0]+":"+nearby.watchIds[^1]:"");
-  if(fixedWatch.Length==0||watchInputKey!=fixedWatchKey||watchNowMs-lastWatchRebuildMs>=5000){
-   fixedWatchKey=watchInputKey;lastWatchRebuildMs=watchNowMs;
-   var nearestGraceFlags=nearestGraces.Select(g=>g.flag).Concat(activeTravelGrace!=null?new[]{activeTravelGrace.flag}:Array.Empty<string>());
-   var ids=fixedGuide.WatchIds().Concat(NpcSummonSigns.WatchIds(hudSummonSigns)).Concat(RyaManorApproach.Watch(decision.step?.id)).Concat(RoderikaRoundtableApproach.Watch(decision.step?.id)).Concat(AcademyGateApproach.Watch(decision.step?.id)).Concat(NavigationCombatGate.WatchIds(map)).Concat(worldMarkers?.TraversalWatchIds()??Array.Empty<string>()).Concat(nearestGraceFlags).Concat(nearby.watchIds).Distinct().ToArray();var watch=string.Join(',',ids);if(watch!=fixedWatch){DetectorResearch.Watch(ids);fixedWatch=watch;}
+  unchecked{
+   int watchHash=17;
+   foreach(var ng in nearestGraces)watchHash=watchHash*31+StringComparer.Ordinal.GetHashCode(ng.flag??"");
+   foreach(var nw in nearby.watchIds)watchHash=watchHash*31+StringComparer.Ordinal.GetHashCode(nw??"");
+   var watchInputKey=fixedGuide.Module.id+"|"+decision.step?.id+"|"+map+"|"+(activeTravelGrace?.flag??"")+"|"+nearestGraces.Length+"|"+nearby.watchIds.Length+"|"+watchHash;
+   if(fixedWatch.Length==0||watchInputKey!=fixedWatchKey||watchNowMs-lastWatchRebuildMs>=5000){
+    fixedWatchKey=watchInputKey;lastWatchRebuildMs=watchNowMs;
+    var nearestGraceFlags=nearestGraces.Select(g=>g.flag).Concat(activeTravelGrace!=null?new[]{activeTravelGrace.flag}:Array.Empty<string>());
+    var ids=fixedGuide.WatchIds().Concat(NpcSummonSigns.WatchIds(hudSummonSigns)).Concat(RyaManorApproach.Watch(decision.step?.id)).Concat(RoderikaRoundtableApproach.Watch(decision.step?.id)).Concat(AcademyGateApproach.Watch(decision.step?.id)).Concat(NavigationCombatGate.WatchIds(map)).Concat(worldMarkers?.TraversalWatchIds()??Array.Empty<string>()).Concat(nearestGraceFlags).Concat(nearby.watchIds).Distinct().ToArray();var watch=string.Join(',',ids);if(watch!=fixedWatch){DetectorResearch.Watch(ids);fixedWatch=watch;}
+   }
   }
   var suppressedIds=fixedGuide.ManualSkipped.Select(s=>s.id).ToArray();
   var suppressedKey=string.Join(',',suppressedIds);
@@ -169,7 +174,7 @@ sealed partial class Hud {
     nextGraceVis=Visibility.Collapsed;
    }
   }
-  HudUiPerf.SetText(navigationStatus,nextNavText);HudUiPerf.SetToolTip(navigationStatus,nextNavTip);
+  if(HudUiPerf.ShouldCommitThrottledNavStatus(nextNavText,navigationStatus.Text,Environment.TickCount64,ref lastNavStatusCommitMs,500)){HudUiPerf.SetText(navigationStatus,nextNavText);}HudUiPerf.SetToolTip(navigationStatus,nextNavTip);
   HudUiPerf.SetText(graceReference,nextGraceText);HudUiPerf.SetVisibility(graceReference,nextGraceVis);
   if(!showFixedOverview&&decision.step?.collectionVisit!=null){var group=fixedGuide.CollectionVisitSteps(decision.step);var completedIds=fixedGuide.Completed.Select(s=>s.id).ToHashSet();nextHintText=UiI18n.StepVisitTitle(decision.step)+UiI18n.T($" · 已确认 {group.Count(s=>completedIds.Contains(s.id))}/{group.Length} 处\n",$" · {group.Count(s=>completedIds.Contains(s.id))}/{group.Length} found\n")+UiI18n.StepTitle(decision.step)+UiI18n.T("\n本处所有未取得点已同时标在地图上；不同等级物品在同一趟收完。","\nAll remaining items here are marked on the map; collect them in one visit.");}
   var uncheckedPoints=fixedGuide.Module.steps.Count(s=>s.status!="ready");

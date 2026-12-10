@@ -15,11 +15,35 @@ sealed record VisitPlan(string id,string moduleId,string[] stepIds,bool ordered,
 sealed record VisitLibrary(int schemaVersion,VisitPlan[] plans);
 sealed class VisitPlans {
  readonly Dictionary<string,VisitPlan> plans;
- public VisitPlans(VisitPlan[] data){plans=data.ToDictionary(p=>p.moduleId);}
+ readonly Dictionary<string,string[]> prerequisitesByStepId=new(StringComparer.Ordinal);
+ readonly Dictionary<string,string> prerequisiteReasonByStepId=new(StringComparer.Ordinal);
+ readonly string[] declaredPrerequisiteGoals;
+ public VisitPlans(VisitPlan[] data){
+  plans=data.ToDictionary(p=>p.moduleId);
+  var byStep=new Dictionary<string,List<string>>(StringComparer.Ordinal);
+  var reasonsByStep=new Dictionary<string,List<string>>(StringComparer.Ordinal);
+  var allGoals=new HashSet<string>(StringComparer.Ordinal);
+  var allGoalsList=new List<string>();
+  foreach(var p in plans.Values){
+   if(p.prerequisites is not {Length:>0})continue;
+   foreach(var pr in p.prerequisites){
+    if(!byStep.TryGetValue(pr.beforeStepId,out var ids)){ids=new List<string>();byStep[pr.beforeStepId]=ids;}
+    foreach(var g in pr.goalIds){
+     if(!ids.Contains(g))ids.Add(g);
+     if(allGoals.Add(g))allGoalsList.Add(g);
+    }
+    if(!reasonsByStep.TryGetValue(pr.beforeStepId,out var rs)){rs=new List<string>();reasonsByStep[pr.beforeStepId]=rs;}
+    if(!rs.Contains(pr.reason))rs.Add(pr.reason);
+   }
+  }
+  foreach(var kv in byStep)prerequisitesByStepId[kv.Key]=kv.Value.ToArray();
+  foreach(var kv in reasonsByStep)prerequisiteReasonByStepId[kv.Key]=string.Join("；",kv.Value);
+  declaredPrerequisiteGoals=allGoalsList.ToArray();
+ }
  public VisitPlan? For(string module)=>plans.GetValueOrDefault(module);
- public string[] PrerequisiteIds(string step)=>plans.Values.SelectMany(p=>p.prerequisites??Array.Empty<VisitPrerequisite>()).Where(p=>p.beforeStepId==step).SelectMany(p=>p.goalIds).Distinct().ToArray();
- public string PrerequisiteReason(string step)=>string.Join("；",plans.Values.SelectMany(p=>p.prerequisites??Array.Empty<VisitPrerequisite>()).Where(p=>p.beforeStepId==step).Select(p=>p.reason).Distinct());
- public string[] DeclaredPrerequisiteGoals=>plans.Values.SelectMany(p=>p.prerequisites??Array.Empty<VisitPrerequisite>()).SelectMany(p=>p.goalIds).Distinct().ToArray();
+ public string[] PrerequisiteIds(string step)=>prerequisitesByStepId.TryGetValue(step,out var ids)?ids:Array.Empty<string>();
+ public string PrerequisiteReason(string step)=>prerequisiteReasonByStepId.TryGetValue(step,out var r)?r:"";
+ public string[] DeclaredPrerequisiteGoals=>declaredPrerequisiteGoals;
  public static VisitPlans Load(GuideLibrary library,string? root=null){
   if(!library.modules.Any(m=>m.id.StartsWith("stormveil.")))return new(Array.Empty<VisitPlan>());
   var data=JsonSerializer.Deserialize<VisitLibrary>(File.ReadAllText(Path.Combine(root??Hud.Root,"data/guides/visit-plans.json")))??throw new Exception("访问计划为空");

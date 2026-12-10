@@ -19,6 +19,13 @@ sealed partial class Hud {
   if(guide.PendingChoice is {} pending&&guide.IsChoiceInteractive(pending))return pending;
   if(activeStep?.choice is {} sc&&guide.IsChoiceInteractive(sc.group)&&guide.ChoiceFlagsKnown(sc.group)&&guide.ChoiceDecidedByFlag(sc.group)==null)
    return guide.Choices.FirstOrDefault(c=>c.id==sc.group);
+  if(activeStep?.plan!=null){
+   var stepFlags=FixedGuide.Flags(activeStep.plan);
+   if(stepFlags.Length>0){
+    var matched=guide.Choices.FirstOrDefault(g=>guide.IsChoiceInteractive(g)&&guide.ChoiceFlagsKnown(g.id)&&guide.ChoiceDecidedByFlag(g.id)==null&&guide.Module.steps.Any(s=>s.choice?.group==g.id)&&g.options.Any(o=>FixedGuide.OptionFlags(o).Any(f=>stepFlags.Contains(f))));
+    if(matched!=null)return matched;
+   }
+  }
   return null;
  }
  void ApplyChoice(GuideChoice group,ChoiceOption option,int slot){

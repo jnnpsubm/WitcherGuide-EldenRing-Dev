@@ -151,16 +151,149 @@ static class GuideChoiceTests {
     // Undecided pauses on choice_pending right before burning
     d=Feed(gBf,()=>BfSample(true,false,false));
     if(d.kind!="choice_pending"||gBf.PendingChoice?.id!="burn-erdtree-flame")throw new Exception("burn-erdtree-flame did not pause for choice: "+d.kind);
-    // Choosing melina skips accept-frenzied and goes straight to story.melina.burn-erdtree
+    // Choosing melina skips accept-frenzied and goes straight to story.melina.burn-erdtree while keeping switchable HUD radios visible
     if(!gBf.Choose("burn-erdtree-flame","melina",0))throw new Exception("burn-erdtree-flame failed to choose melina");
     d=Feed(gBf,()=>BfSample(true,false,false));
     if(d.kind!="active"||d.step?.id!="story.melina.burn-erdtree")throw new Exception("Choosing melina did not dispatch story.melina.burn-erdtree: "+d.step?.id);
+    if(Hud.ResolveVisibleChoiceGroup(gBf,d.step,false)?.id!="burn-erdtree-flame")throw new Exception("Choosing melina hid switchable burn-erdtree-flame radio buttons");
     // Switching to frenzied-self dispatches accept-frenzied first, then advances to story.melina.burn-erdtree once 108=true
     if(!gBf.Choose("burn-erdtree-flame","frenzied-self",0))throw new Exception("burn-erdtree-flame failed to switch to frenzied-self");
     d=Feed(gBf,()=>BfSample(true,false,false));
     if(d.kind!="active"||d.step?.id!="ag.burn-erdtree.accept-frenzied")throw new Exception("Choosing frenzied-self did not dispatch accept-frenzied: "+d.step?.id);
     d=Feed(gBf,()=>BfSample(true,true,false));
     if(d.kind!="active"||d.step?.id!="story.melina.burn-erdtree"||gBf.ChoiceDecidedByFlag("burn-erdtree-flame")!="frenzied-self")throw new Exception("Inheriting Frenzied Flame (108=true) did not advance to burn-self: "+d.step?.id);
+    if(Hud.ResolveVisibleChoiceGroup(gBf,d.step,false)!=null)throw new Exception("Locked 108=true still showed editable burn-erdtree-flame radios");
+   }
+   // R226 review fix: real ag.burn-erdtree ordered visit plan with executionPrerequisites:
+   // (a) Fire Giant defeated (1052520800=true) + Fire Giant grace unlit (76509=false) MUST auto-dispatch 76509 (not deadlock prerequisites_pending);
+   // (b) 76510=true + 73504=false + undecided burn-erdtree-flame MUST pause choice_pending (not force 73504 before choosing);
+   // (c) choosing melina skips 73504 with switchable radios; switching to frenzied-self auto-dispatches 73504 first!
+   {
+    var bfGroup=new GuideChoice("burn-erdtree-flame","烧树分支","可切换",new(){new("frenzied-self","受赐癫火","燃烧自己","108"),new("melina","常规烧树","梅琳娜点燃","110")});
+    var mSew=new GuideModule("leyndell.sewers.z6","z6",new[]{"m35_00_00_00"},true,"",new(){S("native.grace.73504","73504")});
+    var mFg=new GuideModule("mountaintops.sweep.76508","fg",new[]{"m60_53_52_00"},true,"",new(){S("boss.1052520800","1052520800"),S("native.grace.76509","76509") with{requires=new[]{"boss.1052520800"}}});
+    var mBurn=new GuideModule("ag.burn-erdtree","burn",new[]{"m60_54_53_00"},true,"",new(){
+     S("native.grace.76510","76510") with{requires=new[]{"boss.1052520800","native.grace.76509"}},
+     S("ag.burn-erdtree.accept-frenzied","108") with{requires=new[]{"native.grace.76510","native.grace.73504"},choice=new("burn-erdtree-flame","frenzied-self")},
+     S("story.melina.burn-erdtree","110") with{requires=new[]{"native.grace.76510"}}
+    },orderedCollection:true);
+    var libBurn=new GuideLibrary(1,"burn",new(){new("burn","burn","","","",new[]{"leyndell.sewers.z6","mountaintops.sweep.76508","ag.burn-erdtree"})},new(){mSew,mFg,mBurn},choices:new(){bfGroup});
+    var visitsBurn=new VisitPlans(new[]{
+     new VisitPlan("ag.burn-erdtree","ag.burn-erdtree",new[]{"native.grace.76510","ag.burn-erdtree.accept-frenzied","story.melina.burn-erdtree"},true,true,"","entry","approach",new VisitExit("walk",null,"done"),"rec",null,new[]{"fixture"},new VisitEvidence("source_reviewed","native","none"),new VisitNavigation("local",new[]{"walk_gap"},15.05f),mBurn.steps.Select(s=>new VisitObservation(s.id,s.plan?.mode,s.plan?.target,s.requires,s.storyRequires??Array.Empty<string>(),s.unavailableUnless)).ToArray(),new[]{
+      new VisitPrerequisite("native.grace.76510",new[]{"native.grace.76509"},"补点火焰巨人赐福",new[]{"fixture"}),
+      new VisitPrerequisite("ag.burn-erdtree.accept-frenzied",new[]{"native.grace.73504"},"先点癫火封印赐福",new[]{"fixture"})
+     })
+    });
+    JsonElement BurnSample(bool fBoss=true,bool f76509=false,bool f76510=false,bool f73504=false,bool f108=false,bool f110=false){
+     var fl=new Dictionary<string,bool>{{"1052520800",fBoss},{"76509",f76509},{"76510",f76510},{"73504",f73504},{"108",f108},{"110",f110}};
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,map="m60_54_53_00",flags=fl});
+    }
+    var gVp=new FixedGuide(libBurn,Path.Combine(temp,"burn-vp.json"),visitsBurn);gVp.Initialize(0,"m60_54_53_00",null);gVp.SelectModule("ag.burn-erdtree");
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:false,f76510:false,f73504:false));
+    if(d.kind!="active"||d.step?.id!="native.grace.76509")throw new Exception("P1 5c95514e regression: unlit Fire Giant grace deadlocked ag.burn-erdtree instead of dispatching 76509: "+d.kind+"/"+d.step?.id);
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:true,f76510:false,f73504:false));
+    if(d.kind!="active"||d.step?.id!="native.grace.76510")throw new Exception("Lighting 76509 did not resume 76510: "+d.kind+"/"+d.step?.id);
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:true,f76510:true,f73504:false));
+    if(d.kind!="choice_pending"||gVp.PendingChoice?.id!="burn-erdtree-flame")throw new Exception("Undecided burn-erdtree-flame with unlit 73504 forced sewer prereq instead of pausing choice_pending: "+d.kind+"/"+d.step?.id);
+    if(!gVp.Choose("burn-erdtree-flame","melina",0))throw new Exception("Failed to choose melina with unlit 73504");
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:true,f76510:true,f73504:false));
+    if(d.kind!="active"||d.step?.id!="story.melina.burn-erdtree"||Hud.ResolveVisibleChoiceGroup(gVp,d.step,false)?.id!="burn-erdtree-flame")throw new Exception("Choosing melina with unlit 73504 failed or hid radios: "+d.kind+"/"+d.step?.id);
+    if(!gVp.Choose("burn-erdtree-flame","frenzied-self",0))throw new Exception("Failed to switch to frenzied-self with unlit 73504");
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:true,f76510:true,f73504:false));
+    if(d.kind!="active"||d.step?.id!="native.grace.73504")throw new Exception("Switching to frenzied-self with unlit 73504 deadlocked instead of dispatching 73504: "+d.kind+"/"+d.step?.id);
+    d=Feed(gVp,()=>BurnSample(fBoss:true,f76509:true,f76510:true,f73504:true));
+    if(d.kind!="active"||d.step?.id!="ag.burn-erdtree.accept-frenzied")throw new Exception("Lighting 73504 did not resume accept-frenzied: "+d.kind+"/"+d.step?.id);
+   }
+   // R227 Ticket ext-20261210-121153-c25c3e1f: ending.ai3-frenzied / ai3.accept-flame MUST stay active/unblocked (choice==null)
+   // if the player chose 'melina' at burn-erdtree-flame, and MUST auto-complete if the player chose 'frenzied-self' and acquired flag 108 (+35000500).
+   {
+    var bfGroup=new GuideChoice("burn-erdtree-flame","烧树分支","可切换",new(){new("frenzied-self","受赐癫火","燃烧自己","108"),new("melina","常规烧树","梅琳娜点燃","110")});
+    var mBurn=new GuideModule("ag.burn-erdtree","burn",new[]{"m60_54_53_00"},true,"",new(){
+     S("native.grace.76510","76510"),
+     new GuideStep("ag.burn-erdtree.accept-frenzied","burn-frenzied",new("","all_flags_true","108,35000500","fixture",""),"ready",true,true,true,new[]{"fixture"},new[]{"native.grace.76510"},choice:new("burn-erdtree-flame","frenzied-self")),
+     S("story.melina.burn-erdtree","110") with{requires=new[]{"native.grace.76510"}}
+    });
+    var mAi3=new GuideModule("ending.ai3-frenzied","ai3",new[]{"m35_00_00_00"},true,"",new(){
+     new GuideStep("ai3.accept-flame","ai3-accept",new("","all_flags_true","108,35000500","fixture",""),"ready",true,true,true,new[]{"fixture"},Array.Empty<string>()),
+     S("ai3.hyetta.touch-request","35009206") with{requires=new[]{"ai3.accept-flame"}}
+    });
+    var ai3Lib=new GuideLibrary(1,"ai3",new(){new("ai3","ai3","","","",new[]{"ag.burn-erdtree","ending.ai3-frenzied"})},new(){mBurn,mAi3},choices:new(){bfGroup});
+    JsonElement Ai3Sample(bool f108=false,bool f35000500=false,bool f110=false,bool fHyetta=false){
+     var fl=new Dictionary<string,bool>{{"76510",true},{"108",f108},{"35000500",f35000500},{"110",f110},{"35009206",fHyetta}};
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,map="m35_00_00_00",flags=fl});
+    }
+    // Path (a): player chooses melina at burn-erdtree-flame -> burns Erdtree (110=true, 108=false) -> ending.ai3-frenzied / ai3.accept-flame remains active & unblocked!
+    var gMel=new FixedGuide(ai3Lib,Path.Combine(temp,"c25c-melina.json"));gMel.Initialize(0,"m60_54_53_00",null);
+    d=Feed(gMel,()=>Ai3Sample());
+    if(d.kind!="choice_pending"||gMel.PendingChoice?.id!="burn-erdtree-flame")throw new Exception("c25c3e1f (a): expected burn-erdtree-flame choice_pending: "+d.kind);
+    if(!gMel.Choose("burn-erdtree-flame","melina",0))throw new Exception("c25c3e1f (a): failed to choose melina");
+    d=Feed(gMel,()=>Ai3Sample(f110:true));
+    if(d.kind!="active"||d.step?.id!="ai3.accept-flame"||d.step.choice!=null)throw new Exception("c25c3e1f (a): choosing melina hid or blocked ending.ai3-frenzied/ai3.accept-flame: "+d.kind+"/"+d.step?.id);
+    // Path (b): player chooses frenzied-self -> acquires flag 108 + 35000500 -> burns Erdtree (110=true) -> ai3.accept-flame auto-completes and advances to ai3.hyetta.touch-request!
+    var gFr=new FixedGuide(ai3Lib,Path.Combine(temp,"c25c-frenzied.json"));gFr.Initialize(0,"m60_54_53_00",null);
+    d=Feed(gFr,()=>Ai3Sample());
+    if(!gFr.Choose("burn-erdtree-flame","frenzied-self",0))throw new Exception("c25c3e1f (b): failed to choose frenzied-self");
+    d=Feed(gFr,()=>Ai3Sample(f108:true,f35000500:true,f110:true));
+    if(d.kind!="active"||d.step?.id!="ai3.hyetta.touch-request"||!gFr.Completed.Any(x=>x.id=="ai3.accept-flame"))throw new Exception("c25c3e1f (b): frenzied-self (108=true) did not auto-complete ai3.accept-flame: "+d.kind+"/"+d.step?.id);
+   }
+   // R227 Ticket ext-20261210-111808-f3e33be4: Placidusax defeat auto-sets 71301 on the same tick as 13000830;
+   // farum.placidusax.grace-arrival (region_arrival + phaseFlags=[13000830]) MUST NOT complete during the fight,
+   // MUST be dispatched immediately after Placidusax dies (never raced past by story.roderika.after-burn or story.gideon.after-burn),
+   // and MUST advance to story.roderika.after-burn once the player walks to the central grace.
+   {
+    var mDrag=new GuideModule("farum.ah6-dragonlord","dragonlord",new[]{"m13_00_00_00"},true,"",new(){
+     S("farum.bosses.placidusax","13000830"),
+     S("native.grace.71301","71301") with{requires=new[]{"farum.bosses.placidusax"}},
+     new GuideStep("farum.placidusax.grace-arrival","placidusax-grace-arrival",new("","region_arrival","farum.placidusax.grace-center","fixture",""),"ready",true,true,true,new[]{"fixture"},new[]{"farum.bosses.placidusax"},phaseFlags:new[]{"13000830"}),
+     S("story.roderika.after-burn","11109275") with{requires=new[]{"farum.bosses.placidusax","farum.placidusax.grace-arrival"}},
+     S("story.gideon.after-burn","11109666")
+    });
+    var dragLib=new GuideLibrary(1,"drag",new(){new("drag","drag","","","",new[]{"farum.ah6-dragonlord"})},new(){mDrag});
+    JsonElement DragSample(bool fBoss,bool f71301,float x,float y,float z,bool fRod=false,bool fGid=false){
+     var fl=new Dictionary<string,bool>{{"13000830",fBoss},{"71301",f71301},{"11109275",fRod},{"11109666",fGid}};
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,map="m13_00_00_00",position=new{x,y,z},flags=fl});
+    }
+    var gDrag=new FixedGuide(dragLib,Path.Combine(temp,"f3e3-placidusax.json"));gDrag.Initialize(0,"m13_00_00_00",null);
+    // During boss fight, walking across arena center (14.94, 1009.61, 330.49) must NOT prematurely complete grace-arrival (phaseFlags 13000830==false).
+    // Step 12 samples spaced 2.0s apart (=24s > 20s initial settle window, <=3s so Reset() does not fire) to genuinely simulate a multi-minute boss fight!
+    for(int k=0;k<12;k++){tick+=9;d=gDrag.Evaluate(DragSample(false,false,14.94f,1009.61f,330.49f),stamp.AddMilliseconds(tick*200));}
+    if(d.kind!="active"||d.step?.id!="farum.bosses.placidusax")throw new Exception("f3e33be4: pre-defeat step should be placidusax: "+d.kind+"/"+d.step?.id);
+    // Boss dies while player stands at ticket click-context (-32.58, 1009.66, 428.64); 13000830 & 71301 flip true simultaneously!
+    // Feed tick-by-tick to verify NO intermediate tick races ahead to story.roderika.after-burn or story.gideon.after-burn!
+    for(int i=0;i<8;i++){
+     d=gDrag.Evaluate(DragSample(true,true,-32.58f,1009.66f,428.64f),stamp.AddMilliseconds(tick*200));
+     if(d.kind=="active"&&d.step?.id is "story.roderika.after-burn" or "story.gideon.after-burn")
+      throw new Exception("f3e33be4: debounce race skipped farum.placidusax.grace-arrival and dispatched "+d.step?.id+" on tick "+i);
+    }
+    if(d.kind!="active"||d.step?.id!="farum.placidusax.grace-arrival")throw new Exception("f3e33be4: post-defeat step must be farum.placidusax.grace-arrival, got "+d.kind+"/"+d.step?.id);
+    // Player walks to central grace (14.94, 1009.61, 330.49) -> completes grace-arrival and advances to story.roderika.after-burn.
+    d=Feed(gDrag,()=>DragSample(true,true,14.94f,1009.61f,330.49f));
+    if(d.kind!="active"||d.step?.id!="story.roderika.after-burn")throw new Exception("f3e33be4: reaching central grace did not advance to story.roderika.after-burn: "+d.kind+"/"+d.step?.id);
+    // R227 review guard check (genuinely past 20s settle window): (1) a phased step whose flag is transiently unknown MUST NOT stall ready steps;
+    // (2) a manually skipped unsettled phased step waking up on the exact same tick g.step1 completes MUST NOT stall progression in waiting!
+    var mGuard=new GuideModule("guard.settle","guard",new[]{"m13_00_00_00"},true,"",new(){
+     S("g.step1","5001"),
+     S("g.phased","5002") with{phaseFlags=new[]{"5003"}},
+     S("g.step3","5004")
+    });
+    var guardLib=new GuideLibrary(1,"gl",new(){new("gl","gl","","","",new[]{"guard.settle"})},new(){mGuard});
+    var gGuard=new FixedGuide(guardLib,Path.Combine(temp,"f3e3-guard.json"));gGuard.Initialize(0,"m13_00_00_00",null);
+    JsonElement GuardSample(bool f1,bool? f2,bool fPhase,bool f3){
+     var fl=new Dictionary<string,bool>{{"5001",f1},{"5003",fPhase},{"5004",f3}};
+     if(f2.HasValue)fl["5002"]=f2.Value;
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,map="m13_00_00_00",flags=fl});
+    }
+    for(int k=0;k<12;k++){tick+=9;d=gGuard.Evaluate(GuardSample(true,null,true,false),stamp.AddMilliseconds(tick*200));}
+    if(d.kind!="active"||d.step?.id!="g.step3")throw new Exception("f3e33be4 guard: transient unknown phased step stalled ready g.step3: "+d.kind+"/"+d.step?.id);
+    var gSkip=new FixedGuide(guardLib,Path.Combine(temp,"f3e3-skip.json"));gSkip.Initialize(0,"m13_00_00_00",null);
+    for(int k=0;k<12;k++){tick+=9;d=gSkip.Evaluate(GuardSample(false,false,false,false),stamp.AddMilliseconds(tick*200));}
+    if(d.kind!="active"||d.step?.id!="g.step1")throw new Exception("f3e33be4 skip setup expected g.step1: "+d.kind+"/"+d.step?.id);
+    if(!gSkip.SkipManually("g.phased",0))throw new Exception("f3e33be4 skip setup failed SkipManually");
+    for(int i=0;i<6;i++){
+     d=gSkip.Evaluate(GuardSample(true,false,true,false),stamp.AddMilliseconds(tick*200));
+     if(d.kind=="waiting")throw new Exception("f3e33be4 guard: manually skipped phased step stalled guide in waiting on tick "+i);
+    }
+    if(d.kind!="active"||d.step?.id!="g.step3")throw new Exception("f3e33be4 skip expected g.step3, got "+d.kind+"/"+d.step?.id);
    }
    // Library validation.
    void Bad(GuideLibrary bad,string what){try{FixedGuide.Validate(bad);}catch(Exception){return;}throw new Exception("Library validation accepted "+what);}

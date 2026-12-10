@@ -119,7 +119,7 @@ sealed partial class FixedGuide {
   disabled.Remove("story_and_quests");
   if (disabled.Count == 0 || collectionCatalog == null) return;
 
-  var all = Library.modules.SelectMany(m => m.steps).ToDictionary(s => s.id);
+  var all = stepsById;
   var q = new Stack<string>();
   foreach (var mod in Library.modules) {
    foreach (var s in mod.steps) {

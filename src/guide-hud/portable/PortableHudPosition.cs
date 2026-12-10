@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -7,10 +11,11 @@ using System.Windows.Media;
 namespace GuideTestHud;
 
 /// <summary>
-/// Win32 same-coordinate-space HUD positioning & clamping for portable releases.
-/// Uses MonitorFromWindow + GetMonitorInfoW + GetClientRect/ClientToScreen + GetWindowRect + SetWindowPos
+/// Win32 same-coordinate-space HUD positioning &amp; clamping for portable releases,
+/// including one-click magnetic top-right snapping to a secondary monitor.
+/// Uses EnumDisplayMonitors + MonitorFromWindow + GetMonitorInfoW + GetDpiForMonitor + SetWindowPos
 /// so all rectangles share the exact same Win32 coordinate space regardless of DPI scaling (100%–200%),
-/// multi-monitor mixed-DPI setups, negative monitor coordinates, windowed game bounds, or VM display resizes.
+/// multi-monitor mixed-DPI setups, negative monitor coordinates, windowed game bounds, or display resizes.
 /// </summary>
 internal static class PortableHudPosition
 {
@@ -20,6 +25,59 @@ internal static class PortableHudPosition
         public int Height => Bottom - Top;
     }
 
+    internal readonly record struct MonitorEntry(IntPtr Handle, ScreenBox Work, ScreenBox Full, bool IsPrimary, double ScaleX, double ScaleY);
+
+    internal sealed record DisplayPreference(string mode, int secondaryIndex = 0);
+
+    private static readonly object PrefLock = new();
+    private static DisplayPreference? cachedPref;
+    private static volatile bool dockedOnSecondary;
+
+    /// <summary>True when the HUD is currently snapped to a secondary (non-game) monitor.</summary>
+    internal static bool IsDockedOnSecondary => dockedOnSecondary;
+
+    internal static DisplayPreference LoadPreference(string root)
+    {
+        lock (PrefLock)
+        {
+            if (cachedPref != null) return cachedPref;
+            try
+            {
+                var p = Path.Combine(root, "hud-display-settings.json");
+                if (File.Exists(p))
+                {
+                    var parsed = JsonSerializer.Deserialize<DisplayPreference>(File.ReadAllText(p));
+                    if (parsed != null && (parsed.mode == "secondary" || parsed.mode == "game"))
+                    {
+                        cachedPref = new DisplayPreference(parsed.mode, Math.Max(0, parsed.secondaryIndex));
+                        return cachedPref;
+                    }
+                }
+            }
+            catch { }
+            cachedPref = new DisplayPreference("game", 0);
+            return cachedPref;
+        }
+    }
+
+    internal static void SavePreference(string root, DisplayPreference pref)
+    {
+        var clean = new DisplayPreference(pref.mode == "secondary" ? "secondary" : "game", Math.Max(0, pref.secondaryIndex));
+        lock (PrefLock) cachedPref = clean;
+        try
+        {
+            var p = Path.Combine(root, "hud-display-settings.json");
+            HudUiPerf.WriteTextAtomicAsync(p, JsonSerializer.Serialize(clean));
+        }
+        catch { }
+    }
+
+    internal static void ResetPreferenceCacheForTests()
+    {
+        lock (PrefLock) cachedPref = null;
+        dockedOnSecondary = false;
+    }
+
     internal static (int X, int Y) ComputeClampedOrigin(
         ScreenBox monitorWork,
         ScreenBox monitorFull,
@@ -27,12 +85,28 @@ internal static class PortableHudPosition
         int windowWidthPx,
         int windowHeightPx,
         double dpiScaleX,
-        double dpiScaleY)
+        double dpiScaleY,
+        bool magneticSecondaryTopRight = false)
     {
         var sx = dpiScaleX > 0.25 && double.IsFinite(dpiScaleX) ? dpiScaleX : 1.0;
         var sy = dpiScaleY > 0.25 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
         var w = Math.Max(100, windowWidthPx);
         var h = Math.Max(100, windowHeightPx);
+
+        if (magneticSecondaryTopRight)
+        {
+            // Magnetic top-right snap inside the secondary monitor's work area (clears taskbar, hugs top-right corner tightly).
+            var snapEdgeX = Math.Max(4, (int)Math.Round(6 * sx));
+            var snapEdgeY = Math.Max(4, (int)Math.Round(6 * sy));
+            var sMinX = monitorWork.Left + snapEdgeX;
+            var sMaxX = Math.Max(sMinX, monitorWork.Right - w - snapEdgeX);
+            var sX = Math.Clamp(monitorWork.Right - w - snapEdgeX, sMinX, sMaxX);
+
+            var sMinY = monitorWork.Top + snapEdgeY;
+            var sMaxY = Math.Max(sMinY, monitorWork.Bottom - h - snapEdgeY);
+            var sY = Math.Clamp(monitorWork.Top + snapEdgeY, sMinY, sMaxY);
+            return (sX, sY);
+        }
 
         var anchor = monitorWork;
         if (gameClient is { } gc && gc.Width >= 640 && gc.Height >= 360)
@@ -66,7 +140,123 @@ internal static class PortableHudPosition
         return (x, y);
     }
 
-    internal static void ClampWindow(Window win, ref string lastSignature)
+    internal static (MonitorEntry target, bool isSecondary, int secondaryCount, int activeSecondaryIndex) SelectTargetMonitor(
+        IReadOnlyList<MonitorEntry> allMonitors,
+        IntPtr gameMonitorHandle,
+        DisplayPreference pref)
+    {
+        if (allMonitors == null || allMonitors.Count == 0)
+            throw new InvalidOperationException("No monitors available");
+
+        var gameMon = allMonitors.FirstOrDefault(m => m.Handle == gameMonitorHandle);
+        if (gameMon.Handle == IntPtr.Zero)
+            gameMon = allMonitors.FirstOrDefault(m => m.IsPrimary);
+        if (gameMon.Handle == IntPtr.Zero)
+            gameMon = allMonitors[0];
+
+        var secondaries = allMonitors
+            .Where(m => m.Handle != gameMon.Handle)
+            .OrderBy(m => m.Full.Left)
+            .ThenBy(m => m.Full.Top)
+            .ToList();
+
+        if (pref.mode == "secondary" && secondaries.Count > 0)
+        {
+            var idx = Math.Abs(pref.secondaryIndex) % secondaries.Count;
+            return (secondaries[idx], true, secondaries.Count, idx);
+        }
+
+        return (gameMon, false, secondaries.Count, -1);
+    }
+
+    internal static DisplayPreference NextPreference(DisplayPreference current, int secondaryCount)
+    {
+        if (secondaryCount <= 0)
+            return new DisplayPreference("game", 0);
+        if (current.mode != "secondary")
+            return new DisplayPreference("secondary", 0);
+        var nextIdx = current.secondaryIndex + 1;
+        if (nextIdx < secondaryCount)
+            return new DisplayPreference("secondary", nextIdx);
+        return new DisplayPreference("game", 0);
+    }
+
+    internal static int SecondaryMonitorCount(IntPtr selfHwnd)
+    {
+        try
+        {
+            var mons = EnumerateMonitors();
+            if (mons.Count <= 1) return 0;
+            IntPtr gameHwnd = IntPtr.Zero;
+            using (var game = KnownBuilds.FirstLiveGame())
+                gameHwnd = game?.MainWindowHandle ?? IntPtr.Zero;
+            var baseHwnd = gameHwnd != IntPtr.Zero ? gameHwnd : selfHwnd;
+            var hGameMon = baseHwnd != IntPtr.Zero ? MonitorFromWindow(baseHwnd, MONITOR_DEFAULTTONEAREST) : IntPtr.Zero;
+            var (_, _, secCount, _) = SelectTargetMonitor(mons, hGameMon, new DisplayPreference("game", 0));
+            return secCount;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// Cycles HUD target monitor (Game Screen -&gt; Secondary #1 [top-right magnetic] -&gt; ... -&gt; Game Screen).
+    /// Returns false when only a single monitor is detected.
+    /// </summary>
+    internal static bool CycleDisplayMonitor(Window win, string root, ref string lastSignature)
+    {
+        var selfHwnd = new WindowInteropHelper(win).Handle;
+        var secCount = SecondaryMonitorCount(selfHwnd);
+        if (secCount <= 0)
+        {
+            SavePreference(root, new DisplayPreference("game", 0));
+            lastSignature = "";
+            ClampWindow(win, ref lastSignature, root);
+            return false;
+        }
+        var cur = LoadPreference(root);
+        var next = NextPreference(cur, secCount);
+        SavePreference(root, next);
+        lastSignature = "";
+        ClampWindow(win, ref lastSignature, root);
+        return true;
+    }
+
+    private static List<MonitorEntry> EnumerateMonitors()
+    {
+        var list = new List<MonitorEntry>();
+        MonitorEnumProc cb = (IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data) =>
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfoW(hMon, ref mi))
+            {
+                var (sx, sy) = QueryMonitorDpiScale(hMon);
+                list.Add(new MonitorEntry(
+                    hMon,
+                    new ScreenBox(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom),
+                    new ScreenBox(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom),
+                    (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    sx,
+                    sy));
+            }
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero);
+        GC.KeepAlive(cb);
+        return list;
+    }
+
+    private static (double sx, double sy) QueryMonitorDpiScale(IntPtr hMon)
+    {
+        try
+        {
+            if (GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out var dx, out var dy) == 0 && dx >= 48 && dy >= 48)
+                return (dx / 96.0, dy / 96.0);
+        }
+        catch { }
+        return (1.0, 1.0);
+    }
+
+    internal static void ClampWindow(Window win, ref string lastSignature, string? root = null)
     {
         try
         {
@@ -74,8 +264,8 @@ internal static class PortableHudPosition
             if (selfHwnd == IntPtr.Zero) return;
 
             var dpi = VisualTreeHelper.GetDpi(win);
-            var sx = dpi.DpiScaleX > 0.25 ? dpi.DpiScaleX : 1.0;
-            var sy = dpi.DpiScaleY > 0.25 ? dpi.DpiScaleY : 1.0;
+            var curSx = dpi.DpiScaleX > 0.25 ? dpi.DpiScaleX : 1.0;
+            var curSy = dpi.DpiScaleY > 0.25 ? dpi.DpiScaleY : 1.0;
 
             IntPtr gameHwnd = IntPtr.Zero;
             ScreenBox? gameClient = null;
@@ -91,25 +281,61 @@ internal static class PortableHudPosition
                 }
             }
 
-            var targetHwnd = gameHwnd != IntPtr.Zero ? gameHwnd : selfHwnd;
-            var hMon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
-            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            if (hMon == IntPtr.Zero || !GetMonitorInfoW(hMon, ref mi))
-                return;
+            var pref = LoadPreference(root ?? Hud.Root);
+            var hBaseMon = MonitorFromWindow(gameHwnd != IntPtr.Zero ? gameHwnd : selfHwnd, MONITOR_DEFAULTTONEAREST);
 
-            var work = new ScreenBox(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom);
-            var full = new ScreenBox(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom);
+            ScreenBox work, full;
+            bool useSecondary = false;
+            int activeSecIdx = -1;
+            double targetSx = curSx, targetSy = curSy;
+            IntPtr targetMonHandle = hBaseMon;
+
+            var allMons = EnumerateMonitors();
+            if (allMons.Count > 0)
+            {
+                var (sel, isSec, _, secIdx) = SelectTargetMonitor(allMons, hBaseMon, pref);
+                targetMonHandle = sel.Handle;
+                work = sel.Work;
+                full = sel.Full;
+                useSecondary = isSec;
+                activeSecIdx = secIdx;
+                if (sel.ScaleX > 0.25 && sel.ScaleY > 0.25)
+                {
+                    targetSx = sel.ScaleX;
+                    targetSy = sel.ScaleY;
+                }
+            }
+            else
+            {
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                if (hBaseMon == IntPtr.Zero || !GetMonitorInfoW(hBaseMon, ref mi))
+                    return;
+                work = new ScreenBox(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom);
+                full = new ScreenBox(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom);
+            }
+
+            dockedOnSecondary = useSecondary;
 
             GetWindowRect(selfHwnd, out var selfRect);
             var rawW = selfRect.Right - selfRect.Left;
             var rawH = selfRect.Bottom - selfRect.Top;
             var dipW = win.ActualWidth > 0 ? win.ActualWidth : (double.IsNaN(win.Width) || win.Width <= 0 ? 404.0 : win.Width);
             var dipH = win.ActualHeight > 0 ? win.ActualHeight : (double.IsNaN(win.Height) || win.Height <= 0 ? win.MaxHeight : win.Height);
-            var winW = rawW >= 100 ? rawW : (int)Math.Ceiling(dipW * sx);
-            var winH = rawH >= 100 ? rawH : (int)Math.Ceiling(dipH * sy);
+            var hCurMon = MonitorFromWindow(selfHwnd, MONITOR_DEFAULTTONEAREST);
+            var crossDpiMove = hCurMon != targetMonHandle && (Math.Abs(targetSx - curSx) > 0.01 || Math.Abs(targetSy - curSy) > 0.01);
+            var winW = !crossDpiMove && rawW >= 100 ? rawW : (int)Math.Ceiling(dipW * targetSx);
+            var winH = !crossDpiMove && rawH >= 100 ? rawH : (int)Math.Ceiling(dipH * targetSy);
 
-            var (x, y) = ComputeClampedOrigin(work, full, gameClient, winW, winH, sx, sy);
-            var sig = $"{gameHwnd}|{work}|{gameClient}|{winW}x{winH}|{x},{y}";
+            var (x, y) = ComputeClampedOrigin(
+                work,
+                full,
+                useSecondary ? null : gameClient,
+                winW,
+                winH,
+                targetSx,
+                targetSy,
+                magneticSecondaryTopRight: useSecondary);
+            var sig = $"{(useSecondary ? "sec:" + activeSecIdx : "game:" + gameHwnd)}|{targetMonHandle}|{work}|{(useSecondary ? "none" : gameClient?.ToString())}|{winW}x{winH}|{x},{y}";
             if (sig == lastSignature && selfRect.Left == x && selfRect.Top == y)
                 return;
 
@@ -172,12 +398,85 @@ internal static class PortableHudPosition
             if (x < 100 + 12 || x + 404 > 2020 - 12 || y < 80)
                 throw new Exception($"Windowed game clamp failed: x={x}, y={y}");
         }
+
+        // 5. Secondary monitor magnetic top-right snap (right monitor, negative-X left monitor, top-taskbar work area)
+        {
+            var rightWork = new ScreenBox(3840, 0, 5760, 1040);
+            var rightFull = new ScreenBox(3840, 0, 5760, 1080);
+            var (rx, ry) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true);
+            if (rx != 5760 - 404 - 6 || ry != 6)
+                throw new Exception($"Right secondary magnetic snap mismatch: ({rx},{ry})");
+
+            var leftWorkTopTaskbar = new ScreenBox(-1920, 40, 0, 1080);
+            var leftFull = new ScreenBox(-1920, 0, 0, 1080);
+            var (lx, ly) = ComputeClampedOrigin(leftWorkTopTaskbar, leftFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true);
+            if (lx != -404 - 6 || ly != 46)
+                throw new Exception($"Left secondary magnetic snap mismatch: ({lx},{ly})");
+        }
+
+        // 6. Monitor selection & cycling across 1, 2, and 3 monitors
+        {
+            var mGame = new MonitorEntry((IntPtr)1, new ScreenBox(0, 0, 3840, 2120), new ScreenBox(0, 0, 3840, 2160), true, 1.5, 1.5);
+            var mSecA = new MonitorEntry((IntPtr)2, new ScreenBox(3840, 0, 5760, 1040), new ScreenBox(3840, 0, 5760, 1080), false, 1.0, 1.0);
+            var mSecB = new MonitorEntry((IntPtr)3, new ScreenBox(-2560, 0, 0, 1400), new ScreenBox(-2560, 0, 0, 1440), false, 1.25, 1.25);
+
+            // 1 monitor: secondary request falls back safely to game monitor
+            var (t1, isSec1, sc1, _) = SelectTargetMonitor(new[] { mGame }, (IntPtr)1, new DisplayPreference("secondary", 0));
+            if (t1.Handle != (IntPtr)1 || isSec1 || sc1 != 0)
+                throw new Exception("Single-monitor fallback failed");
+
+            // 2 monitors: game -> sec0 -> game
+            var p0 = new DisplayPreference("game", 0);
+            var p1 = NextPreference(p0, 1);
+            var p2 = NextPreference(p1, 1);
+            if (p1.mode != "secondary" || p1.secondaryIndex != 0 || p2.mode != "game")
+                throw new Exception($"2-monitor toggle cycle failed: {p1} -> {p2}");
+            var (t2, isSec2, sc2, idx2) = SelectTargetMonitor(new[] { mGame, mSecA }, (IntPtr)1, p1);
+            if (t2.Handle != (IntPtr)2 || !isSec2 || sc2 != 1 || idx2 != 0)
+                throw new Exception("2-monitor secondary selection failed");
+
+            // 3 monitors: deterministic left-to-right ordering (mSecB [-2560..0] then mSecA [3840..5760])
+            var (t3a, _, sc3, idx3a) = SelectTargetMonitor(new[] { mGame, mSecA, mSecB }, (IntPtr)1, new DisplayPreference("secondary", 0));
+            var (t3b, _, _, idx3b) = SelectTargetMonitor(new[] { mGame, mSecA, mSecB }, (IntPtr)1, new DisplayPreference("secondary", 1));
+            if (sc3 != 2 || t3a.Handle != (IntPtr)3 || idx3a != 0 || t3b.Handle != (IntPtr)2 || idx3b != 1)
+                throw new Exception("3-monitor deterministic secondary ordering failed");
+            var c1 = NextPreference(new DisplayPreference("secondary", 0), 2);
+            var c2 = NextPreference(c1, 2);
+            if (c1.mode != "secondary" || c1.secondaryIndex != 1 || c2.mode != "game")
+                throw new Exception($"3-monitor cycle failed: {c1} -> {c2}");
+        }
+
+        // 7. Display preference persistence round-trip
+        {
+            var tmpDir = Path.Combine(Path.GetTempPath(), "wg-hud-disp-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                ResetPreferenceCacheForTests();
+                if (LoadPreference(tmpDir).mode != "game") throw new Exception("Default display preference must be game");
+                var prefPath = Path.Combine(tmpDir, "hud-display-settings.json");
+                File.WriteAllText(prefPath, JsonSerializer.Serialize(new DisplayPreference("secondary", 1)));
+                ResetPreferenceCacheForTests();
+                var loaded = LoadPreference(tmpDir);
+                if (loaded.mode != "secondary" || loaded.secondaryIndex != 1)
+                    throw new Exception($"Display preference reload mismatch: {loaded}");
+            }
+            finally
+            {
+                ResetPreferenceCacheForTests();
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
     }
 
     private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const uint MONITORINFOF_PRIMARY = 1;
+    private const int MDT_EFFECTIVE_DPI = 0;
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
+
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }
@@ -194,8 +493,10 @@ internal static class PortableHudPosition
         public uint dwFlags;
     }
 
+    [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);

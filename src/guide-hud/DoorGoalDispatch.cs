@@ -1,40 +1,64 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
 namespace GuideTestHud;
 sealed class DoorGoalDispatch {
+ sealed record StateRule(string flag,bool expected,string operationStepId);
  string owner="",operation="";int? slot;DateTimeOffset ignoreBefore;readonly string file,stateFile;
+ DateTime lastStateWriteUtc=DateTime.MinValue;long lastStateLength=-1;
+ Dictionary<string,List<StateRule>> stateRulesByGoal=new(StringComparer.Ordinal);
+ DateTime lastStatusWriteUtc=DateTime.MinValue;long lastStatusLength=-1;
  public DoorGoalDispatch(string? statusFile=null,string? statesFile=null){file=statusFile??Path.Combine(Hud.Root,"offline-navigation-status.json");stateFile=statesFile??Path.Combine(Hud.Root,"data/guides/state-navigation.json");}
+ Dictionary<string,List<StateRule>> GetStateRules(){
+  if(!File.Exists(stateFile)){if(stateRulesByGoal.Count>0)stateRulesByGoal=new(StringComparer.Ordinal);lastStateWriteUtc=DateTime.MinValue;lastStateLength=-1;return stateRulesByGoal;}
+  var info=new FileInfo(stateFile);
+  if(info.LastWriteTimeUtc==lastStateWriteUtc&&info.Length==lastStateLength)return stateRulesByGoal;
+  var next=new Dictionary<string,List<StateRule>>(StringComparer.Ordinal);
+  using var states=JsonDocument.Parse(File.ReadAllText(stateFile));
+  foreach(var rule in states.RootElement.GetProperty("rules").EnumerateArray()){
+   var sr=new StateRule(rule.GetProperty("flag").GetString()!,rule.GetProperty("value").GetBoolean(),rule.GetProperty("operationStepId").GetString()!);
+   foreach(var gid in rule.GetProperty("goalIds").EnumerateArray()){
+    var g=gid.GetString();if(string.IsNullOrEmpty(g))continue;
+    if(!next.TryGetValue(g,out var bucket)){bucket=new List<StateRule>();next[g]=bucket;}
+    bucket.Add(sr);
+   }
+  }
+  stateRulesByGoal=next;lastStateWriteUtc=info.LastWriteTimeUtc;lastStateLength=info.Length;
+  return stateRulesByGoal;
+ }
  public FixedDecision Resolve(FixedGuide guide,FixedDecision decision,JsonElement sample){
   if(decision.step==null||decision.kind!="active"){owner="";operation="";return decision;}
   // Reversible mechanisms are checked from their actual state; skipping a
   // guide checkbox cannot make the inverted/normal level physically exist.
-  var statePath=stateFile;
-  if(File.Exists(statePath)){
-   using var states=JsonDocument.Parse(File.ReadAllText(statePath));
-   foreach(var rule in states.RootElement.GetProperty("rules").EnumerateArray()){
-    if(!rule.GetProperty("goalIds").EnumerateArray().Any(x=>x.GetString()==decision.step.id))continue;
-    var flag=rule.GetProperty("flag").GetString()!;var expected=rule.GetProperty("value").GetBoolean();
-    if(!sample.TryGetProperty("flags",out var fs)||!fs.TryGetProperty(flag,out var v)||v.ValueKind is not (JsonValueKind.True or JsonValueKind.False))return decision with{kind="waiting",step=null,message="正在读取门或机关实际状态，暂不指向未确认通路"};
-    if(v.GetBoolean()!=expected){var id=rule.GetProperty("operationStepId").GetString();var stateAction=guide.Library.modules.SelectMany(m=>m.steps).Single(x=>x.id==id);if(stateAction.requires.Any(required=>!guide.Completed.Any(x=>x.id==required)))return decision with{kind="prerequisites_pending",step=null,message="此操作需要先完成："+guide.PrerequisiteNames(stateAction)};return decision with{step=stateAction,next=new(){decision.step},message="先完成门或机关操作，确认后继续："+decision.step.title};}
+  if(GetStateRules().TryGetValue(decision.step.id,out var matchedRules)){
+   for(var ri=0;ri<matchedRules.Count;ri++){
+    var rule=matchedRules[ri];
+    if(!sample.TryGetProperty("flags",out var fs)||!fs.TryGetProperty(rule.flag,out var v)||v.ValueKind is not (JsonValueKind.True or JsonValueKind.False))return decision with{kind="waiting",step=null,message="正在读取门或机关实际状态，暂不指向未确认通路"};
+    if(v.GetBoolean()!=rule.expected){var stateAction=guide.StepsById[rule.operationStepId];if(stateAction.requires.Any(required=>!guide.Completed.Any(x=>x.id==required)))return decision with{kind="prerequisites_pending",step=null,message="此操作需要先完成："+guide.PrerequisiteNames(stateAction)};return decision with{step=stateAction,next=new(){decision.step},message="先完成门或机关操作，确认后继续："+decision.step.title};}
    }
   }
-  if(owner!=decision.step.id||slot!=guide.CurrentSlot){owner=decision.step.id;operation="";slot=guide.CurrentSlot;ignoreBefore=DateTimeOffset.UtcNow;}
+  if(owner!=decision.step.id||slot!=guide.CurrentSlot){owner=decision.step.id;operation="";slot=guide.CurrentSlot;ignoreBefore=DateTimeOffset.UtcNow;lastStatusWriteUtc=DateTime.MinValue;lastStatusLength=-1;}
   if(operation.Length==0){
-   try{using var doc=JsonDocument.Parse(File.ReadAllText(file));var state=doc.RootElement;var at=state.GetProperty("at").GetDateTimeOffset();
+   try{
+    if(!File.Exists(file))return decision;
+    var info=new FileInfo(file);
+    if(info.LastWriteTimeUtc==lastStatusWriteUtc&&info.Length==lastStatusLength)return decision;
+    lastStatusWriteUtc=info.LastWriteTimeUtc;lastStatusLength=info.Length;
+    using var doc=JsonDocument.Parse(File.ReadAllText(file));var state=doc.RootElement;var at=state.GetProperty("at").GetDateTimeOffset();
     if(at<=ignoreBefore||DateTimeOffset.UtcNow-at>TimeSpan.FromSeconds(6)||state.GetProperty("goal").GetString()!=owner)return decision;
     if(state.GetProperty("result").TryGetProperty("gateOperation",out var op)&&op.GetProperty("ownerGoal").GetString()==owner)operation=op.GetProperty("stepId").GetString()??"";
    }catch{return decision;}
   }
-  var step=guide.Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==operation);
-  if(step==null||guide.Completed.Any(s=>s.id==step.id)){operation="";return decision;}
-  if(guide.ManualSkipped.Any(s=>s.id==step.id)){operation="";return decision;}
-  var action=step;var visited=new System.Collections.Generic.HashSet<string>();
+  if(operation.Length==0||!guide.StepsById.TryGetValue(operation,out var step)){operation="";return decision;}
+  if(guide.Completed.Any(s=>s.id==step.id)){operation="";return decision;}
+  if(guide.IsManuallySkipped(step.id)){operation="";return decision;}
+  var action=step;var visited=new HashSet<string>();
   while(visited.Add(action.id)){
-   var dependency=action.requires.FirstOrDefault(id=>!guide.Completed.Any(s=>s.id==id)&&!guide.ManualSkipped.Any(s=>s.id==id));
+   var dependency=action.requires.FirstOrDefault(id=>!guide.Completed.Any(s=>s.id==id)&&!guide.IsManuallySkipped(id));
    if(dependency==null)break;
-   action=guide.Library.modules.SelectMany(m=>m.steps).Single(s=>s.id==dependency);
+   action=guide.StepsById[dependency];
   }
   return decision with{step=action,next=action.id==step.id?new(){decision.step}:new(){step,decision.step},message="先完成开门／机关目标，确认开启后自动返回："+decision.step.title};
  }

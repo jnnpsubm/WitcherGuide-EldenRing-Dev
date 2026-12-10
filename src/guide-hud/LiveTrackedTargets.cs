@@ -279,6 +279,22 @@ sealed class LiveTrackedTargetTracker {
   var rdDead=tracker.Resolve(enemyOrig,deadShot,out var hDead,out var lDead,23000);
   if(lDead||!hDead.Contains("坐赐福刷新"))throw new Exception("Dead enemy without ground orb did not warn player to rest at grace");
 
-  Console.WriteLine("9 HUD live tracked target & enemy drop resolver checks passed");
+  // 9. R226 Ticket ext-20261209-182824-edcbd829: shipped native.pickup.1048557900 (Flowing Curved Sword carriage) has live tracking enabled (patrolRouteToTerminal=false)
+  var shippedPath=Path.Combine(Hud.Root,"data/guides/live-tracked-targets.json");
+  if(File.Exists(shippedPath)){
+   using var shippedDoc=JsonDocument.Parse(File.ReadAllText(shippedPath));
+   var shippedRows=shippedDoc.RootElement.GetProperty("targets").Deserialize<LiveTrackedTargetSource[]>();
+   var sfSpec=shippedRows?.FirstOrDefault(t=>t.stepId=="native.pickup.1048557900");
+   if(sfSpec==null||sfSpec.patrolRouteToTerminal||sfSpec.primaryEntityId!=1248550300||MathF.Abs(sfSpec.spawnPosition[0]-(-280.917f))>1f)
+    throw new Exception("R226 #4 native.pickup.1048557900 must have live carriage tracking enabled with true MSB spawnPosition");
+   var sfTracker=new LiveTrackedTargetTracker(new[]{sfSpec},enemyMeta);
+   var sfOrig=new[]{new WorldTarget(sfSpec.stepId,sfSpec.map,sfSpec.spawnPosition,"item")};
+   var sfLive=JsonSerializer.SerializeToElement(new{liveTrackedTargets=new[]{new{stepId=sfSpec.stepId,map=sfSpec.world,position=new[]{12300f,1280f,14200f},state="live"}}});
+   var sfRes=sfTracker.Resolve(sfOrig,sfLive,out _,out var sfIsLive,24000);
+   if(!sfIsLive||sfRes[0].map!=sfSpec.world||sfRes[0].position[2]!=14200f)
+    throw new Exception("R226 #4 native.pickup.1048557900 failed to lock onto live carriage position");
+  }
+
+  Console.WriteLine("10 HUD live tracked target & enemy drop resolver checks passed");
  }
 }

@@ -2358,6 +2358,10 @@ def _load_connections_once():
                             "codex.fw-m3008.c1-collapse-to-c4",
                             "codex.fw-m3008.c4-guillotine-to-c5",
                             "claude.m21_01-zy-p14-hyde-lift-top",
+                            "claude.fw-20261101-211027-35007030",
+                            "claude.m42_00-zy-forge-ramp.jump-0",
+                            "claude.m42_00-zy-forge-ramp.step-up",
+                            "claude.m42_00-zy-forge-ramp.jump-1",
                         )
                     ):
                         kept_m.append(c)
@@ -4382,14 +4386,23 @@ def plan_ernav_corridor(
                         if _lid and _lid not in _seen_lids and isinstance(_fp, (list, tuple)) and len(_fp) == 3 and isinstance(_tp, (list, tuple)) and len(_tp) == 3:
                             _seen_lids.add(_lid)
                             _lift_cands.append((_lid, [float(x) for x in _fp], [float(x) for x in _tp], [float(x) for x in _pc] if isinstance(_pc, (list, tuple)) and len(_pc) == 2 else None))
+                _live_lift_states = {
+                    str(_rl.get("id") or ""): str(_rl.get("state") or "unknown")
+                    for _rl in (req.get("lifts") or ())
+                    if isinstance(_rl, dict) and _rl.get("id")
+                }
                 _best_landing = None
                 _best_ld = 1e9
                 for _lid, _fp, _tp, _pc in _lift_cands:
                     _px = _pc[0] if _pc is not None else 0.5 * (_fp[0] + _tp[0])
                     _pz = _pc[1] if _pc is not None else 0.5 * (_fp[2] + _tp[2])
                     _dh_plat = math.hypot(_st_lp[0] - _px, _st_lp[2] - _pz)
-                    if _dh_plat <= 7.0:
-                        for _endp in (_fp, _tp):
+                    _max_dh = 7.0 if _pc is not None else 2.8
+                    _lst = _live_lift_states.get(_lid, "unknown")
+                    if _dh_plat <= _max_dh and _lst != "locked":
+                        for _floor_tag, _endp in (("a", _fp), ("b", _tp)):
+                            if (_lst == "a" and _floor_tag == "b") or (_lst == "b" and _floor_tag == "a"):
+                                continue
                             if abs(_st_lp[1] - _endp[1]) <= 1.5:
                                 _d_end = math.dist(_st_lp, _endp)
                                 if _d_end < _best_ld:
@@ -5733,12 +5746,14 @@ def plan_ernav_overworld(
     if not isinstance(req, dict):
         return None
     # R226 RAM audit: when actively routing in overworld, evict idle mega-dungeon graphs (>350 MB,
-    # e.g. m11_00 676 MB / m15_00 355 MB) from _CACHE so they don't stack atop the ~1.75 GB overworld cache.
-    if _CACHE:
-        _d_before = len(_CACHE)
-        if sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()) > 350 * 1024 * 1024:
+    # e.g. m11_00 676 MB / m15_00 355 MB) from _CACHE and _COMBINED_CACHE so they don't stack atop ~1.75 GB overworld cache.
+    if _CACHE or _COMBINED_CACHE:
+        _d_before = len(_CACHE) + len(_COMBINED_CACHE)
+        _total_d_bytes = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()) + sum(_dungeon_mesh_bytes(m) for m in _COMBINED_CACHE.values())
+        if _total_d_bytes > 350 * 1024 * 1024:
+            _COMBINED_CACHE.clear()
             _evict_dungeon_cache(protect_map=None, max_entries=1, max_bytes=350 * 1024 * 1024, min_keep=0)
-            if len(_CACHE) < _d_before:
+            if (len(_CACHE) + len(_COMBINED_CACHE)) < _d_before:
                 import gc as _gc_ow
                 _gc_ow.collect()
     map_id = str(req.get("map") or "").strip()
