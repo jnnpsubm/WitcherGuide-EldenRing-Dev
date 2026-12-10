@@ -26,7 +26,7 @@ sealed partial class Hud {
   ClearAfterManualChange();choiceUiKey="";state.Text=UiI18n.T("已选择：","Selected: ")+UiI18n.ChoiceOptionText(group,option).title;Log("fixed_guide_choice",new{group=group.id,option=option.id,slot,source="user_choice_no_game_write"});
  }
  void UpdateChoicePanel(GuideStep? activeStep=null){
-  var groups=fixedGuide.Choices.Where(fixedGuide.IsChoiceInteractive).ToArray();choiceHistory.Visibility=groups.Length>0?Visibility.Visible:Visibility.Collapsed;
+  var groups=fixedGuide.Choices.Where(fixedGuide.IsChoiceInteractive).ToArray();HudUiPerf.SetVisibility(choiceHistory,groups.Length>0?Visibility.Visible:Visibility.Collapsed);
   var group=ResolveVisibleChoiceGroup(fixedGuide,activeStep,showFixedOverview);var slot=fixedGuide.CurrentSlot;
   var saved=group!=null?fixedGuide.SavedChoice(group.id):null;
   var key=group==null?"":UiI18n.Language+":"+group.id+":"+slot+":"+(saved??"-");

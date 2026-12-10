@@ -1,4 +1,4 @@
-# WitcherGuide for ELDEN RING / 女巫的指引 — Dev & Early Testing (`v0.2.10-alpha`)
+# WitcherGuide for ELDEN RING / 女巫的指引 — Dev & Early Testing (`v0.2.11-alpha`)
 
 **Author / 作者:** Floundering Musician (鱼店音乐人)  
 **Showcase Video / 演示视频:** https://www.youtube.com/watch?v=u2s9sCck4_A  
@@ -8,27 +8,30 @@
 
 ## English · Download, Upgrade & Coexisting With Other Mods
 
-### Upgrading Existing Installs (`v0.2.0-alpha` – `v0.2.9-alpha` → `v0.2.10-alpha`)
-- Download **`WitcherGuide-Update-v0.2.10-alpha.zip`** (`427.39 MiB`) from [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases).
+### Upgrading Existing Installs (`v0.2.0-alpha` – `v0.2.10-alpha` → `v0.2.11-alpha`)
+- Download **`WitcherGuide-Update-v0.2.11-alpha.zip`** (`427.49 MiB`) from [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases).
 - Close **ELDEN RING** (`eldenring.exe`) completely. `Apply-Update.bat` **automatically closes** WitcherGuide's own companion tools (`EldenSaveHotkeys.exe`, `GuideTestHud.exe`, `MemoryProbe.exe`, `WitcherGuide.exe`, `WitcherGuide-Settings.exe`) before copying files, while strictly refusing to force-close a running game.
-- **Option 1 (Recommended — Standalone Temp Folder):** Extract the ZIP to any temporary folder (e.g. beside your `WitcherGuide/` folder) and double-click **`Apply-Update.bat`** (plaintext auditable PowerShell script — **zero unsigned updater `.exe`**). It auto-detects a sibling/parent `WitcherGuide/` folder or opens a folder picker, verifies ELDEN RING is closed, auto-closes companion tray/HUD processes, preserves `runtime/` and `user-config.json`, applies all `141` updated files, and verifies SHA-256 checksums before and after copying.
-- **Option 2 (Direct In-Place Overwrite):** Extract the ZIP directly into your existing `WitcherGuide/` root folder (replace all files; the ZIP excludes `runtime/` and `user-config.json`), then double-click **`Apply-Update.bat`** inside `WitcherGuide/` to verify all `141` updated files.
+- **Option 1 (Recommended — Standalone Temp Folder):** Extract the ZIP to any temporary folder (e.g. beside your `WitcherGuide/` folder) and double-click **`Apply-Update.bat`** (plaintext auditable PowerShell script — **zero unsigned updater `.exe`**). It auto-detects a sibling/parent `WitcherGuide/` folder or opens a folder picker, verifies ELDEN RING is closed, auto-closes companion tray/HUD processes, preserves `runtime/` and `user-config.json`, applies all `145` updated files, and verifies SHA-256 checksums before and after copying.
+- **Option 2 (Direct In-Place Overwrite):** Extract the ZIP directly into your existing `WitcherGuide/` root folder (replace all files; the ZIP excludes `runtime/` and `user-config.json`), then double-click **`Apply-Update.bat`** inside `WitcherGuide/` to verify all `145` updated files.
 
 ### Fresh Install (New Users)
-- Download **`WitcherGuide-v0.2.2-alpha.7z.001`** (`1.46 GiB`) and **`WitcherGuide-v0.2.2-alpha.7z.002`** (`1.10 GiB`) from the `v0.2.2-alpha` release into the same folder, extract `.001` with **7-Zip** → `WitcherGuide/`, and then apply **`WitcherGuide-Update-v0.2.10-alpha.zip`** (`Apply-Update.bat`).
+- Download **`WitcherGuide-v0.2.2-alpha.7z.001`** (`1.46 GiB`) and **`WitcherGuide-v0.2.2-alpha.7z.002`** (`1.10 GiB`) from the `v0.2.2-alpha` release into the same folder, extract `.001` with **7-Zip** → `WitcherGuide/`, and then apply **`WitcherGuide-Update-v0.2.11-alpha.zip`** (`Apply-Update.bat`).
 
-### What's New in `v0.2.10-alpha`
-- **Cumulative `R224r2 + R225r3` Release (`5,618` Portable Ready Steps, `5,509/5,589 = 98.57%` Strict ERNav Census, `14/14` Enabled Gate Suites PASS; `fieldVerified = 0` for new changes pending live playtest):**
-- **Systemic Root-Cause Fixes for Production-Mode Disconnects & Teleport Loops (`ERNAV_DEV_STRICT=0`):**
-  - **24 Waived Ruin Cellar Stone Doors (`AEG004_970`) Pass-Through Bridge (`eb81911e` & 6 Cellar Rooms):** Restores unconditional bidirectional pass-through bridges across all 24 single-press ruin cellar doors (`waived-cellar-doors.json`) and waives `AEG004_970` in `incremental_rebake_overworld.py`, fixing `Inescapable Frenzy` (`1047557900`), `Sword of St. Trina` (`1047407910`), `Meteoric Ore Blade` (`1047387910`), `Rock Sling` (`1048397900`), `Perfumer's Talisman` (`altus.1036527010`), and `Sorceress Sellen` (`east.sellen-study`) under live `navblocks-prod` (`ERNAV_DEV_STRICT=0`).
-  - **Reviewed-Surface Link Attachment & `R223` Masking Regression Fix (`8d6e3f61`):** Fixes curated link endpoints on authored `source-reviewed-surfaces.json` patches being stolen by unrelated lower rock polygons (`ernav_router.py`), and restricts `ernav-block-3` reviewed-surface masking to cells actually inside solid walls so open-air rock/pillar ledges (e.g. Snowfield grave pillars `1050557800`) remain intact.
-  - **Missing Production Overworld Tiles & Mountaintops / Sol Castle / Top-5 Dungeon Rebakes:** Promoted `t51_52`, `t41_34`, `t51_37`, `t52_40` into `navblocks-prod`, rebaked Castle Sol (`t51_57`/`t51_58`, architectural wall clips `34 -> 0`), Guardians' Garrison (`t52_55`, `aa11d18d`/`0c2c0be8` architectural clips `-> 0`), `t50_56` (`3b673aea`), and Top-5 dungeons (`m41_02`, `m41_01`, `m13_00` Maliketh arena zigzag `376.97m -> 218.76m`, `m43_01`, `m25_00`; `97/97` read-only audit unexported instances reduced `2,940 -> 698` across `22/97 -> 17/97` dungeons). Honest disclosure: `17/97` formal dungeons (`698` instances) and `4` `true_solid_asset_blocker` routes still remain.
-  - **Anti-Backtrack Warp Guard, Mountaintops Step-Up (`8bc30fe4`), Grand Lift of Rold Upper Hall (`9bc61ed3`) & Caravan Tail Fix (`f697e4d6`):** Prevents pointless backward grace warps when already near the target on the same tier, restores direct `ernav_overworld_primary` climb to `1051537700` (`383 pts`, `329.3m`), adds bilingual upper-hall Secret Medallion guidance (`9bc61ed3`), and removes the 275.37m skyward jump tail in `carriage_patrols.py`.
-- **Moving-Target Route Stability & Portable Feedback Withdraw/Restore (`01268c71`, `cbfd6c56`):**
-  - Stabilizes live moving-enemy targets (`OfflineNavigator.cs` world-frame `<5m` jitter hysteresis + 256m tile-seam invariance + `RouteStability.cs` corridor commitment) so the route stops flipping mid-walk.
-  - Adds **Withdraw / Restore (`撤回 / 取消撤回`)** buttons to the portable Feedback History panel (`PortableFeedback.cs`, safely moving withdrawn `.wgfb.zip` packages to `user-feedback\withdrawn\`).
-- **Route Ordering & Inline Pickup Polish (`c5e2d26f`, `52cd1ccb`, `6e591df1`, `99b81bf1` + 6 `R224r2` tickets):** Total **21** portable live-play tickets resolved (`6` in `R224r2` + `15` in `R225r3`).
-- **Verified Across 10/10 Historical Baselines (`v0.2.0-alpha`–`v0.2.9-alpha` → `v0.2.10-alpha`):** `4,390/4,390` files byte-exact, `0` privacy leaks, reproducible bit-exact portable `GuideTestHud.dll`.
+### What's New in `v0.2.11-alpha`
+- **`R226r3` Release (`5,622` Portable Ready Steps, `5,511/5,591 = 98.57%` Strict ERNav Census, `14/14` Enabled Gate Suites PASS; `fieldVerified = 0` for new changes pending live playtest):**
+- **4K HDR Live-Play Micro-Stutter Elimination & `route_server.py` Memory Optimization:**
+  - **Eliminated WPF Layered-Window Repaint Storm (`Program.cs`, `FixedGuideUi.cs`, `HudUiPerf.cs`):** Fixed a per-sample `state.Text` double-mutation bug in `StartProbe()` that triggered continuous `AllowsTransparency=true` WPF redraws and 4K HDR `dwm.exe` recomposition spikes even while idle; switched UI updates to change-guarded compute-then-diff helpers, offloaded `MemoryProbe` stdout parsing to a background reader with coalescing (keeping trajectory recording, death detection, and flag changes immediate), throttled collapsed stats updates, and offloaded `fixed-guide-status.json` writes to atomic background I/O.
+  - **Adaptive Map Overlay Polling (`GuideMapOverlay.cs`):** Lowered `DispatcherTimer` priority to `Background` (`200ms` when world map is closed, switching immediately to `33ms` when open) with `SetTargets` and view/geometry fingerprint caching so unchanged frames never call `InvalidateVisual()`.
+  - **`route_server.py` Priority & Overworld RAM Reduction (`OfflineNavigator.cs`, `ernav_router.py`):** Launches `route_server.py` at `BelowNormal` priority so background replans never preempt `eldenring.exe`, deduplicates ~99 KB `offline-navigation-status.json` disk rewrites, and safely evicts idle mega-dungeon meshes (`>350 MB`, saving ~1 GB from resident Leyndell/Haligtree caches) on overworld entry with zero routing algorithm changes.
+- **Multi-Story Funnel Chord Fix & Systemic Dungeon Automatic `baked` Drop Safety Calibration:**
+  - **Ashen Capital Multi-Story Wall-Teleport Fix (`ext-20261210-114658-926802f0` [P1], `ernav_router.py`):** Enforced endpoint floor matching (`abs(y_prev - (yb + off_y)) <= 0.95`) at the end of `chord_has_wall_clearance`, preventing multi-story string-pull chords from sliding onto a lower room floor into a solid brick wall and teleporting `+7.99m` vertically through the ceiling.
+  - **Farum Azula Abyss-Leap & Arched-Window Plunge Fixes (`7a4800f6`, `a4e02ef4`, `4f29d71d`, `ernav_stages.py`):** Added physics-calibrated massive soft A* surcharges (`+3500` on non-Torrent high-reach `drop > 2.5m, dh > 2.75m` and downward `jump_gap > 2.5m, dh > 3.20m`; `+2500` on tiny-pad `>4.0m, <32-cell` drops) plus strengthened `>4.5m / >6m / >8m / >12m` tiers — eliminating all `6/6` real Farum Azula drop regressions (`13007450`: `6.43m -> 0.92m`, `13007470`: 3 abyss leaps `-> 0.80m`, `13007740`: eliminated `9.22m` window plunge `baked.654298`) while preserving `0` reachability regressions across all 40 strict census partitions.
+- **10 Additional Surgical Live-Play Feedback Tickets (`14` Total in `R226r3`):**
+  - **Fire Giant Site of Grace Prerequisite Guard (`5c95514e` [P1]):** Added `"native.grace.76509"` to `native.grace.76510.requires` so characters with Fire Giant grace unlit are automatically routed to light it before Forge of the Giants.
+  - **Forge of the Giants Player Choice (`e1e0fbfb`):** Added bilingual `burn-erdtree-flame` branch allowing players to choose between inheriting the Frenzied Flame to burn themselves (`108`) or letting Melina kindle the flame (`110`).
+  - **Leyndell Divine Bridge Grand Elevator Navigation (`f34cd6c0`):** Added `lift:11001535` (unified vertical lift trace, upper/lower call levers, and docked 8m x 8m platform `off_mesh` rescue in `ernav_router.py` & `lift_traces.py`).
+  - **Jarburg Post-Rykard Atomic 4-Step Split (`3b3183cc`), Albinauric Rise Grated-Window Clip Fix (`23aace5f`), Consecrated Snowfield Carriage Live Tracking (`edcbd829`, Flowing Curved Sword), White Mask Varré Story Order (`f49d29f8`), & 3 Collection-Order Reorders (`b690623f`, `148c60d4`, `233f2072`).**
+- **Verified Across 11/11 Historical Baselines (`v0.2.0-alpha`–`v0.2.10-alpha` → `v0.2.11-alpha`):** `4,390/4,390` files byte-exact, `0` privacy leaks, reproducible bit-exact portable `GuideTestHud.dll`.
 
 ### Launch Options (From Easiest to Advanced)
 
@@ -45,27 +48,30 @@
 
 ## 简体中文 · 下载、无损升级与 Mod 共存指南
 
-### 老版本无损升级（覆盖 `v0.2.0-alpha` – `v0.2.9-alpha` → `v0.2.10-alpha`）
-- 前往 [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases) 下载 **`WitcherGuide-Update-v0.2.10-alpha.zip`**（`427.39 MiB`）。
+### 老版本无损升级（覆盖 `v0.2.0-alpha` – `v0.2.10-alpha` → `v0.2.11-alpha`）
+- 前往 [Releases](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases) 下载 **`WitcherGuide-Update-v0.2.11-alpha.zip`**（`427.49 MiB`）。
 - 完全关闭《艾尔登法环》（`eldenring.exe`）。确认游戏已关闭后，**`Apply-Update.bat` 会自动关闭托盘存档热键管理器 `EldenSaveHotkeys.exe` 及向导 HUD 等全部辅助进程**（绝不强杀正在运行的游戏）。
 - **方式一（推荐 · 解压到独立临时目录）：** 将升级包解压至任意临时文件夹（例如与 `WitcherGuide/` 同级），双击 **`Apply-Update.bat`**（纯明文可审计脚本，**无任何无签名 `.exe` 升级器**）。脚本会自动识别同级/上级 `WitcherGuide/` 目录或弹窗选择、校验游戏已关闭并自动退出向导辅助进程、保留 `runtime/` 与 `user-config.json`，并在覆盖前后逐文件校验 SHA-256。
-- **方式二（直接原地覆盖）：** 将升级包直接解压覆盖到现有 `WitcherGuide/` 根目录（全部替换，包内不含 `runtime/` 与 `user-config.json`），再双击目录内的 **`Apply-Update.bat`** 完成 `141` 个更新文件的 SHA-256 校验。
+- **方式二（直接原地覆盖）：** 将升级包直接解压覆盖到现有 `WitcherGuide/` 根目录（全部替换，包内不含 `runtime/` 与 `user-config.json`），再双击目录内的 **`Apply-Update.bat`** 完成 `145` 个更新文件的 SHA-256 校验。
 
 ### 新玩家全新安装
-- 请先从 `v0.2.2-alpha` Release 下载完整分卷包 **`WitcherGuide-v0.2.2-alpha.7z.001`**（`1.46 GiB`）与 **`WitcherGuide-v0.2.2-alpha.7z.002`**（`1.10 GiB`）放在同一目录，用 **7-Zip** 右键 `.001` 提取到当前位置得到 `WitcherGuide/`，再套用 **`WitcherGuide-Update-v0.2.10-alpha.zip`**（双击 `Apply-Update.bat`）即可一步升至最新 `v0.2.10-alpha`。
+- 请先从 `v0.2.2-alpha` Release 下载完整分卷包 **`WitcherGuide-v0.2.2-alpha.7z.001`**（`1.46 GiB`）与 **`WitcherGuide-v0.2.2-alpha.7z.002`**（`1.10 GiB`）放在同一目录，用 **7-Zip** 右键 `.001` 提取到当前位置得到 `WitcherGuide/`，再套用 **`WitcherGuide-Update-v0.2.11-alpha.zip`**（双击 `Apply-Update.bat`）即可一步升至最新 `v0.2.11-alpha`。
 
-### `v0.2.10-alpha` 重点更新
-- **`R224r2 + R225r3` 累计收口发布（`5,618` 便携就绪步骤、40/40 严格普查 `5,509/5,589 = 98.57%`、14/14 启用门禁全通；本轮新增项当前均为 `fieldVerified = 0` 待实走验收）**：
-- **生产库（`ERNAV_DEV_STRICT=0`）断连与死循环传送系统性根治**：
-  - **24 扇已豁免地窖石门（`AEG004_970`）无条件通道桥（`eb81911e` 及全部 6 处同源地窖）**：新增 `waived-cellar-doors.json` 并在 `ernav_router.py` 注入无条件双向通道桥、同时在重烘器中豁免 `AEG004_970`，一并根治难耐癫火（`1047557900`）、托莉娜剑（`1047407910`）、铁陨石刀（`1047387910`）、岩石球（`1048397900`）、调香师护符（`altus.1036527010`）与拜师瑟濂（`east.sellen-study`）在实机生产库下的断连/回传死循环；
-  - **审核曲面挂载缺陷与 `R223` 误杀回退修复（`8d6e3f61`）**：修复 `cur_links` 端点被下方岩石多边形抢吸导致脱离 `source-reviewed-surfaces` 审核曲面的问题，并将 `ernav-block-3` 审核曲面清理收窄为仅剔除真正埋在实心墙内的格子，恢复化圣雪原石柱（`1050557800`）全段直连；
-  - **补齐生产库缺失瓦片 + 索尔城 / 监视者要塞 / Top-5 箱庭重烘**：补齐 `t51_52`（山妖咆哮 `88f35673`）、`t41_34`、`t51_37`、`t52_40` 进 `navblocks-prod`；重烘索尔城（`t51_57`/`t51_58`，建筑实墙穿模 `34 -> 0`）、监视者要塞（`t52_55`，`aa11d18d`/`0c2c0be8` 建筑实墙穿模清零）、`t50_56`（`3b673aea`）及 Top-5 箱庭（`m41_02`、`m41_01`、`m13_00` 黑剑折返 `376.97m -> 218.76m`、`m43_01`、`m25_00`；`97/97` 只读审计未导出碰撞体由 `22/97` 座 `2,940` 实例降至 `17/97` 座 `698` 实例）。诚实披露：仍有 `17/97` 座正式箱庭（`698` 实例）及 `4` 条 `true_solid_asset_blocker` 待后续治理；
-  - **防倒车传送守卫、巨人山顶岩阶直连（`8bc30fe4`）、洛德大升降机上层大厅中英双语引导（`9bc61ed3`）与巡逻马车飞天末段修复（`f697e4d6`）**。
-- **动态目标路线防跳切 & 便携反馈撤回/恢复（`01268c71`、`cbfd6c56`）**：
-  - `OfflineNavigator.cs` 统一世界坐标防抖（`<5m` + 跨 256m 瓦片缝稳定）+ `RouteStability.cs` 走廊锁定滞回，消除追踪移动敌人时路线反复跳切；
-  - 便携版反馈历史新增 **「撤回 / 取消撤回」** 按钮（安全移至 `user-feedback\withdrawn\`）。
-- **共闭环 21 张实机便携反馈单**（`R224r2` 6 单 + `R225r3` 15 单，含 4 张巨人山顶顺路收集顺序优化）。
-- **已通过 10/10 全部历史基线（`v0.2.0-alpha`–`v0.2.9-alpha` → `v0.2.10-alpha`）真升级演练**：`4,390/4,390` 文件逐字节一致、`0` 隐私泄露、便携 `GuideTestHud.dll` 可复现字节一致。
+### `v0.2.11-alpha` 重点更新
+- **`R226r3` 版本（`5,622` 便携就绪步骤、40/40 严格普查 `5,511/5,591 = 98.57%`、14/14 启用门禁全通；本轮新增项当前均为 `fieldVerified = 0` 待实走验收）**：
+- **4K HDR 实机微卡顿治理与 `route_server.py` 内存优化**：
+  - **根除 WPF 透明窗口逐帧重绘风暴（`Program.cs`、`FixedGuideUi.cs`、`HudUiPerf.cs`）**：修复 `StartProbe()` 中每次采样重复翻转 `state.Text` 导致静止时持续触发 `AllowsTransparency=true` 重绘与 4K HDR `dwm.exe` 合成尖刺的缺陷；改为先算后比对的变更守卫写入、后台线程读取合并 `MemoryProbe` 采样（轨迹录制、死亡检测与旗标变更仍实时响应）、折叠态节流状态栏刷新、状态文件仅变更时后台原子落盘；
+  - **地图叠加层自适应轮询（`GuideMapOverlay.cs`）**：定时器优先级降至 `Background`（关图 `200ms`，开图瞬间切回 `33ms`），对目标与视角做指纹缓存，空帧零重绘；
+  - **`route_server.py` 优先级与大世界内存治理（`OfflineNavigator.cs`、`ernav_router.py`）**：以 `BelowNormal` 优先级运行避免后台算路抢占游戏进程、对 ~99 KB 状态文件做内容去重写入，并在切回大世界寻路时安全回收超过 `350 MB` 的闲置箱庭缓存（释放王城/圣树约 `1 GB` 驻留内存，寻路算法零改动）。
+- **多层建筑漏斗串层穿墙根治与箱庭自动 `baked` 高落差系统性治理**：
+  - **灰烬王城多层长廊穿墙上蹿根治（`ext-20261210-114658-926802f0` [P1]，`ernav_router.py`）**：在 `chord_has_wall_clearance` 末尾补齐终点楼层不变量校验（`abs(y_prev - (yb + off_y)) <= 0.95`），杜绝 2D 拉直弦溜入下方低层房间顶死砖墙后垂直 `+7.99m` 穿天花板回弹；
+  - **法姆·亚兹拉跨深渊跳柱与穿拱窗跳楼修复（`7a4800f6`、`a4e02ef4`、`4f29d71d`，`ernav_stages.py`）**：在非骑马箱庭对高落差跨深渊自动 `baked` `drop`（`>2.5m` 且 `dh>2.75m`）与下跳 `jump_gap`（`>2.5m` 且 `dh>3.20m`）施加 `+3500` 高额软代价、对 `>4.0m` 且起落台 `<32` 格施加 `+2500` 软代价，并强化 `>4.5m / >6m / >8m / >12m` 阶梯代价——消除 Top-5 审计中全部 `6/6` 处法姆·亚兹拉落差回退（`13007450` `6.43m -> 0.92m`、`13007470` 三连深渊 `-> 0.80m`、`13007740` 彻底剔除 `9.22m` 穿窗跳楼 `baked.654298`），且 40 分区严格普查零断连回退。
+- **其余 10 张精准实机反馈单（`R226r3` 累计闭环 14 单）**：
+  - **火焰巨人赐福前置守卫（`5c95514e` [P1]）**：将 `"native.grace.76509"` 加入 `native.grace.76510.requires`，任何未点亮火焰巨人赐福的存档均自动先指引点亮；
+  - **巨人火焰大锅烧树玩家分支选择（`e1e0fbfb`）**：新增中英双语 `burn-erdtree-flame` 选择（受赐癫火燃烧自己 `108` vs 梅琳娜引火 `110`）；
+  - **王城神授桥大升降机统一导航（`f34cd6c0`）**：新增 `lift:11001535` 机关拉杆、统一轨迹线与 8m×8m 大平台停靠态 `off_mesh` 接轨；
+  - **壶村拉卡德战后解包 4 步原子拆分（`3b3183cc`）、白金魔法师塔铁栅窗穿模修复（`23aace5f`）、化圣雪原马车宝箱流水曲剑实时追踪（`edcbd829`）、白面具梵雷支线剧情顺位调整（`f49d29f8`）与 3 项顺路收集提前（`b690623f`、`148c60d4`、`233f2072`）。**
+- **已通过 11/11 全部历史基线（`v0.2.0-alpha`–`v0.2.10-alpha` → `v0.2.11-alpha`）真升级演练**：`4,390/4,390` 文件逐字节一致、`0` 隐私泄露、便携 `GuideTestHud.dll` 可复现字节一致。
 
 ---
 
@@ -73,9 +79,9 @@
 
 - Build from source / 源码编译指南：**[BUILD.md](BUILD.md)**
 - Binary-to-source SHA256 mapping & offline guarantee / 二进制校验与离线安全说明：**[SECURITY-AND-PRIVACY.md](SECURITY-AND-PRIVACY.md)**
-- **SHA256 Checksums (`v0.2.10-alpha`):**
-  - `WitcherGuide-Update-v0.2.10-alpha.zip` (`448,156,234` bytes): `445e1b5968ae1a1d23ed1cb186540cafc4e45db7b7264c3fa40e05f3a061d75d`
-  - `WitcherGuide-v0.2.10-alpha.7z` (`2,759,230,010` bytes): `3f8e8dfab6723e1df740b243a184033ea3ac8d4ef067101d60ee5ed3f2903743`
+- **SHA256 Checksums (`v0.2.11-alpha`):**
+  - `WitcherGuide-Update-v0.2.11-alpha.zip` (`448,262,840` bytes): `f32ce66676a2cd523dc8c39f59051893a4726690904bbf6c9acfb11cb68e2e0c`
+  - `WitcherGuide-v0.2.11-alpha.7z` (`2,759,233,412` bytes): `5a1a1e250fc57253c4be8028ca395f546b8d4ea4c38a5e69c15c52172f5b4add`
   - Base full archive `WitcherGuide-v0.2.2-alpha.7z.001`: `f78b025e03aeedf60f13826de075d51f600991c5422d13ac38daadc8118adcf6`
   - Base full archive `WitcherGuide-v0.2.2-alpha.7z.002`: `5b6cdae6c1e4ec238b73f20215ee3a4bd11bccbff1c9e92d8e2d848004f00d19`
 - **AI Usage Disclosure / AI 使用声明:** Built with AI coding assistance (Google Gemini, Anthropic Claude, OpenAI Codex) under human direction, design, playtesting, and curation by **Floundering Musician (鱼店音乐人)**. No AI voice cloning and no copyrighted FromSoftware game assets are included.

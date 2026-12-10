@@ -12,9 +12,11 @@ sealed partial class Hud {
  TextBlock? preparationDetail;Window? preparationWindow;DateTime lastPreparationRender;string lastPreparationKey="";
  void AddPreparationUi(Panel panel){try{preparationAdvisor=new();var p=Path.Combine(Root,"preparation-settings.json");if(File.Exists(p))budgetSettings=JsonSerializer.Deserialize<PreparationSettings>(File.ReadAllText(p))??new();}catch{preparationSummary.Text=UiI18n.T("装备预算：资料尚未就绪","Gear Budget: Data unavailable");}panel.Children.Add(preparationSummary);}
  void UpdatePreparation(JsonElement sample){
-  if(preparationAdvisor==null||(DateTime.UtcNow-lastPreparationRender).TotalMilliseconds<500)return;lastPreparationRender=DateTime.UtcNow;
-  var result=preparationAdvisor.Evaluate(sample,fixedGuide.Module,budgetSettings);preparationSummary.Text=result.summary;preparationSummary.ToolTip=result.detail;if(preparationDetail!=null)preparationDetail.Text=result.detail;
-  var key=JsonSerializer.Serialize(result);if(key!=lastPreparationKey){lastPreparationKey=key;File.WriteAllText(Path.Combine(Root,"preparation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,result}));}
+  if(preparationAdvisor==null)return;
+  if(!settingsExpander.IsExpanded&&preparationWindow==null&&lastPreparationKey.Length>0)return;
+  if((DateTime.UtcNow-lastPreparationRender).TotalMilliseconds<500)return;lastPreparationRender=DateTime.UtcNow;
+  var result=preparationAdvisor.Evaluate(sample,fixedGuide.Module,budgetSettings);HudUiPerf.SetText(preparationSummary,result.summary);HudUiPerf.SetToolTip(preparationSummary,result.detail);if(preparationDetail!=null)HudUiPerf.SetText(preparationDetail,result.detail);
+  var key=JsonSerializer.Serialize(result);if(key!=lastPreparationKey){lastPreparationKey=key;HudUiPerf.WriteTextAtomicAsync(Path.Combine(Root,"preparation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,result}));}
  }
  void OpenPreparation(){
   if(preparationWindow!=null){preparationWindow.Activate();return;}

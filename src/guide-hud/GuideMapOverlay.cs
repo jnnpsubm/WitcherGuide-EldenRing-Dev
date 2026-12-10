@@ -18,26 +18,67 @@ sealed record GuideMapTargets(int schemaVersion,string exeHash,List<GuideMapPoin
 // It draws OUR marks over the real map; it never reads or mutates user marker slots.
 sealed class GuideMapOverlay:Window {
  readonly MapCanvas canvas=new();readonly DispatcherTimer timer;
- readonly GuideMapTargets targets;MapViewMemory? reader;DateTime retry=DateTime.MinValue,lastTargets=DateTime.MinValue,lastDiagnostic=DateTime.MinValue;
+ readonly GuideMapTargets targets;readonly Dictionary<string,List<GuideMapPoint>> pointsByStepId=new(StringComparer.Ordinal);readonly Dictionary<string,GuideMapPoint> graceFallbackByFlag=new(StringComparer.Ordinal);
+ MapViewMemory? reader;DateTime retry=DateTime.MinValue,lastTargets=DateTime.MinValue,lastDiagnostic=DateTime.MinValue;
  List<GuideMapPoint> selected=new();int missing;bool stopping;public string LastError{get;private set;}="";
  bool traversalEnabled;readonly List<GuideMapPoint> traversalPoints=new();
  readonly NpcSummonSign[] summonSigns=NpcSummonSigns.Load();
- public void SetTraversalEnabled(bool enabled)=>traversalEnabled=enabled;
+ internal const int ClosedPollMs=200;
+ internal const int OpenPollMs=33;
+ internal static int AdaptivePollIntervalMs(bool hasView)=>hasView?OpenPollMs:ClosedPollMs;
+ internal static bool ShouldRedraw(MapView? prevView,MapView nextView,double prevL,double prevT,double prevW,double prevH,double l,double t,double w,double h,long prevVer,long nextVer,bool wasVisible){
+  if(!wasVisible||prevView==null||!prevView.Equals(nextView)||prevVer!=nextVer)return true;
+  return Math.Abs(prevL-l)>0.5||Math.Abs(prevT-t)>0.5||Math.Abs(prevW-w)>0.5||Math.Abs(prevH-h)>0.5;
+ }
+ string lastTargetsFingerprint="";
+ long renderVersion;
+ MapView? lastDrawnView;double lastDrawnL,lastDrawnT,lastDrawnW,lastDrawnH;long lastDrawnVersion=-1;
+ public void SetTraversalEnabled(bool enabled){if(traversalEnabled!=enabled){traversalEnabled=enabled;renderVersion++;}}
  public GuideMapOverlay(){
   targets=JsonSerializer.Deserialize<GuideMapTargets>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/map-targets.json")))??throw new Exception("Missing map targets");
   if(targets.schemaVersion!=1||targets.points.Any(p=>!double.IsFinite(p.u)||!double.IsFinite(p.v)||p.page is not (0 or 1 or 10)))throw new Exception("Invalid map coordinate data");
+  foreach(var pt in targets.points){
+   if(!pointsByStepId.TryGetValue(pt.stepId,out var bucket)){bucket=new List<GuideMapPoint>();pointsByStepId[pt.stepId]=bucket;}
+   bucket.Add(pt);
+   if(pt.kind is "navigation" or "grace"&&!string.IsNullOrEmpty(pt.flag)&&!graceFallbackByFlag.ContainsKey(pt.flag))graceFallbackByFlag[pt.flag]=pt;
+  }
   try{using var doc=JsonDocument.Parse(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/traversal-landmarks.json")));foreach(var p in doc.RootElement.GetProperty("points").EnumerateArray())traversalPoints.Add(new(p.GetProperty("id").GetString()!,"",UiI18n.T("灵魂气流","Spiritspring"),p.GetProperty("u").GetDouble(),p.GetProperty("v").GetDouble(),p.GetProperty("page").GetInt32(),p.GetProperty("height").GetDouble(),p.GetProperty("map").GetString()!,"traversal",p.GetProperty("id").GetString()!,"game-region-launch"));}catch{}
   Title=UiI18n.T("法环向导 · 地图标注","WitcherGuide · Map Overlay");WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;Background=Brushes.Transparent;Topmost=true;ShowInTaskbar=false;ShowActivated=false;Focusable=false;IsHitTestVisible=false;Content=canvas;
   SourceInitialized+=(_,_)=>{var h=new WindowInteropHelper(this).Handle;SetWindowLongPtr(h,-20,(IntPtr)(GetWindowLongPtr(h,-20).ToInt64()|0x08000000|0x20|0x80));};
-  timer=new DispatcherTimer(DispatcherPriority.Render){Interval=TimeSpan.FromMilliseconds(33)};timer.Tick+=(_,_)=>Tick();timer.Start();
+  timer=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(ClosedPollMs)};timer.Tick+=(_,_)=>Tick();timer.Start();
   Closed+=(_,_)=>{stopping=true;timer.Stop();reader?.Dispose();reader=null;};
  }
  public void SetTargets(IEnumerable<GuideStep> steps,JsonElement sample,IReadOnlyList<RecoveryGrace>? recoveryGraces=null,RecoveryGrace? activeTravelGrace=null){
   var stepList=steps.ToArray();var primary=stepList.FirstOrDefault();
-  var ids=TargetIds(stepList);missing=ids.Count(id=>!targets.points.Any(p=>p.stepId==id));
-  var compound=stepList.Where(s=>s.plan?.mode is "all_flags_true" or "any_flags_true"&&targets.points.Count(p=>p.stepId==s.id&&p.kind is not ("navigation" or "traversal"))==1&&!Acceptance.Matches(s.plan!,sample)).Select(s=>s.id).ToHashSet();
+  var ids=TargetIds(stepList);
   var pickedGrace=NearestGraceAdvice.Pick(primary,sample,recoveryGraces,activeTravelGrace);
-  selected=SelectPoints(targets.points,ids,sample,compound,primary?.id,pickedGrace?.flag,pickedGrace?.name);selected.AddRange(NpcSummonSigns.MapPoints(primary?.id,summonSigns,sample));if(UiI18n.IsEnglish)selected=selected.Select(p=>p.kind=="navigation"?p:p with{title=UiI18n.MapPointTitle(p)}).ToList();if(RyaManorApproach.Resolve(primary?.id,sample) is {} rya){if(primary?.id==RyaManorApproach.TeleportGoal){selected.RemoveAll(p=>p.stepId==RyaManorApproach.TeleportGoal&&p.kind!="navigation");selected.Insert(0,RyaManorApproach.MapPoint(rya,RyaManorApproach.TeleportGoal));}else{selected.RemoveAll(p=>p.stepId==RyaManorApproach.Goal&&p.kind=="grace");selected.Insert(0,RyaManorApproach.MapPoint(rya));}}if(RoderikaRoundtableApproach.Resolve(primary?.id,sample) is {} rod){selected.RemoveAll(p=>p.stepId==rod.StepId);selected.Insert(0,RoderikaRoundtableApproach.MapPoint(rod));var rodNav=SelectPoints(targets.points,new HashSet<string>{rod.StepId},sample,null,rod.StepId,rod.GraceFlag,rod.GraceName).FirstOrDefault(p=>p.kind=="navigation");if(rodNav!=null)selected.Add(rodNav);}if(AcademyGateApproach.ResolveOutside(primary?.id,sample) is {} agOut){selected.RemoveAll(p=>p.stepId==agOut.StepId);selected.Insert(0,AcademyGateApproach.MapPoint(agOut));var agNav=SelectPoints(targets.points,new HashSet<string>{agOut.StepId},sample,null,agOut.StepId,agOut.GraceFlag,agOut.GraceName).FirstOrDefault(p=>p.kind=="navigation");if(agNav!=null)selected.Add(agNav);}lastTargets=DateTime.UtcNow;
+  var candidatePoints=new List<GuideMapPoint>();
+  var fpFlags=new System.Text.StringBuilder(128);
+  fpFlags.Append(UiI18n.Language).Append('|').Append(primary?.id??"").Append('|').Append(pickedGrace?.flag??"").Append('|').Append(pickedGrace?.name??"").Append('|');
+  foreach(var sid in ids){
+   fpFlags.Append(sid).Append(',');
+   if(pointsByStepId.TryGetValue(sid,out var bucket))candidatePoints.AddRange(bucket);
+  }
+  if(!string.IsNullOrWhiteSpace(pickedGrace?.flag)&&graceFallbackByFlag.TryGetValue(pickedGrace.flag,out var fbPt)&&!candidatePoints.Contains(fbPt))candidatePoints.Add(fbPt);
+  fpFlags.Append('|');
+  var seenFlags=new HashSet<string>(StringComparer.Ordinal);
+  void AppendFlag(string? fl){if(string.IsNullOrEmpty(fl)||!seenFlags.Add(fl))return;var st=FlagState(sample,fl);fpFlags.Append(fl).Append('=').Append(st==true?'1':st==false?'0':'?').Append(';');}
+  foreach(var pt in candidatePoints){AppendFlag(pt.flag);AppendFlag(pt.whenFlag);AppendFlag(pt.unlessFlag);}
+  AppendFlag(pickedGrace?.flag);
+  if(primary?.plan?.target is {Length:>0} ptTarget)foreach(var tf in ptTarget.Split(','))AppendFlag(tf.Trim());
+  if(primary!=null)foreach(var ss in summonSigns)if(ss.stepIds!=null&&Array.IndexOf(ss.stepIds,primary.id)>=0){AppendFlag(ss.whenFlag);AppendFlag(ss.unlessFlag);AppendFlag(ss.summonedFlag);}
+  var rya=RyaManorApproach.Resolve(primary?.id,sample);
+  var rod=RoderikaRoundtableApproach.Resolve(primary?.id,sample);
+  var agOut=AcademyGateApproach.ResolveOutside(primary?.id,sample);
+  fpFlags.Append('|').Append(rya?.ToString()??"").Append('|').Append(rod?.Id??"").Append('|').Append(agOut?.StepId??"");
+  var fingerprint=fpFlags.ToString();
+  lastTargets=DateTime.UtcNow;
+  if(fingerprint==lastTargetsFingerprint)return;
+  lastTargetsFingerprint=fingerprint;
+  missing=ids.Count(id=>!pointsByStepId.ContainsKey(id));
+  var compound=stepList.Where(s=>s.plan?.mode is "all_flags_true" or "any_flags_true"&&pointsByStepId.TryGetValue(s.id,out var b)&&b.Count(p=>p.kind is not ("navigation" or "traversal"))==1&&!Acceptance.Matches(s.plan!,sample)).Select(s=>s.id).ToHashSet();
+  selected=SelectPoints(candidatePoints,ids,sample,compound,primary?.id,pickedGrace?.flag,pickedGrace?.name);selected.AddRange(NpcSummonSigns.MapPoints(primary?.id,summonSigns,sample));if(UiI18n.IsEnglish)selected=selected.Select(p=>p.kind=="navigation"?p:p with{title=UiI18n.MapPointTitle(p)}).ToList();if(rya!=null){if(primary?.id==RyaManorApproach.TeleportGoal){selected.RemoveAll(p=>p.stepId==RyaManorApproach.TeleportGoal&&p.kind!="navigation");selected.Insert(0,RyaManorApproach.MapPoint(rya,RyaManorApproach.TeleportGoal));}else{selected.RemoveAll(p=>p.stepId==RyaManorApproach.Goal&&p.kind=="grace");selected.Insert(0,RyaManorApproach.MapPoint(rya));}}if(rod!=null){selected.RemoveAll(p=>p.stepId==rod.StepId);selected.Insert(0,RoderikaRoundtableApproach.MapPoint(rod));var rodPool=pointsByStepId.TryGetValue(rod.StepId,out var rb)?rb:(IEnumerable<GuideMapPoint>)candidatePoints;if(!string.IsNullOrWhiteSpace(rod.GraceFlag)&&graceFallbackByFlag.TryGetValue(rod.GraceFlag,out var rfb))rodPool=rodPool.Append(rfb);var rodNav=SelectPoints(rodPool,new HashSet<string>{rod.StepId},sample,null,rod.StepId,rod.GraceFlag,rod.GraceName).FirstOrDefault(p=>p.kind=="navigation");if(rodNav!=null)selected.Add(rodNav);}if(agOut!=null){selected.RemoveAll(p=>p.stepId==agOut.StepId);selected.Insert(0,AcademyGateApproach.MapPoint(agOut));var agPool=pointsByStepId.TryGetValue(agOut.StepId,out var ab)?ab:(IEnumerable<GuideMapPoint>)candidatePoints;if(!string.IsNullOrWhiteSpace(agOut.GraceFlag)&&graceFallbackByFlag.TryGetValue(agOut.GraceFlag,out var afb))agPool=agPool.Append(afb);var agNav=SelectPoints(agPool,new HashSet<string>{agOut.StepId},sample,null,agOut.StepId,agOut.GraceFlag,agOut.GraceName).FirstOrDefault(p=>p.kind=="navigation");if(agNav!=null)selected.Add(agNav);}
+  renderVersion++;
  }
  internal static HashSet<string> TargetIds(IEnumerable<GuideStep> steps)=>steps.Take(24).Select(s=>s.id).ToHashSet();
  // Ticket 20261122-145516-f8577250: show at most ONE orange navigation grace on the map for the active primary goal
@@ -67,21 +108,36 @@ sealed class GuideMapOverlay:Window {
  internal static bool CanDraw(MapView? view,TimeSpan age,bool foreground,bool minimized)=>view!=null&&age<=TimeSpan.FromSeconds(3)&&foreground&&!minimized;
  static bool FlagTrue(JsonElement sample,string flag)=>FlagState(sample,flag)==true;
  static bool? FlagState(JsonElement sample,string flag){if(!sample.TryGetProperty(flag.StartsWith("geo|")?"geometry":"flags",out var flags)||!flags.TryGetProperty(flag.StartsWith("geo|")?flag[4..]:flag,out var v))return null;return v.ValueKind==JsonValueKind.True?true:v.ValueKind==JsonValueKind.False?false:null;}
- public void ClearTargets(){selected.Clear();lastTargets=DateTime.MinValue;canvas.Clear();}
+ public void ClearTargets(){if(selected.Count==0&&lastTargets==DateTime.MinValue&&lastTargetsFingerprint=="")return;selected.Clear();lastTargets=DateTime.MinValue;lastTargetsFingerprint="";renderVersion++;lastDrawnView=null;canvas.Clear();}
+ void SetAdaptivePoll(bool hasView){
+  var desired=TimeSpan.FromMilliseconds(AdaptivePollIntervalMs(hasView));
+  if(timer.Interval!=desired)timer.Interval=desired;
+ }
  void Tick(){
   if(stopping)return;
   try{
-   if(reader==null){if(DateTime.UtcNow<retry)return;retry=DateTime.UtcNow.AddSeconds(5);reader=new MapViewMemory();}
+   if(reader==null){SetAdaptivePoll(false);if(DateTime.UtcNow<retry)return;retry=DateTime.UtcNow.AddSeconds(5);reader=new MapViewMemory();}
    var game=reader.GameWindow;
    var view=reader.ReadView();
-   if(!CanDraw(view,DateTime.UtcNow-lastTargets,GetForegroundWindow()==game,IsIconic(game))){canvas.Clear();if(IsVisible)Hide();return;}
+   SetAdaptivePoll(view!=null);
+   if(!CanDraw(view,DateTime.UtcNow-lastTargets,GetForegroundWindow()==game,IsIconic(game))){lastDrawnView=null;canvas.Clear();if(IsVisible)Hide();return;}
    if(view==null)return;
    if(!GetClientRect(game,out var rect)||rect.right<100||rect.bottom<100)return;
    var origin=new NativePoint();if(!ClientToScreen(game,ref origin))return;
-   var dpi=VisualTreeHelper.GetDpi(this);Left=origin.x/dpi.DpiScaleX;Top=origin.y/dpi.DpiScaleY;Width=rect.right/dpi.DpiScaleX;Height=rect.bottom/dpi.DpiScaleY;
-   canvas.Set(view,traversalEnabled?selected.Concat(traversalPoints).ToList():selected,missing,Width,Height);if(!IsVisible)Show();LastError="";
-   if(DateTime.UtcNow-lastDiagnostic>TimeSpan.FromSeconds(2)){lastDiagnostic=DateTime.UtcNow;File.WriteAllText(Path.Combine(Hud.Root,"map-overlay-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,mode="map_overlay_read_only",view,selected=selected.Select(p=>new{p.stepId,p.flag,p.page,p.u,p.v}),missing,nativeMarkerWrites=false}));}
-  }catch(Exception e){LastError=e.Message;canvas.Clear();if(IsVisible)Hide();reader?.Dispose();reader=null;retry=DateTime.UtcNow.AddSeconds(5);if(DateTime.UtcNow-lastDiagnostic>TimeSpan.FromSeconds(3)){lastDiagnostic=DateTime.UtcNow;File.WriteAllText(Path.Combine(Hud.Root,"map-overlay-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,error=e.Message,nativeMarkerWrites=false}));}}
+   var dpi=VisualTreeHelper.GetDpi(this);
+   var nl=origin.x/dpi.DpiScaleX;var nt=origin.y/dpi.DpiScaleY;var nw=rect.right/dpi.DpiScaleX;var nh=rect.bottom/dpi.DpiScaleY;
+   if(ShouldRedraw(lastDrawnView,view,lastDrawnL,lastDrawnT,lastDrawnW,lastDrawnH,nl,nt,nw,nh,lastDrawnVersion,renderVersion,IsVisible)){
+    if(Math.Abs(Left-nl)>0.5)Left=nl;
+    if(Math.Abs(Top-nt)>0.5)Top=nt;
+    if(Math.Abs(Width-nw)>0.5)Width=nw;
+    if(Math.Abs(Height-nh)>0.5)Height=nh;
+    canvas.Set(view,traversalEnabled?selected.Concat(traversalPoints).ToList():selected,missing,nw,nh);
+    lastDrawnView=view;lastDrawnL=nl;lastDrawnT=nt;lastDrawnW=nw;lastDrawnH=nh;lastDrawnVersion=renderVersion;
+    if(!IsVisible)Show();
+   }
+   LastError="";
+   if(DateTime.UtcNow-lastDiagnostic>TimeSpan.FromSeconds(2)){lastDiagnostic=DateTime.UtcNow;HudUiPerf.WriteTextAtomicAsync(Path.Combine(Hud.Root,"map-overlay-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,mode="map_overlay_read_only",view,selected=selected.Select(p=>new{p.stepId,p.flag,p.page,p.u,p.v}),missing,nativeMarkerWrites=false}));}
+  }catch(Exception e){LastError=e.Message;SetAdaptivePoll(false);lastDrawnView=null;canvas.Clear();if(IsVisible)Hide();reader?.Dispose();reader=null;retry=DateTime.UtcNow.AddSeconds(5);if(DateTime.UtcNow-lastDiagnostic>TimeSpan.FromSeconds(3)){lastDiagnostic=DateTime.UtcNow;HudUiPerf.WriteTextAtomicAsync(Path.Combine(Hud.Root,"map-overlay-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,error=e.Message,nativeMarkerWrites=false}));}}
  }
  internal static Point Project(GuideMapPoint p,MapView v,double width,double height)=>new((p.u-(v.panX+v.midX)/v.zoom)*v.zoom*width/1920+width/2,(p.v-(v.panZ+v.midZ)/v.zoom)*v.zoom*height/1080+height/2);
  sealed class MapCanvas:FrameworkElement {
@@ -151,7 +207,15 @@ sealed class GuideMapOverlay:Window {
   var crossGracePool=new[]{nav with{stepId="b",flag="2",title="最近赐福：未点亮"},p with{stepId="other-grace",flag="1",kind="grace",title="次近赐福"}};
   var preferredCross=SelectPoints(crossGracePool,new HashSet<string>{"b"},sample,primaryStepId:"b",preferredGraceFlag:"1",preferredGraceTitle:"次近赐福").Where(x=>x.kind=="navigation").ToArray();
   if(preferredCross.Length!=1||preferredCross[0].flag!="1"||!preferredCross[0].title.Contains("次近赐福")||!preferredCross[0].title.Contains("已激活"))throw new Exception("Preferred activated fallback grace was not projected onto map");
-  File.WriteAllText(Path.Combine(Hud.Root,"map-overlay-tests.json"),"{\"passed\":17,\"failed\":0}");
+  // R226 Perf: adaptive polling interval (200ms map closed / 33ms map open) + no-op redraw suppression
+  if(AdaptivePollIntervalMs(false)!=ClosedPollMs||AdaptivePollIntervalMs(true)!=OpenPollMs||ClosedPollMs<150||OpenPollMs>50)throw new Exception("Adaptive map polling interval contract failed");
+  if(!ShouldRedraw(null,v,0,0,1920,1080,0,0,1920,1080,0,1,false))throw new Exception("First open frame must redraw");
+  if(ShouldRedraw(v,v,0,0,1920,1080,0,0,1920,1080,1,1,true))throw new Exception("Identical open map frame falsely triggered redraw");
+  if(!ShouldRedraw(v,v with{panX=101},0,0,1920,1080,0,0,1920,1080,1,1,true))throw new Exception("Pan change failed to trigger redraw");
+  if(!ShouldRedraw(v,v,0,0,1920,1080,10,0,1920,1080,1,1,true))throw new Exception("Window bounds change failed to trigger redraw");
+  if(!ShouldRedraw(v,v,0,0,1920,1080,0,0,1920,1080,1,2,true))throw new Exception("Target version change failed to trigger redraw");
+  if(!ShouldRedraw(v,v,0,0,1920,1080,0,0,1920,1080,1,1,false))throw new Exception("Re-opening hidden map overlay must redraw");
+  File.WriteAllText(Path.Combine(Hud.Root,"map-overlay-tests.json"),"{\"passed\":23,\"failed\":0}");
  }
  [StructLayout(LayoutKind.Sequential)]struct NativeRect{public int left,top,right,bottom;}
  [StructLayout(LayoutKind.Sequential)]struct NativePoint{public int x,y;}

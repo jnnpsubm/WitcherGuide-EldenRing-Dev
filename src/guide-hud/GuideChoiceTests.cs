@@ -136,6 +136,32 @@ static class GuideChoiceTests {
     d=Feed(gSew,()=>SewSample(released:true,chair4249:true,fedPotion:true,y5Done:true));
     if(d.kind!="guide_complete")throw new Exception("Feeding Seluvis potion left revisit.dungeater-feed softlocking guide: "+d.kind+"/"+d.step?.id);
    }
+   // R226 Ticket ext-20261210-083154-e1e0fbfb: burn-erdtree-flame choice (burn self via Frenzied Flame vs burn Melina)
+   {
+    var bfGroup=new GuideChoice("burn-erdtree-flame","巨人火焰大锅烧树：受赐癫火燃烧自己，还是由梅琳娜烧树","可切换",new(){new("frenzied-self","先去受赐癫火","燃烧自己","108"),new("melina","常规烧树","梅琳娜点燃","110")});
+    var bfGrace=S("native.grace.76510","76510");
+    var bfAccept=S("ag.burn-erdtree.accept-frenzied","108") with{requires=new[]{"native.grace.76510"},choice=new("burn-erdtree-flame","frenzied-self")};
+    var bfBurn=S("story.melina.burn-erdtree","110") with{requires=new[]{"native.grace.76510"}};
+    var bfLib=L(new(){bfGrace,bfAccept,bfBurn},new(){bfGroup});
+    JsonElement BfSample(bool f76510=true,bool f108=false,bool f110=false){
+     var fl=new Dictionary<string,bool>{{"76510",f76510},{"108",f108},{"110",f110}};
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,flags=fl});
+    }
+    var gBf=new FixedGuide(bfLib,Path.Combine(temp,"burn-flame.json"));gBf.Initialize(0,"m60_54_53_00",null);
+    // Undecided pauses on choice_pending right before burning
+    d=Feed(gBf,()=>BfSample(true,false,false));
+    if(d.kind!="choice_pending"||gBf.PendingChoice?.id!="burn-erdtree-flame")throw new Exception("burn-erdtree-flame did not pause for choice: "+d.kind);
+    // Choosing melina skips accept-frenzied and goes straight to story.melina.burn-erdtree
+    if(!gBf.Choose("burn-erdtree-flame","melina",0))throw new Exception("burn-erdtree-flame failed to choose melina");
+    d=Feed(gBf,()=>BfSample(true,false,false));
+    if(d.kind!="active"||d.step?.id!="story.melina.burn-erdtree")throw new Exception("Choosing melina did not dispatch story.melina.burn-erdtree: "+d.step?.id);
+    // Switching to frenzied-self dispatches accept-frenzied first, then advances to story.melina.burn-erdtree once 108=true
+    if(!gBf.Choose("burn-erdtree-flame","frenzied-self",0))throw new Exception("burn-erdtree-flame failed to switch to frenzied-self");
+    d=Feed(gBf,()=>BfSample(true,false,false));
+    if(d.kind!="active"||d.step?.id!="ag.burn-erdtree.accept-frenzied")throw new Exception("Choosing frenzied-self did not dispatch accept-frenzied: "+d.step?.id);
+    d=Feed(gBf,()=>BfSample(true,true,false));
+    if(d.kind!="active"||d.step?.id!="story.melina.burn-erdtree"||gBf.ChoiceDecidedByFlag("burn-erdtree-flame")!="frenzied-self")throw new Exception("Inheriting Frenzied Flame (108=true) did not advance to burn-self: "+d.step?.id);
+   }
    // Library validation.
    void Bad(GuideLibrary bad,string what){try{FixedGuide.Validate(bad);}catch(Exception){return;}throw new Exception("Library validation accepted "+what);}
    Bad(L(new(){S("pre","1")},new(){potGroup with{defaultOptionBelowMinClearCount=null}}),"minClearCount without defaultOptionBelowMinClearCount");

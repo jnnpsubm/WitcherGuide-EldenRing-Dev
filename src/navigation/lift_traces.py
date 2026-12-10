@@ -157,9 +157,10 @@ def shaft_continuation(graph,start,target,req,transitions,doors,world,root,norma
    if is_moving:
     if not (ylo-.8<=float(start[1])<=yhi+.8):continue
    else:
-    if not (ylo+1.5<=float(start[1])<=yhi-1.5):continue
+    if not ((ylo-1.2<=float(start[1])<=yhi+1.2) if low_snap is None else (ylo+1.5<=float(start[1])<=yhi-1.5)):continue
    cx,cz=(float(p0[0])+float(p1[0]))*.5,(float(p0[2])+float(p1[2]))*.5
-   if _in_lift_footprint(start,cx,cz,fp,fallback_radius=3.5):
+   fb_rad=float(tr.get('shaftRadius') or 3.5)
+   if _in_lift_footprint(start,cx,cz,fp,fallback_radius=fb_rad):
     matched_idx=idx;break
   if matched_idx is None:continue
   landing=pts[-1]

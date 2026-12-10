@@ -20,7 +20,7 @@ sealed partial class Hud {
  Window? bossWindow;ComboBox? bossPicker;bool bossWindowHiddenByMenu;
  static Dictionary<string,BossDetail> LoadBossDetails(){try{return JsonSerializer.Deserialize<BossLibrary>(File.ReadAllText(Path.Combine(Root,"data/guides/boss-details.json")))!.entries.ToDictionary(x=>x.stepId);}catch{return new();}}
  bool HasBossDetails(GuideStep s)=>bossDetails.ContainsKey(s.id)||s.id.EndsWith(".boss",StringComparison.Ordinal);
- void UpdateBossDetailsButton(GuideStep? step,bool overview){bossDetailsButton.Tag=step?.id;bossDetailsButton.Visibility=step!=null&&HasBossDetails(step)&&!overview?Visibility.Visible:Visibility.Collapsed;}
+ void UpdateBossDetailsButton(GuideStep? step,bool overview){HudUiPerf.SetTag(bossDetailsButton,step?.id);HudUiPerf.SetVisibility(bossDetailsButton,step!=null&&HasBossDetails(step)&&!overview?Visibility.Visible:Visibility.Collapsed);}
  Button BossButton(GuideStep step){var b=new Button{Content=UiI18n.T("查看详细","Boss Details"),HorizontalAlignment=HorizontalAlignment.Left,Padding=new Thickness(8,3,8,3),Margin=new Thickness(20,0,0,4),ToolTip=step.title};b.Click+=(_,_)=>OpenBossDetails(step.id);return b;}
  void SetBossMenuHidden(bool hidden){if(hidden&&bossWindow?.IsVisible==true){bossWindowHiddenByMenu=true;bossWindow.Hide();}else if(!hidden&&bossWindowHiddenByMenu){bossWindowHiddenByMenu=false;bossWindow?.Show();}}
  void OpenBossDetails(string stepId){

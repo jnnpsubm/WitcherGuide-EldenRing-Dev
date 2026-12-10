@@ -40,7 +40,7 @@ static class Program {
   if(args.Contains("--map-view-probe")){try{using var reader=new MapViewMemory();File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,view=reader.ReadView()}));}catch(Exception ex){File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{error=ex.Message}));}return;}
   if(args.Contains("--test-goods-held")){GoodsHeld.Tests();return;}
 if(args.Contains("--verify-i18n")){var rootAt=Array.IndexOf(args,"--data-root");var dataRoot=rootAt>=0?Path.GetFullPath(args[rootAt+1]):Hud.Root;Environment.ExitCode=UiI18n.VerifyI18n(dataRoot);return;}
-  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();Hud.HeaderLayoutTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
+  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();HudUiPerf.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();Hud.HeaderLayoutTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
   if(args.Contains("--research-current")){var current=new ChatGoal();current.Refresh();if(!current.HasGoal)throw new Exception("No current goal");var context=DetectorResearch.Prepare(current.Text);File.WriteAllText(Path.Combine(Hud.Root,"current-detector-research.json"),context);return;}
   try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_process_started",value=new{pid=Environment.ProcessId,args}})+Environment.NewLine);}catch{} // Claude 2026-10-21: trace silent start failures
   using var mutex=new System.Threading.Mutex(true,"Local\\EldenGuideTestHud",out var first);if(!first&&waitingPrev){for(var w=0;w<25&&!first;w++){System.Threading.Thread.Sleep(200);try{first=mutex.WaitOne(0,false);}catch(System.Threading.AbandonedMutexException){first=true;}}}
@@ -140,6 +140,17 @@ sealed partial class Hud:Window {
    }
    var m=System.Text.RegularExpressions.Regex.Match(name,@"round(\d+(?:r\d+)?)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
    var roundBadge=m.Success?"R"+m.Groups[1].Value:"";
+   string buildTag="";
+   try{
+    var tagPath=Path.Combine(root,"hud-bin","hud-build-tag.txt");
+    if(File.Exists(tagPath))buildTag=(File.ReadAllText(tagPath)??"").Trim();
+   }catch{}
+   if(!string.IsNullOrWhiteSpace(buildTag)){
+    var baseVer=!string.IsNullOrWhiteSpace(relVer)?relVer:(!string.IsNullOrWhiteSpace(roundBadge)?roundBadge:"v1.0");
+    var header=!string.IsNullOrWhiteSpace(relVer)&&!string.IsNullOrWhiteSpace(roundBadge)?$"{relVer} ({roundBadge} · {buildTag})":$"{baseVer} ({buildTag})";
+    var tip=string.IsNullOrWhiteSpace(name)?header:(string.IsNullOrWhiteSpace(pub)?$"{header}\n{name}":$"{header}\n{name}\n{pub}");
+    return ($"{baseVer} · {buildTag}",tip);
+   }
    if(!string.IsNullOrWhiteSpace(relVer)&&!string.IsNullOrWhiteSpace(roundBadge)){
     var header=$"{relVer} ({roundBadge})";
     var tip=string.IsNullOrWhiteSpace(name)?header:(string.IsNullOrWhiteSpace(pub)?$"{header}\n{name}":$"{header}\n{name}\n{pub}");
@@ -180,6 +191,11 @@ sealed partial class Hud:Window {
    File.WriteAllText(Path.Combine(app3,"data/guides/content-release.json"),"{\"name\":\"agy-round217-dev-test\",\"at\":\"2026-12-07T05:00:00Z\"}");
    var (b3,_)=LoadReleaseVersionBadge(app3);
    if(b3!="R217")throw new Exception($"ReleaseVersionBadge case3 failed: badge='{b3}'");
+   // 4) Optional hud-bin/hud-build-tag.txt hotfix marker (e.g. "perf")
+   Directory.CreateDirectory(Path.Combine(app1,"hud-bin"));
+   File.WriteAllText(Path.Combine(app1,"hud-bin","hud-build-tag.txt"),"perf\n");
+   var (b4,t4)=LoadReleaseVersionBadge(app1);
+   if(b4!="v0.2.7-alpha · perf"||!t4.Contains("R216 · perf"))throw new Exception($"ReleaseVersionBadge case4 failed: badge='{b4}' tip='{t4}'");
   }finally{try{Directory.Delete(tmp,true);}catch{}}
  }
  internal static (StackPanel headerBlock,DockPanel head,Border headSep,Grid titleRow) BuildHeaderBlock(TextBlock title,Border badge,Button lang,Button world,Button close){
@@ -258,6 +274,16 @@ sealed partial class Hud:Window {
  string pendingInstruction="";
  int preparationRetries;DateTime retryAfter=DateTime.MaxValue;
  DateTime reconnectAfter=DateTime.MinValue;
+ long lastStatsRefreshTick;
+ void RefreshStatsText(JsonElement value,bool force=false){
+  if(value.ValueKind!=JsonValueKind.Object)return;
+  var now=Environment.TickCount64;
+  if(!force&&(!settingsExpander.IsExpanded||now-lastStatsRefreshTick<400))return;
+  lastStatsRefreshTick=now;
+  var hp=value.GetProperty("hp").GetInt32();var max=value.GetProperty("maxHp").GetInt32();
+  var ptLabel=value.TryGetProperty("playthrough",out var ptEl)&&ptEl.ValueKind==JsonValueKind.Number&&ptEl.TryGetInt32(out var ptv)&&ptv>=1?UiI18n.T($"第 {ptv} 周目　",ptv==1?"NG  ":$"NG+{ptv-1}  "):"";
+  HudUiPerf.SetText(stats,UiI18n.T($"{ptLabel}生命 {hp} / {max}　等级 {value.GetProperty("level").GetInt32()}　自动监测中",$"{ptLabel}HP {hp}/{max}  Lv {value.GetProperty("level").GetInt32()}  Live"));
+ }
  public Hud(bool idle=false){
   UiI18n.Initialize(Root);
   paused=idle;
@@ -316,7 +342,7 @@ sealed partial class Hud:Window {
   settingsPanel.Children.Add(nearbyLegend);
   settingsPanel.Children.Add(bufferInfo);
   note.Text="正常自动推进，漏检时才手动补推。";note.TextWrapping=TextWrapping.Wrap;note.FontSize=11;note.Foreground=new SolidColorBrush(Color.FromRgb(165,178,192));note.Margin=new Thickness(0,4,0,2);settingsPanel.Children.Add(note);
-  settingsExpander.Content=settingsPanel;grid.Children.Add(settingsExpander);
+  settingsExpander.Content=settingsPanel;settingsExpander.Expanded+=(_,_)=>{if(latestSample.ValueKind==JsonValueKind.Object){RefreshStatsText(latestSample,force:true);lastPreparationRender=default;UpdatePreparation(latestSample);}};grid.Children.Add(settingsExpander);
   if(chatGoal.HasGoal)todos.SetCurrent(chatGoal.Text);RenderTodos();
   backButton.Click+=(_,_)=>{if(FixedMode){showFixedOverview=!showFixedOverview;fixedUiKey="";return;}if(chatGoal.HasGoal){chatGoal.Back();hint.Text=chatGoal.Hint;}else{route.Back();hint.Text=route.Text;}};buttons.Children.Add(backButton);
   registryButton.Click+=(_,_)=>{try{new RegionalOverview(fixedGuide,id=>{fixedGuide.SelectModule(id);fixedActive="";fixedUiKey="";fixedWatch="";RefreshGuidePickers();}).Show();}catch(Exception ex){note.Text="区域清单暂时无法读取："+ex.Message;}};buttons.Children.Add(registryButton);
@@ -335,11 +361,11 @@ sealed partial class Hud:Window {
   bool overlaysInitialized=false;Loaded+=async(_,_)=>{ClampPositionToGameScreen();if(overlaysInitialized)return;overlaysInitialized=true;try{guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_unavailable",new{error=ex.Message});}try{worldMarkers=new WorldMarkerBridge();UpdateWorldToggle();if(worldMarkers!=null){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}UpdateDamageExpectedBanner();}catch(Exception ex){Log("world_markers_unavailable",new{error=ex.Message});}if(!idle)await StartProbe();else{state.Text=UiI18n.T("读取已暂停","Paused");hint.Text=UiI18n.T("点击“开始读取”继续自动推进。","Click Start to resume.");}};
   var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};timer.Tick+=(_,_)=>{
    ClampPositionToGameScreen();
-   if(running&&lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds>3){aligned=false;state.Text=UiI18n.T("状态过期，暂不推进","Stale snapshot · Paused");next.IsEnabled=false;hint.Text=UiI18n.T("等待下一次可信快照。","Waiting for fresh snapshot.");UpdatePreparation(default);}
+   if(running&&lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds>3){aligned=false;HudUiPerf.SetText(state,UiI18n.T("状态过期，暂不推进","Stale snapshot · Paused"));HudUiPerf.SetEnabled(next,false);HudUiPerf.SetText(hint,UiI18n.T("等待下一次可信快照。","Waiting for fresh snapshot."));UpdatePreparation(default);}
    if(!running&&!paused&&!closing&&DateTime.UtcNow>=reconnectAfter){var lg=KnownBuilds.LiveGames();var one=lg.Length==1;foreach(var g in lg)g.Dispose();if(one){reconnectAfter=DateTime.UtcNow.AddSeconds(5);_=StartProbe();}}
    RenderBufferStatus();
    UpdateWorldToggle();
-   if(worldMarkers!=null&&(!worldMarkers.ShowDisconnectedGrace||!running||lastSample==DateTime.MinValue||(DateTime.UtcNow-lastSample).TotalSeconds>2)){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}
+   if(worldMarkers!=null&&(!worldMarkers.ShowDisconnectedGrace||!running||lastSample==DateTime.MinValue||(DateTime.UtcNow-lastSample).TotalSeconds>2)){HudUiPerf.SetText(navigationStatus,worldMarkers.NavigationStatus);HudUiPerf.SetToolTip(navigationStatus,worldMarkers.RouteHint);}
    UpdateDamageExpectedBanner();
    worldMarkers?.EnsureBackend();
   };timer.Start();
@@ -398,10 +424,10 @@ sealed partial class Hud:Window {
  }
  void UpdateDamageExpectedBanner(){
   var warn=worldMarkers?.DamageExpectedWarning;
-  if(!string.IsNullOrWhiteSpace(warn)){damageExpectedText.Text=warn;damageExpectedBanner.Visibility=Visibility.Visible;}
-  else{damageExpectedText.Text="";damageExpectedBanner.Visibility=Visibility.Collapsed;}
+  if(!string.IsNullOrWhiteSpace(warn)){HudUiPerf.SetText(damageExpectedText,warn);HudUiPerf.SetVisibility(damageExpectedBanner,Visibility.Visible);}
+  else{HudUiPerf.SetText(damageExpectedText,"");HudUiPerf.SetVisibility(damageExpectedBanner,Visibility.Collapsed);}
  }
- void UpdateWorldToggle(){bool en=WorldMarkerBridge.IsEnglishUi();var opts=CurrentRouteModeOptions;var mode=worldMarkers?.RouteDisplayMode??"off";var targetOpt=opts.FirstOrDefault(o=>o.mode==mode)??opts[0];if(!ReferenceEquals(routeModePicker.SelectedItem,targetOpt)){updatingRouteMode=true;routeModePicker.SelectedItem=targetOpt;updatingRouteMode=false;}routeModePicker.ToolTip=en?"Path guidance style: Off / Cyan Arrows / Grace Guidance / Grace (Particles) / Starry Grace (Experimental).":"通路指引模式：关闭 / 青色箭头 / 赐福模式 / 赐福（全粒子）（保底稳定版）/ 星辰导虫（实验）（原版赐福金丝主脉 + 黄金星空微尘与十字星芒 + 荒野导虫式追光潮汐流，强方向性；切换后实时生效）。";worldToggle.Content=en?(worldMarkers?.Settings.enabled!=true?"Ground: Off":!worldMarkers.Connected?"Ground: Wait":worldMarkers.CurrentTerrainAllowed?"Ground: On":"Ground: Auto"):(worldMarkers?.Settings.enabled!=true?"地面：关":!worldMarkers.Connected?"地面：未连接":worldMarkers.CurrentTerrainAllowed?"地面：开":"地面：自动");worldToggle.ToolTip=worldMarkers?.Connected==true?(en?"3D ground guidance for dungeons, caves, and marked complex DLC areas.":"地面指引优先用于地下城、洞窟和已标注的DLC复杂地形，普通野外自动停画。当前提供近处目标落点；沿路方向箭头还需逐段核对通路。"):(en?"Click to connect 3D ground marker overlay to the offline game.":"点击开启后会连接当前离线游戏的地面标记组件。")+(string.IsNullOrWhiteSpace(worldMarkers?.LastError)?"":"\n"+worldMarkers.LastError);}
+ void UpdateWorldToggle(){bool en=WorldMarkerBridge.IsEnglishUi();var opts=CurrentRouteModeOptions;var mode=worldMarkers?.RouteDisplayMode??"off";var targetOpt=opts.FirstOrDefault(o=>o.mode==mode)??opts[0];if(!ReferenceEquals(routeModePicker.SelectedItem,targetOpt)){updatingRouteMode=true;routeModePicker.SelectedItem=targetOpt;updatingRouteMode=false;}HudUiPerf.SetToolTip(routeModePicker,en?"Path guidance style: Off / Cyan Arrows / Grace Guidance / Grace (Particles) / Starry Grace (Experimental).":"通路指引模式：关闭 / 青色箭头 / 赐福模式 / 赐福（全粒子）（保底稳定版）/ 星辰导虫（实验）（原版赐福金丝主脉 + 黄金星空微尘与十字星芒 + 荒野导虫式追光潮汐流，强方向性；切换后实时生效）。");HudUiPerf.SetContent(worldToggle,en?(worldMarkers?.Settings.enabled!=true?"Ground: Off":!worldMarkers.Connected?"Ground: Wait":worldMarkers.CurrentTerrainAllowed?"Ground: On":"Ground: Auto"):(worldMarkers?.Settings.enabled!=true?"地面：关":!worldMarkers.Connected?"地面：未连接":worldMarkers.CurrentTerrainAllowed?"地面：开":"地面：自动"));HudUiPerf.SetToolTip(worldToggle,(worldMarkers?.Connected==true?(en?"3D ground guidance for dungeons, caves, and marked complex DLC areas.":"地面指引优先用于地下城、洞窟和已标注的DLC复杂地形，普通野外自动停画。当前提供近处目标落点；沿路方向箭头还需逐段核对通路。"):(en?"Click to connect 3D ground marker overlay to the offline game.":"点击开启后会连接当前离线游戏的地面标记组件。"))+(string.IsNullOrWhiteSpace(worldMarkers?.LastError)?"":"\n"+worldMarkers.LastError));}
  async Task RequestNext(bool automatic=false,bool recovery=false){
   if(FixedMode){fixedGuide.Reset();fixedUiKey="";return;}
   if(requestingNext||closing)return;
@@ -468,30 +494,70 @@ sealed partial class Hud:Window {
   finally{requestingNext=false;next.IsEnabled=running&&lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds<3;}
  }
  async Task StartProbe(){
-  if(running||closing)return;running=true;paused=false;validated=false;aligned=false;samples=0;changes=0;lastSample=DateTime.MinValue;restart.IsEnabled=true;restart.Content=UiI18n.T("暂停读取","Pause");next.IsEnabled=false;state.Text=UiI18n.T("只读连接中…","Connecting…");
+  if(running||closing)return;running=true;paused=false;validated=false;aligned=false;samples=0;changes=0;lastSample=DateTime.MinValue;HudUiPerf.SetEnabled(restart,true);HudUiPerf.SetContent(restart,UiI18n.T("暂停读取","Pause"));HudUiPerf.SetEnabled(next,false);HudUiPerf.SetText(state,UiI18n.T("只读连接中…","Connecting…"));
   resumeCompletedOnStartup=acceptance.Fired;preparationRetries=0;retryAfter=DateTime.MinValue;
   try{
    probe?.Dispose();
    var psi=new ProcessStartInfo(Path.Combine(Root,"memory-bin/MemoryProbe.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};psi.ArgumentList.Add("--read-only");psi.ArgumentList.Add("--watch");psi.ArgumentList.Add("--flags-file");psi.ArgumentList.Add(Path.Combine(Root,"data/live-flag-ids.json"));
    probe=Process.Start(psi)??throw new Exception("无法启动探针");var errorTask=probe.StandardError.ReadToEndAsync();
-   while(await probe.StandardOutput.ReadLineAsync() is string line){if(closing)break;using var doc=JsonDocument.Parse(line);var value=doc.RootElement;var type=value.GetProperty("type").GetString();
+   using var coalescer=new HudUiPerf.ProbeSampleCoalescer();
+   using var drainSignal=new System.Threading.SemaphoreSlim(0);
+   var readerDone=false;
+   Exception? readerError=null;
+   var readerTask=Task.Run(async()=>{
+    string prevMap="";bool prevDead=false;
+    try{
+     while(await probe.StandardOutput.ReadLineAsync() is string line){
+      if(closing)break;
+      var parsed=JsonDocument.Parse(line);
+      var root=parsed.RootElement;
+      var msgType=root.TryGetProperty("type",out var tp)?tp.GetString():null;
+      bool urgent=msgType!="sample";
+      if(!urgent){
+       var curMap=root.TryGetProperty("map",out var mp)?(mp.GetString()??""):"";
+       var curDead=root.TryGetProperty("hp",out var hpEl)&&hpEl.ValueKind==JsonValueKind.Number&&hpEl.TryGetInt32(out var hpVal)&&hpVal<=0;
+       if(curMap!=prevMap||curDead!=prevDead)urgent=true;
+       prevMap=curMap;prevDead=curDead;
+      }
+      coalescer.Enqueue(parsed,urgent);
+      if(drainSignal.CurrentCount==0)drainSignal.Release();
+     }
+    }catch(Exception ex){readerError=ex;}
+    finally{System.Threading.Volatile.Write(ref readerDone,true);try{drainSignal.Release();}catch{}}
+   });
+   while(!closing){
+    using var doc=coalescer.TryDequeue();
+    if(doc==null){
+     if(System.Threading.Volatile.Read(ref readerDone))break;
+     await drainSignal.WaitAsync();
+     continue;
+    }
+    var value=doc.RootElement;var type=value.GetProperty("type").GetString();
     if(type=="attachment"){natural.Reset();naturalGamePid=value.GetProperty("processId").GetInt32();if(UiI18n.SyncWithRunningGame(Root))Dispatcher.Invoke(ApplyUiLanguage);Log("reader_attachment",new{gameProcessId=value.GetProperty("processId").GetInt32(),flagCapacity=value.TryGetProperty("flagCapacity",out var capacity)?capacity.GetInt32():(int?)null,access=value.GetProperty("access").GetString(),positionSource=value.TryGetProperty("positionSource",out var readerPositionSource)?readerPositionSource.GetString():"unknown_legacy"});validated=KnownBuilds.Has(value.GetProperty("exeHash").GetString());if(!validated)throw new Exception("游戏构建未验证，停止测试");if(!value.TryGetProperty("flagCapacity",out var readerCapacity)||!readerCapacity.TryGetInt32(out var supportedFlags)||supportedFlags<DetectionLimits.MaxBatch)throw new Exception("检测器容量与向导不匹配，请同步更新只读检测器；停止自动推进");var newSession=value.GetProperty("processId").ToString()+":"+value.GetProperty("processStart").ToString();if(bufferSession!=newSession){fixedGuide.ResetDetectedSession();TrajectoryBuffer.Reset();}bufferSession=newSession;trajectory?.Dispose();trajectory=new TrajectoryRecorder(Root,value);continue;}
-    if(type!="sample"||!validated){if(type=="unavailable"){lastUnavailable=DateTime.UtcNow;lastUnavailableHudHidden=MenuVisibility.HudSuppressed(value);}natural.Reset();acceptance.BreakContinuity();aligned=false;next.IsEnabled=false;state.Text=UiI18n.T("暂时无法读取，等待加载完成","Waiting for game load…");continue;}
+    if(type!="sample"||!validated){if(type=="unavailable"){lastUnavailable=DateTime.UtcNow;lastUnavailableHudHidden=MenuVisibility.HudSuppressed(value);}natural.Reset();acceptance.BreakContinuity();aligned=false;HudUiPerf.SetEnabled(next,false);HudUiPerf.SetText(state,UiI18n.T("暂时无法读取，等待加载完成","Waiting for game load…"));continue;}
     if(value.GetProperty("map").GetString()?.StartsWith("m255_")==true){lastUnavailable=DateTime.UtcNow;lastUnavailableHudHidden=MenuVisibility.HudSuppressed(value);acceptance.BreakContinuity();continue;}
     var at=value.GetProperty("at").GetDateTimeOffset();if((DateTimeOffset.UtcNow-at).TotalSeconds>3){continue;}lastSample=DateTime.UtcNow;lastUnavailable=DateTime.MinValue;lastUnavailableHudHidden=false;samples++;
-    var hp=value.GetProperty("hp").GetInt32();var max=value.GetProperty("maxHp").GetInt32();map=value.GetProperty("map").GetString()??"未知";var flags=value.GetProperty("flags");
+    map=value.GetProperty("map").GetString()??"未知";
+    if(FixedMode){
+     if(!aligned)aligned=true;
+     RefreshStatsText(value);
+     latestSample=value.Clone();
+     TickFixedGuide(value);
+     bool? needsVerify=string.IsNullOrEmpty(fixedActive)?false:(fixedGuide.LastDispatchedStep is {id:var sid}&&sid==fixedActive&&(!fixedGuide.LastDispatchedStep.locationVerified||fixedGuide.LastDispatchedStep.status!="ready")?true:(bool?)null);
+     trajectory?.Publish(value,fixedActive,needsVerify);
+     continue;
+    }
+    var hp=value.GetProperty("hp").GetInt32();var max=value.GetProperty("maxHp").GetInt32();var flags=value.GetProperty("flags");
     bool? Flag(string id)=>flags.TryGetProperty(id,out var flag)&&flag.ValueKind is JsonValueKind.True or JsonValueKind.False?flag.GetBoolean():null;
     var grace=Flag("73011");var boss=Flag("30110800");var reward=Flag("520030");
     if(!FixedMode&&aligned&&((oldGrace==true&&grace==false)||(oldBoss==true&&boss==false)||(oldReward==true&&reward==false)))throw new Exception("进度回退或角色变化，停止自动推进");
     var inside=map=="m30_11_00_00";var advanced=route.Detect(inside,grace,boss,reward);
     if(!aligned){Log("initial_alignment",route.Index);aligned=true;}else if(advanced>0){changes++;Log("auto_advance",route.Index);}
     oldGrace=grace;oldBoss=boss;oldReward=reward;
-    state.Text=inside?"实时连接 · 死亡降临地下墓地":"实时连接 · 当前区域无测试路线";
-    var ptLabel=value.TryGetProperty("playthrough",out var ptEl)&&ptEl.ValueKind==JsonValueKind.Number&&ptEl.TryGetInt32(out var ptv)&&ptv>=1?UiI18n.T($"第 {ptv} 周目　",ptv==1?"NG  ":$"NG+{ptv-1}  "):"";
-    stats.Text=UiI18n.T($"{ptLabel}生命 {hp} / {max}　等级 {value.GetProperty("level").GetInt32()}　自动监测中",$"{ptLabel}HP {hp}/{max}  Lv {value.GetProperty("level").GetInt32()}  Live");
+    HudUiPerf.SetText(state,inside?"实时连接 · 死亡降临地下墓地":"实时连接 · 当前区域无测试路线");
+    RefreshStatsText(value,force:true);
     latestStats=$"地图 {map}，血量 {hp}/{max}，等级 {value.GetProperty("level").GetInt32()}，采样时间 {at:O}。没有背包与NPC交付检测。";
     latestSample=value.Clone();
-    if(FixedMode){TickFixedGuide(value);bool? needsVerify=string.IsNullOrEmpty(fixedActive)?false:(fixedGuide.LastDispatchedStep is {id:var sid}&&sid==fixedActive&&(!fixedGuide.LastDispatchedStep.locationVerified||fixedGuide.LastDispatchedStep.status!="ready")?true:(bool?)null);trajectory?.Publish(value,fixedActive,needsVerify);continue;}
     trajectory?.Publish(value,null,false);
     if(!requestingNext&&acceptance.Fired&&preparationProblem.Length>0&&preparationRetries<3&&DateTime.UtcNow>=retryAfter){retryAfter=DateTime.MaxValue;_=RequestNext(true,true);}
     hint.Text=inside?route.Text:$"当前地图：{map}\n此区域尚未配置已验证的路线，不会套用地下墓地指引。";
@@ -528,10 +594,12 @@ sealed partial class Hud:Window {
     EnsureBuffer();
     RenderBufferStatus();
    }
+   await readerTask;
+   if(readerError!=null&&!closing&&!paused)throw readerError;
    await probe.WaitForExitAsync();var error=await errorTask;if(probe.ExitCode!=0&&!closing&&!paused)throw new Exception(string.IsNullOrWhiteSpace(error)?"探针结束异常":error);
-   if(!closing)state.Text=paused?UiI18n.T("读取已暂停","Paused"):UiI18n.T("读取已结束 · 游戏可能已退出","Stopped · Game exited");
-  }catch(Exception ex){if(!closing){state.Text=UiI18n.T("读取停止","Stopped");hint.Text=ex.Message;if(ex.Message.Contains("未验证")||ex.Message.Contains("角色变化")||ex.Message.Contains("EAC"))paused=true;Log("probe_failed",new{error=ex.Message,paused});}}
-  finally{trajectory?.Dispose();trajectory=null;running=false;lastUnavailable=DateTime.MinValue;lastUnavailableHudHidden=false;reconnectAfter=DateTime.UtcNow.AddSeconds(5);next.IsEnabled=false;restart.IsEnabled=true;restart.Content=UiI18n.T("继续读取","Resume");stats.Text=stats.Text.Replace("自动监测中","最后读数，已停止更新").Replace("  Live","  Idle");try{if(probe is {HasExited:false})probe.Kill();}catch{}Log("trial_finished",new {samples,changes});}
+   if(!closing)HudUiPerf.SetText(state,paused?UiI18n.T("读取已暂停","Paused"):UiI18n.T("读取已结束 · 游戏可能已退出","Stopped · Game exited"));
+  }catch(Exception ex){if(!closing){HudUiPerf.SetText(state,UiI18n.T("读取停止","Stopped"));HudUiPerf.SetText(hint,ex.Message);if(ex.Message.Contains("未验证")||ex.Message.Contains("角色变化")||ex.Message.Contains("EAC"))paused=true;Log("probe_failed",new{error=ex.Message,paused});}}
+  finally{trajectory?.Dispose();trajectory=null;running=false;lastUnavailable=DateTime.MinValue;lastUnavailableHudHidden=false;reconnectAfter=DateTime.UtcNow.AddSeconds(5);HudUiPerf.SetEnabled(next,false);HudUiPerf.SetEnabled(restart,true);HudUiPerf.SetContent(restart,UiI18n.T("继续读取","Resume"));HudUiPerf.SetText(stats,stats.Text.Replace("自动监测中","最后读数，已停止更新").Replace("  Live","  Idle"));try{if(probe is {HasExited:false})probe.Kill();}catch{}Log("trial_finished",new {samples,changes});}
  }
  void RenderTodos(){
   if(todoVersion==todos.Version)return;todoVersion=todos.Version;completedRows.Children.Clear();

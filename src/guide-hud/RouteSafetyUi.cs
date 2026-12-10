@@ -7,7 +7,9 @@ using System.Windows.Controls;
 using System.Windows.Media;
 namespace GuideTestHud;
 sealed partial class Hud {
- static JsonElement[] SafetyPolicies(){try{using var d=JsonDocument.Parse(File.ReadAllText(Path.Combine(Root,"data/guides/route-safety-policy.json")));return d.RootElement.GetProperty("checkpoints").EnumerateArray().Select(x=>x.Clone()).ToArray();}catch{return Array.Empty<JsonElement>();}}
+ static JsonElement[]? cachedSafetyPolicies;
+ static JsonElement[] SafetyPolicies(){if(cachedSafetyPolicies!=null)return cachedSafetyPolicies;try{using var d=JsonDocument.Parse(File.ReadAllText(Path.Combine(Root,"data/guides/route-safety-policy.json")));return cachedSafetyPolicies=d.RootElement.GetProperty("checkpoints").EnumerateArray().Select(x=>x.Clone()).ToArray();}catch{return Array.Empty<JsonElement>();}}
+ string lastRouteSafetyKey="";
  readonly TextBlock safetyWarning=new(){TextWrapping=TextWrapping.Wrap,Foreground=Brushes.Orange,Margin=new Thickness(0,5,0,5),Visibility=Visibility.Collapsed};
  Button? safetyButton;
  void AddRouteSafety(StackPanel panel){
@@ -17,5 +19,5 @@ sealed partial class Hud {
    MessageBox.Show(this,text,UiI18n.T("机关与不可逆操作检查","Safety & Irreversible Check"),MessageBoxButton.OK,MessageBoxImage.Warning);
   };panel.Children.Add(b);panel.Children.Add(safetyWarning);
  }
- void UpdateRouteSafety(string currentMap){var warnings=SafetyPolicies().Where(e=>e.GetProperty("maps").EnumerateArray().Any(m=>m.GetString()==currentMap)).Select(e=>{var id=e.TryGetProperty("id",out var idEl)?idEl.GetString():null;var (t,w)=UiI18n.TranslateSafetyPolicy(id,e.GetProperty("title").GetString()??"",e.GetProperty("warning").GetString()??"");return t+": "+w;}).ToArray();safetyWarning.Text=string.Join("\n",warnings);safetyWarning.Visibility=warnings.Length>0?Visibility.Visible:Visibility.Collapsed;}
+ void UpdateRouteSafety(string currentMap){var k=currentMap+"|"+UiI18n.Language;if(k==lastRouteSafetyKey)return;lastRouteSafetyKey=k;var warnings=SafetyPolicies().Where(e=>e.GetProperty("maps").EnumerateArray().Any(m=>m.GetString()==currentMap)).Select(e=>{var id=e.TryGetProperty("id",out var idEl)?idEl.GetString():null;var (t,w)=UiI18n.TranslateSafetyPolicy(id,e.GetProperty("title").GetString()??"",e.GetProperty("warning").GetString()??"");return t+": "+w;}).ToArray();HudUiPerf.SetText(safetyWarning,string.Join("\n",warnings));HudUiPerf.SetVisibility(safetyWarning,warnings.Length>0?Visibility.Visible:Visibility.Collapsed);}
 }

@@ -549,7 +549,7 @@ def _planner_checkpoint() -> None:
         pass
 
 
-_BCACHE_SCHEMA = "ernav-bcache-v1-r222r5"
+_BCACHE_SCHEMA = "ernav-bcache-v1-r226r3"
 
 
 def _bcache_path_for(mesh):
@@ -709,13 +709,26 @@ def _get_mesh_base_cache(mesh) -> dict:
                 rise_h = np.maximum(0.0, -mesh.ledge_drop)
                 l_dcy = (cd[nwalk:, 1] - cs[nwalk:, 1]).astype(np.float32)
                 l_steep_walk = (lk == "walk") & (np.abs(l_dcy) >= 0.38)
-                # R196 (Ticket 20261201-214530-cf6b803d): mirror overworld >9m / >12m near-lethal drop penalties in dungeons
-                # so safe stairs/lifts are always preferred over dangerous 10-15m baked drop chains.
+                # R196 + R226r2 (Farum Azula baked-drop safety): calibrated cost tiers for unreviewed automatic
+                # dungeon baked drops (>4.5m / >6m / >8m / >12m + horizontal-reach surcharge) so curated drops,
+                # stairs, and lifts are always preferred over dangerous 4-15m automatic plunges.
+                _l_dh_all = np.hypot(
+                    anchor[:, 1, 0] - anchor[:, 0, 0],
+                    anchor[:, 1, 2] - anchor[:, 0, 2],
+                )
                 l_drop_pen = (
                     85.0
-                    + np.minimum(80.0, 2.0 * np.maximum(0.0, drop_h - 2.0) ** 2)
-                    + np.where(drop_h > 9.0, 220.0 + 25.0 * (drop_h - 9.0), np.where(drop_h > 6.0, 60.0 * (drop_h - 6.0) / 3.0, 0.0))
-                    + np.where(drop_h > 12.0, 500.0 + 120.0 * (drop_h - 12.0), 0.0)
+                    + np.minimum(140.0, 3.5 * np.maximum(0.0, drop_h - 2.0) ** 2)
+                    + np.where(drop_h > 4.5, 110.0 + 35.0 * (drop_h - 4.5), 0.0)
+                    + np.where(drop_h > 6.0, 180.0 + 55.0 * (drop_h - 6.0), 0.0)
+                    + np.where(drop_h > 8.0, 1400.0 + 220.0 * (drop_h - 8.0), 0.0)
+                    + np.where(drop_h > 12.0, 800.0 + 180.0 * (drop_h - 12.0), 0.0)
+                    + np.where(drop_h > 2.0, 40.0 * np.maximum(0.0, _l_dh_all - 1.4), 0.0)
+                )
+                l_jg_pen = (
+                    90.0
+                    + 180.0 * np.maximum(0.0, _l_dh_all - 1.8)
+                    + np.where(drop_h > 2.5, 60.0 * (drop_h - 2.5), 0.0)
                 )
                 l_pen = np.where(
                     lk == "walk",
@@ -723,7 +736,7 @@ def _get_mesh_base_cache(mesh) -> dict:
                     np.where(
                         lk == "drop",
                         l_drop_pen,
-                        np.where(lk == "jump_up", 80.0 + np.minimum(24.0, 8.0 * rise_h), 90.0),
+                        np.where(lk == "jump_up", 80.0 + np.minimum(24.0, 8.0 * rise_h), l_jg_pen),
                     ),
                 )
                 # R222r5 (Ticket ext-20261208-182817-e7900bbf): physics-calibrated tiered surcharge on non-torrent
@@ -744,6 +757,28 @@ def _get_mesh_base_cache(mesh) -> dict:
                     )
                     l_pen = l_pen.astype(np.float64, copy=True)
                     l_pen[_onfoot_up_ledge] += _er_ju.onfoot_upward_jump_penalty(rise_h[_onfoot_up_ledge], _l_dh_ju)
+                # R226r3: Massive soft A* surcharge (instead of hard edge deletion) on non-torrent high-reach abyss drops,
+                # downward jump_gaps, and tiny-pad (>4m, <32-cell) drops. Guarantees safe walks/stairs/lifts/curated routes
+                # ALWAYS win over abyss pillar leaps (Farum Azula 7a4800f6/a4e02ef4/4f29d71d & Top-5 audit) while preserving
+                # single-path pure-navmesh dungeon reachability in STRICT=1 census (zero ready->fail regressions).
+                _is_spring_bc = (lk == "spring") | (lk == "spring_drop")
+                _abyss_drop_m = (~_is_torrent_ledge) & (~_is_spring_bc) & (lk == "drop") & (drop_h > 2.5) & (_l_dh_all > 2.75)
+                _abyss_jg_m = (~_is_torrent_ledge) & (~_is_spring_bc) & (lk == "jump_gap") & (drop_h > 2.5) & (_l_dh_all > 3.20)
+                _rc_bc = getattr(_blk_m_ju, "region_cells", None)
+                _tiny_hi_drop_m = (
+                    (lk != "walk") & (~_is_spring_bc) & (drop_h > 4.0)
+                    & ((_rc_bc[src[nwalk:]] < 32) | (_rc_bc[dst[nwalk:]] < 32))
+                    if (_rc_bc is not None and len(_rc_bc) == _blk_m_ju.n)
+                    else np.zeros(len(lk), dtype=bool)
+                )
+                if np.any(_abyss_drop_m) or np.any(_abyss_jg_m) or np.any(_tiny_hi_drop_m):
+                    l_pen = l_pen.astype(np.float64, copy=True)
+                    if np.any(_abyss_drop_m):
+                        l_pen[_abyss_drop_m] += 3500.0 + 250.0 * (_l_dh_all[_abyss_drop_m] - 2.75)
+                    if np.any(_abyss_jg_m):
+                        l_pen[_abyss_jg_m] += 3500.0 + 250.0 * (_l_dh_all[_abyss_jg_m] - 3.20)
+                    if np.any(_tiny_hi_drop_m):
+                        l_pen[_tiny_hi_drop_m] += 2500.0
                 cost_full[nwalk:] = (
                     np.linalg.norm(cs[nwalk:] - anchor[:, 0], axis=1)
                     + np.linalg.norm(anchor[:, 0] - anchor[:, 1], axis=1)
@@ -1351,12 +1386,18 @@ def ernav_dungeon_corridor(
         # R181 (ticket 20261202-190139-61ad9f30): enforce drop cap unconditionally (default 15.05m when live HUD sends policy=None)
         is_spring_l = (mesh.ledge_kind == "spring") | (mesh.ledge_kind == "spring_drop")
         denied |= (~is_spring_l) & (mesh.ledge_drop > eff_max_drop)
-        # R223 (Jump-census anomaly deeproot.12037380): hard physical rise cap on non-spring baked jump_up / jump_gap edges,
-        # and gate spirit-spring edges on Torrent availability (allowTorrent != False).
+        # R223 (Jump-census anomaly deeproot.12037380): hard physical rise cap on non-spring baked jump_up / jump_gap edges.
         if hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
             _l_dy_up = mesh.ledge_anchors[:, 1, 1] - mesh.ledge_anchors[:, 0, 1]
-            _is_torrent_d = mesh.mid in ("m12_02_00_00", "m12_03_00_00", "m12_05_00_00")
-            _max_baked_up = 3.85 if _is_torrent_d else 1.85
+            _torrent_maps = ("m12_02_00_00", "m12_03_00_00", "m12_05_00_00")
+            _blk_den = getattr(mesh, "block", None)
+            if hasattr(_blk_den, "poly_offsets") and hasattr(mesh, "sub_mids"):
+                _sub_idx_den = np.searchsorted(_blk_den.poly_offsets[1:], l_src_all, side="right")
+                _t_sub_den = np.array([sm in _torrent_maps for sm in mesh.sub_mids], dtype=bool)
+                _is_torrent_den = _t_sub_den[_sub_idx_den]
+            else:
+                _is_torrent_den = np.full(mesh.ledges_used, mesh.mid in _torrent_maps, dtype=bool)
+            _max_baked_up = np.where(_is_torrent_den, 3.85, 1.85)
             denied |= ((mesh.ledge_kind == "jump_up") | (mesh.ledge_kind == "jump_gap")) & (_l_dy_up > _max_baked_up)
         if policy and policy.get("allowTorrent") is False:
             denied |= is_spring_l

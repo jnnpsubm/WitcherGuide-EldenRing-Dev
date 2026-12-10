@@ -65,11 +65,22 @@ sealed class OfflineNavigator:IDisposable {
  public double InitializingSeconds=>State=="initializing"?Math.Max(0,(DateTime.UtcNow-initStarted).TotalSeconds):PlanningSeconds;
  public string PlanningStage{get{lock(gate)return planningStage;}}
  public bool IsColdInitializing{get{lock(gate){return state=="initializing"||(state=="planning"&&route==null&&(!hasCompletedRoute||planningStage is "building_ow_shards" or "loading_dungeon_cache" or "prewarming"||Math.Max(0,(DateTime.UtcNow-requested).TotalSeconds)>=3.0));}}}
+ string lastStatusWriteKey="";long lastPlanningStatusWriteMs;
+ internal static bool ShouldWriteStatusPayload(ref string lastKey,string nextKey){
+  if(string.Equals(lastKey,nextKey,StringComparison.Ordinal))return false;
+  lastKey=nextKey;
+  return true;
+ }
+ void WriteNavStatusDedup(string dedupKey,string json,bool force=false){
+  if(!force&&!ShouldWriteStatusPayload(ref lastStatusWriteKey,dedupKey))return;
+  if(force)lastStatusWriteKey=dedupKey;
+  HudUiPerf.WriteTextAtomic(Path.Combine(Hud.Root,"offline-navigation-status.json"),json);
+ }
  Process EnsureWorkerProcess(){
   if(process==null||process.HasExited){
    var python=Path.GetFullPath(Path.Combine(Hud.Root,"../../work/offline-nav-tools/python313/python.exe"));
    process=new Process{StartInfo=new ProcessStartInfo(python){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Hud.Root}};
-   process.StartInfo.ArgumentList.Add(Path.Combine(Hud.Root,"navigation/route_server.py"));process.Start();workerStderr=process.StandardError.ReadToEndAsync();
+   process.StartInfo.ArgumentList.Add(Path.Combine(Hud.Root,"navigation/route_server.py"));process.Start();HudUiPerf.ApplyBelowNormalPriority(process);workerStderr=process.StandardError.ReadToEndAsync();
   }
   return process;
  }
@@ -261,7 +272,13 @@ sealed class OfflineNavigator:IDisposable {
       if(ShouldDrainStaleFrame(frameId,nextKey,frameState))continue;
       if(frame.RootElement.TryGetProperty("stage",out var sgEl)&&sgEl.ValueKind==JsonValueKind.String){lock(gate)planningStage=sgEl.GetString()??"";}
       if(frameState!="planning")break;
-      lock(gate){if(!disposed&&key==nextKey)File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state="planning",stage=planningStage,elapsedSeconds=timer.Elapsed.TotalSeconds}));}
+      lock(gate){
+       var nowPlanMs=Environment.TickCount64;
+       if(!disposed&&key==nextKey&&(nowPlanMs-lastPlanningStatusWriteMs>=1000||!lastStatusWriteKey.StartsWith("plan:"+target.id+":"+planningStage,StringComparison.Ordinal))){
+        lastPlanningStatusWriteMs=nowPlanMs;
+        WriteNavStatusDedup("plan:"+target.id+":"+planningStage+":"+(int)timer.Elapsed.TotalSeconds,JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state="planning",stage=planningStage,elapsedSeconds=timer.Elapsed.TotalSeconds}));
+       }
+      }
      }
      using var doc=JsonDocument.Parse(reply);var r=doc.RootElement;
      if(!r.TryGetProperty("id",out var responseId)||responseId.GetString()!=nextKey)throw new InvalidDataException("Planner response did not match the current request");
@@ -284,7 +301,13 @@ sealed class OfflineNavigator:IDisposable {
       lock(gate){if(!disposed&&key==nextKey&&!RouteStability.ShouldKeepCommittedRoute(route,next,observedMap.Length==12?observedMap:reqMap,observedStart??reqStart,reqWasBlocked))route=next;}
      }
      // A failed alternative must not withdraw the current, locally clipped route.
-     lock(gate){if(!disposed&&key==nextKey)File.WriteAllText(Path.Combine(Hud.Root,"offline-navigation-status.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state=State,rejectedActions=blockedTransitions.Length,rejectedGround=obstacles.Length,result=r.Clone()}));}
+     lock(gate){
+      if(!disposed&&key==nextKey){
+       var resultRaw=r.GetRawText();
+       var dedupKey=$"done:{target.id}:{State}:{blockedTransitions.Length}:{obstacles.Length}:{resultRaw}";
+       WriteNavStatusDedup(dedupKey,JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,goal=target.id,state=State,rejectedActions=blockedTransitions.Length,rejectedGround=obstacles.Length,result=r.Clone()}));
+      }
+     }
      try{File.Delete(Path.Combine(Hud.Root,"offline-navigation-error.txt"));}catch{}
     }catch(Exception ex){lock(gate){if(key==nextKey){State="planner_error";failures++;failedStart=start;failedMap=map;}}try{process?.Kill(entireProcessTree:true);}catch{}
      var detail=ex.Message;try{if(workerStderr!=null){var stderr=await workerStderr.WaitAsync(TimeSpan.FromSeconds(2));if(!string.IsNullOrWhiteSpace(stderr))detail+="\n"+stderr;}}catch{}
@@ -447,6 +470,10 @@ sealed class OfflineNavigator:IDisposable {
   if(TargetPositionKey(liveInit,null,true)!=TargetPositionKey(liveInit,r,true))throw new Exception("LiveTarget key changed frame on route arrival");
   if(TargetPositionKey(liveSmall,r,true)!=string.Join(",",r.target)||TargetPositionKey(liveBig,r,true)!=string.Join(",",WorldPosition(liveBig.map,liveBig.position).Item2)||TargetPositionKey(liveSmall,r,false)!=string.Join(",",liveSmall.position))throw new Exception("LiveTarget key hysteresis failed");
   if(TargetMapKey(seamA,true)!=TargetMapKey(seamB,true)||TargetPositionKey(seamA,seamRoute,true)!=TargetPositionKey(seamB,seamRoute,true))throw new Exception("LiveTarget key broke across overworld tile seam");
+  // R226 Perf: status-write deduplication + BelowNormal worker priority helper
+  var dedupState="";
+  if(!ShouldWriteStatusPayload(ref dedupState,"k1")||dedupState!="k1"||ShouldWriteStatusPayload(ref dedupState,"k1")||!ShouldWriteStatusPayload(ref dedupState,"k2")||dedupState!="k2")throw new Exception("ShouldWriteStatusPayload dedup contract failed");
+  if(HudUiPerf.ApplyBelowNormalPriority(null))throw new Exception("ApplyBelowNormalPriority(null) should return false");
  }
  internal static bool ShouldDrainStaleFrame(string? frameId,string expectedId,string frameState)=>(!string.IsNullOrEmpty(frameId)&&frameId!=expectedId)||(string.IsNullOrEmpty(frameId)&&frameState=="superseded");
  public void Dispose(){disposed=true;try{process?.Kill(entireProcessTree:true);}catch{}process?.Dispose();}

@@ -4352,6 +4352,66 @@ def plan_ernav_corridor(
                 )
                 if isinstance(cand_s, dict) and cand_s.get("state") == "offline_corridor_candidate" and not cand_s.get("missingFloorSamples"):
                     cand = cand_s
+            # R226 (Ticket ext-20261210-081654-f34cd6c0): When standing on a large docked lift platform
+            # (e.g. Leyndell Divine Bridge grand elevator lift:11001535, ~8m x 8m animated asset with no static navmesh),
+            # snap off the docked platform to its adjacent landing lever/exit and prepend [start -> landing].
+            if (
+                isinstance(cand, dict) and cand.get("state") == "off_mesh"
+                and isinstance(ernav_req.get("start"), (list, tuple)) and len(ernav_req["start"]) == 3
+            ):
+                _st_lp = [float(x) for x in ernav_req["start"]]
+                _lift_cands = []
+                _seen_lids = set()
+                for _lnk in getattr(mesh, "links", ()):
+                    if getattr(_lnk, "kind", None) == "lift":
+                        _lr = getattr(_lnk, "row", None) or {}
+                        _lid = str(_lr.get("id") or "")
+                        if _lid and _lid not in _seen_lids:
+                            _fp = _lr.get("fromPosition")
+                            _tp = _lr.get("toPosition")
+                            _pc = _lr.get("platformCenter")
+                            if isinstance(_fp, (list, tuple)) and len(_fp) == 3 and isinstance(_tp, (list, tuple)) and len(_tp) == 3:
+                                _seen_lids.add(_lid)
+                                _lift_cands.append((_lid, [float(x) for x in _fp], [float(x) for x in _tp], [float(x) for x in _pc] if isinstance(_pc, (list, tuple)) and len(_pc) == 2 else None))
+                for _rl in (req.get("lifts") or ()):
+                    if isinstance(_rl, dict) and str(_rl.get("map") or "") == map_id:
+                        _lid = str(_rl.get("id") or "")
+                        _fp = _rl.get("from")
+                        _tp = _rl.get("to")
+                        _pc = _rl.get("platformCenter")
+                        if _lid and _lid not in _seen_lids and isinstance(_fp, (list, tuple)) and len(_fp) == 3 and isinstance(_tp, (list, tuple)) and len(_tp) == 3:
+                            _seen_lids.add(_lid)
+                            _lift_cands.append((_lid, [float(x) for x in _fp], [float(x) for x in _tp], [float(x) for x in _pc] if isinstance(_pc, (list, tuple)) and len(_pc) == 2 else None))
+                _best_landing = None
+                _best_ld = 1e9
+                for _lid, _fp, _tp, _pc in _lift_cands:
+                    _px = _pc[0] if _pc is not None else 0.5 * (_fp[0] + _tp[0])
+                    _pz = _pc[1] if _pc is not None else 0.5 * (_fp[2] + _tp[2])
+                    _dh_plat = math.hypot(_st_lp[0] - _px, _st_lp[2] - _pz)
+                    if _dh_plat <= 7.0:
+                        for _endp in (_fp, _tp):
+                            if abs(_st_lp[1] - _endp[1]) <= 1.5:
+                                _d_end = math.dist(_st_lp, _endp)
+                                if _d_end < _best_ld:
+                                    _best_ld = _d_end
+                                    _best_landing = _endp
+                if _best_landing is not None:
+                    _cand_lp = est.ernav_dungeon_corridor(
+                        mesh,
+                        dict(ernav_req, start=_best_landing),
+                        preview_open_door_ids=preview_open_door_ids,
+                        preview_moving_link_ids=preview_moving_link_ids,
+                    )
+                    if isinstance(_cand_lp, dict) and _cand_lp.get("state") == "offline_corridor_candidate" and not _cand_lp.get("missingFloorSamples"):
+                        _pts_lp = list(_cand_lp.get("points") or [])
+                        if len(_pts_lp) >= 2 and math.dist(_st_lp, _pts_lp[0]) > 0.05:
+                            _cand_lp = dict(_cand_lp)
+                            _cand_lp["points"] = [_st_lp] + _pts_lp
+                            if "segmentKinds" in _cand_lp and isinstance(_cand_lp["segmentKinds"], list):
+                                _cand_lp["segmentKinds"] = ["walk"] + list(_cand_lp["segmentKinds"])
+                            if "segmentSource" in _cand_lp and isinstance(_cand_lp["segmentSource"], list):
+                                _cand_lp["segmentSource"] = ["lift_platform_exit"] + list(_cand_lp["segmentSource"])
+                        cand = _cand_lp
     except MemoryError:
         raise
     except Exception as _ex:
@@ -5672,6 +5732,15 @@ def plan_ernav_overworld(
     _LAST_POST_GUARD_REJECT = False
     if not isinstance(req, dict):
         return None
+    # R226 RAM audit: when actively routing in overworld, evict idle mega-dungeon graphs (>350 MB,
+    # e.g. m11_00 676 MB / m15_00 355 MB) from _CACHE so they don't stack atop the ~1.75 GB overworld cache.
+    if _CACHE:
+        _d_before = len(_CACHE)
+        if sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()) > 350 * 1024 * 1024:
+            _evict_dungeon_cache(protect_map=None, max_entries=1, max_bytes=350 * 1024 * 1024, min_keep=0)
+            if len(_CACHE) < _d_before:
+                import gc as _gc_ow
+                _gc_ow.collect()
     map_id = str(req.get("map") or "").strip()
     tmap = str(req.get("targetMap") or map_id).strip()
     if map_id.startswith("m60_") and tmap.startswith("m60_"):
@@ -11108,6 +11177,11 @@ def chord_has_wall_clearance(
             return False
         y_prev = float(fl)
         prev_loc = cur_loc
+    # R226r3 (P1 ext-20261210-114658-926802f0): In multi-story buildings (e.g. Ashen Capital m11_05),
+    # a 2D chord can descend/ascend onto a different floor directly under/over pb2 and arrive meters off yb.
+    # Require the tracked walkable floor at the chord end (kc == n_c) to match yb's floor!
+    if abs(y_prev - (float(yb) + off_y)) > 0.95:
+        return False
     # R221: prevent string-pull chords from dipping closer to a >5.0m open cliff edge than endpoints
     if float(min_cliff_m) > 0.0 and dh > 0.30 and block is not None:
         ka = voxel_cliff_edge_dist_at_world(block, float(pa2[0]) + off_x, float(ya) + off_y, float(pa2[1]) + off_z, max_dist_m=min_cliff_m)
