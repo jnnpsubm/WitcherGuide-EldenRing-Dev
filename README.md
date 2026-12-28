@@ -54,6 +54,16 @@
 2. Use **7-Zip** to extract **`GraceTrail-2.0-Data.7z.001`** (7-Zip automatically merges `.002`) into a folder, then extract **`GraceTrail-0.3.0-alpha-Core.zip`** into the **same root folder** so `app/` merges (`app/data/navmesh`, `app/ernav/data`, `app/data/guides`, `app/navigation`, `app/hud-bin`, `app/ground-guide`, and `gracetrail.me3` at the same level).
 3. **Manager compatibility**: **Manual download** is recommended. Directly compatible with **ME3 Manager** (import `gracetrail.me3` after merging both archives). **Vortex / MO2** can download files, but default extensions do **not** automatically merge split archives, configure `.me3`, or install `.NET 10` / Python dependencies — use an ME3 extension or merge manually.
 
+### Migrating from `v0.2.x` (Existing Users)
+1. **Extract into a brand-new folder** — do **not** overwrite your old `WitcherGuide/` folder (avoids leftover `.cmd`/`.ps1` scripts, `app/dotnet/`, `app/python313/`, `MemoryProbe.exe`, and `EldenSaveHotkeys/`).
+2. **Install the 4 prerequisites above** manually (`7-Zip`, `me3`, `.NET 10 Desktop Runtime`, `Python 3.11–3.13` + `pip install numpy scipy zstandard`).
+3. **Your in-game progress is safe:** GraceTrail reads live game event flags directly, so completed items auto-sync on first launch.
+4. **Optional files to copy from old `WitcherGuide\app\` → new `app\`:**
+   - Branch choices, manual skips & confirmation state: `fixed-guide-progress.json`, `fixed-guide-progress.json.slots.json`
+   - Checklist state: `todo-progress*.json`
+   - HUD & trail preferences: `hud-display-settings.json`, `ui-language.json`, `world-markers-settings.json`, `map-route-overlay.json`, `hud-visibility.json`
+   - Keep `user-feedback\` (root) and `app\auto-snapshots\` in your old folder as a backup until you confirm the new install works (`EldenSaveHotkeys` F11 helper is no longer bundled in `v0.3.0-alpha`).
+
 ### Launch
 - **Recommended (official `me3` installer)**: simply **double-click `gracetrail.me3`**.
 - **Portable `me3` fallback (CLI)**: `me3 launch --profile gracetrail.me3`
@@ -104,6 +114,16 @@
    *（若已有 Nexus 上的 `GraceTrail-2.0-Data.7z`，内容完全一致，无需重复下载 `.001`/`.002`。）*
 2. 用 **7-Zip** 解压 **`GraceTrail-2.0-Data.7z.001`**（会自动合并读取 `.002`），再将 **`GraceTrail-0.3.0-alpha-Core.zip`** 解压到**同一个根目录**让 `app/` 合并（`app/data/navmesh`、`app/ernav/data`、`app/data/guides`、`app/navigation`、`app/hud-bin`、`app/ground-guide` 与 `gracetrail.me3` 在同一层）。
 3. **管理器说明**：推荐 **Manual download（手动下载）**。直接兼容 **ME3 Manager**（合并后导入 `gracetrail.me3`）。**Vortex / MO2** 仅支持下载，默认扩展不会自动合并分包、配置 `.me3` 或安装 `.NET 10` / Python 依赖，需配合 ME3 扩展或手动合并。
+
+### 老用户迁移说明（`v0.2.x` → `v0.3.0-alpha`）
+1. **解压到全新目录，不要直接覆盖旧目录**：避免残留旧版 `.cmd`/`.ps1`、`app/dotnet/`、`app/python313/`、`MemoryProbe.exe`、`EldenSaveHotkeys/`。
+2. **先手动装好上述 4 个官方前置**：`7-Zip`、`me3`、`.NET 10 Desktop Runtime`、`Python 3.11–3.13`（并执行 `pip install numpy scipy zstandard`）。
+3. **游戏收集进度不会丢**：向导直接读取游戏事件旗标，启动新版自动识别已完成项。
+4. **可选从旧 `WitcherGuide\app\` 复制到新 `app\` 的个人文件**：
+   - 分支选择 / 手动跳过 / 确认状态：`fixed-guide-progress.json`、`fixed-guide-progress.json.slots.json`
+   - 清单状态：`todo-progress*.json`
+   - 界面与线条偏好：`hud-display-settings.json`、`ui-language.json`、`world-markers-settings.json`、`map-route-overlay.json`、`hud-visibility.json`
+   - 根目录 `user-feedback\` 与 `app\auto-snapshots\` 建议先随旧目录保留作备份，确认新版稳定后再删（`v0.3.0-alpha` 分离版不再内置 F11 `EldenSaveHotkeys`）。
 
 ### 启动方式
 - **推荐（官方 `me3` 安装版）**：直接**双击 `gracetrail.me3`** 启动。
