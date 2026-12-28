@@ -1,0 +1,4 @@
+# Required Python packages for GraceTrail offline pathfinding (Python 3.11-3.13 x64)
+numpy>=2.0
+scipy>=1.13
+zstandard>=0.22

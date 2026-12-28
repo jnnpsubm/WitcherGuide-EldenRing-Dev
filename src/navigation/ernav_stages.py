@@ -13,6 +13,7 @@ import json
 import math
 import os
 import pathlib
+import shutil
 import time
 import numpy as np
 import slim_formats as _sf
@@ -130,14 +131,20 @@ def _is_static_wall_pt(blk, wx: float, wy: float, wz: float) -> bool:
     gz_i = int(math.floor((wz - blk.oz) / blk.cs))
     if not (0 <= gx_i < blk.bw and 0 <= gz_i < blk.bh):
         return False
-    import ernav_router as _er_sw
-    first_arr, flr_arr, poly_arr, ceil_arr = _er_sw._get_block_voxel_arrays(blk)
+    va = getattr(blk, "_r223_voxel_arrays", None)
+    if va is None:
+        import ernav_router as _er_sw
+        va = _er_sw._get_block_voxel_arrays(blk)
+    first_arr, flr_arr, poly_arr, ceil_arr = va
     cell_i = gz_i * blk.bw + gx_i
     f0, f1 = int(first_arr[cell_i]), int(first_arr[cell_i + 1])
-    near_p = [int(poly_arr[ci]) for ci in range(f0, f1) if abs(float(flr_arr[ci]) - wy) <= 0.95]
-    if any(pv >= 0 for pv in near_p):
-        return False
-    if near_p:
+    has_neg = False
+    for ci in range(f0, f1):
+        if abs(float(flr_arr[ci]) - wy) <= 0.95:
+            if int(poly_arr[ci]) >= 0:
+                return False
+            has_neg = True
+    if has_neg:
         # Baked voxel explicitly recorded poly < 0 (wall / eroded obstacle) here; never allow _rev_tris to override it.
         return True
     # Open air above a lower floor (e.g. drop/balcony/stairwell over lower room) is NOT a solid wall!
@@ -213,6 +220,14 @@ def compute_graph_sources(world: str) -> dict[str, int]:
     return out
 
 
+# Single-mechanism exemption (ticket 20261226-171128-adac32de): forge.m42_02.gate2-ride
+# is the toggleable sluice gate AEG449_016_0501 itself (asset:42021603 == door:42020601),
+# so riding it must not be blocked by its own closed-gate box while keeping plain walks gated.
+_SPECIAL_RIDDEN_DOOR_EXEMPTIONS: dict[str, str] = {
+    "asset:42021603": "door:42020601",
+}
+
+
 def _ridden_lift_pids(actions_or_sources) -> set[str]:
     """Extract platform numeric IDs ('10001510' from 'lift:10001510') for ridden lifts."""
     pids: set[str] = set()
@@ -240,12 +255,15 @@ def _ridden_lift_pids(actions_or_sources) -> set[str]:
                 parts = s.split(":")
                 if len(parts) >= 2 and parts[1]:
                     pids.add(parts[1])
+            elif s in _SPECIAL_RIDDEN_DOOR_EXEMPTIONS:
+                pids.add(s)
     return pids
 
 
 def filter_doors_for_ridden_lifts(doors: list[dict], ridden_pids: set[str]) -> list[dict]:
     if not ridden_pids:
         return doors
+    exempt_dids = {_SPECIAL_RIDDEN_DOOR_EXEMPTIONS[p] for p in ridden_pids if p in _SPECIAL_RIDDEN_DOOR_EXEMPTIONS}
     out = []
     for d in doors:
         did = str(d.get("id") or "")
@@ -253,6 +271,8 @@ def filter_doors_for_ridden_lifts(doors: list[dict], ridden_pids: set[str]) -> l
             parts = did.split(":")
             if len(parts) >= 3 and parts[2] in ridden_pids:
                 continue
+        elif did in exempt_dids:
+            continue
         out.append(d)
     return out
 
@@ -565,13 +585,172 @@ def _planner_checkpoint() -> None:
 
 
 _BCACHE_SCHEMA = "ernav-bcache-v1-r226r3"
+_BCACHE_MMAP_ARRAYS = (
+    "cost_full",
+    "w_dcy",
+    "steep_sill_mask",
+    "cell_order",
+    "cell_key_sorted",
+    "arc_x_lo",
+    "arc_x_hi",
+    "mid_x",
+    "mid_y",
+    "mid_z",
+    "dedup_idx",
+)
 
 
 def _bcache_path_for(mesh):
     cp = getattr(mesh, "_cache_path", None)
-    if cp is None or len(getattr(mesh, "sub_mids", (mesh.mid,))) != 1:
+    if cp is None:
         return None
-    return cp.with_name(f"{cp.stem}.bcache-v1.npz")
+    sub_mids = tuple(getattr(mesh, "sub_mids", (mesh.mid,)))
+    if len(sub_mids) == 1:
+        return cp.with_name(f"{cp.stem}.bcache-v1.npz")
+    if len(sub_mids) > 1:
+        return cp.with_name(f"combined_{'+'.join(sub_mids)}.bcache-v1.npz")
+    return None
+
+
+def _bcache_mmap_dir_for(bc_path: pathlib.Path) -> pathlib.Path:
+    return bc_path.with_suffix(".mmap-v1")
+
+
+def _write_bcache_mmap(
+    bc_dir: pathlib.Path,
+    *,
+    nbase: int,
+    nwalk: int,
+    sub_mids: tuple[str, ...],
+    cost_full: np.ndarray,
+    w_dcy: np.ndarray,
+    steep_sill_mask: np.ndarray,
+    cell_order: np.ndarray,
+    cell_key_sorted: np.ndarray,
+    arc_x_lo: np.ndarray,
+    arc_x_hi: np.ndarray,
+    mid_x: np.ndarray,
+    mid_y: np.ndarray,
+    mid_z: np.ndarray,
+    dedup_idx: np.ndarray,
+    roof_bridges: list[tuple[int, int, np.ndarray, np.ndarray, float]],
+) -> None:
+    """Persist base-edge cache as individual .npy files for zero-copy mmap_mode='r' loading.
+
+    Quantizes cost_full through float32->float64 so loaded values are bit-identical to legacy
+    .bcache-v1.npz while allowing direct float64 memmap reads without heap allocation on reload.
+    """
+    tmp_dir = bc_dir.with_name(f".{bc_dir.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        bc_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        arrays = {
+            "cost_full": cost_full.astype(np.float32, copy=False).astype(np.float64, copy=False),
+            "w_dcy": w_dcy.astype(np.float32, copy=False),
+            "steep_sill_mask": steep_sill_mask.astype(bool, copy=False),
+            "cell_order": cell_order.astype(np.int32, copy=False),
+            "cell_key_sorted": cell_key_sorted.astype(np.int64, copy=False),
+            "arc_x_lo": arc_x_lo.astype(np.float32, copy=False),
+            "arc_x_hi": arc_x_hi.astype(np.float32, copy=False),
+            "mid_x": mid_x.astype(np.float32, copy=False),
+            "mid_y": mid_y.astype(np.float32, copy=False),
+            "mid_z": mid_z.astype(np.float32, copy=False),
+            "dedup_idx": dedup_idx.astype(np.int32, copy=False),
+        }
+        for name, arr in arrays.items():
+            np.save(tmp_dir / f"{name}.npy", arr, allow_pickle=False)
+        has_rb = bool(roof_bridges)
+        if has_rb:
+            np.save(tmp_dir / "rb_uv.npy", np.asarray([(r[0], r[1]) for r in roof_bridges], dtype=np.int32), allow_pickle=False)
+            np.save(tmp_dir / "rb_pa.npy", np.asarray([r[2] for r in roof_bridges], dtype=np.float64), allow_pickle=False)
+            np.save(tmp_dir / "rb_pb.npy", np.asarray([r[3] for r in roof_bridges], dtype=np.float64), allow_pickle=False)
+            np.save(tmp_dir / "rb_w.npy", np.asarray([r[4] for r in roof_bridges], dtype=np.float64), allow_pickle=False)
+        meta = {
+            "schema": _BCACHE_SCHEMA,
+            "nbase": int(nbase),
+            "nwalk": int(nwalk),
+            "sub_mids": list(sub_mids),
+            "has_rb": has_rb,
+        }
+        (tmp_dir / "meta.json").write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+        if bc_dir.exists():
+            shutil.rmtree(bc_dir, ignore_errors=True)
+        if not bc_dir.exists():
+            os.rename(tmp_dir, bc_dir)
+    except MemoryError:
+        raise
+    except Exception as _ex_wm:
+        if _ex_wm.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+            raise
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _load_bcache_mmap(bc_dir: pathlib.Path, *, nbase: int, nwalk: int, sub_mids: tuple[str, ...]):
+    """Load directory-backed mmap base-edge cache; returns tuple of arrays + roof_bridges or None."""
+    meta_path = bc_dir / "meta.json"
+    if not meta_path.is_file():
+        return None
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if (
+        meta.get("schema") != _BCACHE_SCHEMA
+        or int(meta.get("nbase", -1)) != nbase
+        or int(meta.get("nwalk", -1)) != nwalk
+    ):
+        return None
+    if len(sub_mids) > 1 and tuple(str(x) for x in (meta.get("sub_mids") or ())) != sub_mids:
+        return None
+    loaded = {}
+    for name in _BCACHE_MMAP_ARRAYS:
+        fp = bc_dir / f"{name}.npy"
+        if not fp.is_file():
+            return None
+        loaded[name] = np.load(fp, mmap_mode="r", allow_pickle=False)
+    if (
+        len(loaded["cost_full"]) != nbase
+        or loaded["cost_full"].dtype != np.float64
+        or len(loaded["w_dcy"]) != nwalk
+        or len(loaded["steep_sill_mask"]) != nwalk
+        or loaded["steep_sill_mask"].dtype != np.bool_
+        or len(loaded["arc_x_lo"]) != nbase
+        or len(loaded["arc_x_hi"]) != nbase
+        or len(loaded["mid_x"]) != nbase
+        or len(loaded["mid_y"]) != nbase
+        or len(loaded["mid_z"]) != nbase
+    ):
+        return None
+    roof_bridges: list[tuple[int, int, np.ndarray, np.ndarray, float]] = []
+    if meta.get("has_rb"):
+        rb_uv = np.load(bc_dir / "rb_uv.npy", allow_pickle=False)
+        rb_pa = np.load(bc_dir / "rb_pa.npy", allow_pickle=False)
+        rb_pb = np.load(bc_dir / "rb_pb.npy", allow_pickle=False)
+        rb_w = np.load(bc_dir / "rb_w.npy", allow_pickle=False)
+        roof_bridges = [
+            (int(rb_uv[i, 0]), int(rb_uv[i, 1]), rb_pa[i], rb_pb[i], float(rb_w[i]))
+            for i in range(len(rb_uv))
+        ]
+    return (
+        loaded["cost_full"],
+        loaded["w_dcy"],
+        loaded["steep_sill_mask"],
+        loaded["cell_order"],
+        loaded["cell_key_sorted"],
+        loaded["arc_x_lo"],
+        loaded["arc_x_hi"],
+        loaded["mid_x"],
+        loaded["mid_y"],
+        loaded["mid_z"],
+        loaded["dedup_idx"],
+        roof_bridges,
+    )
+
+
+def _ledge_anchor_col(anchors, col: int) -> np.ndarray:
+    """Zero-copy slice for (N, 2, 3) ndarray ledge_anchors; falls back to list comp for mock/non-ndarray lists."""
+    if isinstance(anchors, np.ndarray) and anchors.ndim == 3:
+        return np.asarray(anchors[:, col], dtype=np.float64)
+    return np.asarray([la[col] for la in anchors], dtype=np.float64)
 
 
 def _get_mesh_base_cache(mesh) -> dict:
@@ -586,13 +765,48 @@ def _get_mesh_base_cache(mesh) -> dict:
     nwalk = nbase - mesh.ledges_used
 
     bc_path = _bcache_path_for(mesh)
+    bc_dir = _bcache_mmap_dir_for(bc_path) if bc_path is not None else None
+    sub_mids_bc = tuple(getattr(mesh, "sub_mids", (mesh.mid,)))
     loaded_static = False
+    loaded_from_mmap = False
     roof_bridges: list[tuple[int, int, np.ndarray, np.ndarray, float]] = []
-    if bc_path is not None and bc_path.is_file() and nbase > 0:
+    if bc_dir is not None and bc_dir.is_dir() and nbase > 0:
+        try:
+            mm_res = _load_bcache_mmap(bc_dir, nbase=nbase, nwalk=nwalk, sub_mids=sub_mids_bc)
+            if mm_res is not None:
+                (
+                    cost_full,
+                    w_dcy,
+                    steep_sill_mask,
+                    cell_order,
+                    cell_key_sorted,
+                    arc_x_lo,
+                    arc_x_hi,
+                    mid_x_f32,
+                    mid_y,
+                    mid_z_f32,
+                    dedup_idx,
+                    roof_bridges,
+                ) = mm_res
+                loaded_static = True
+                loaded_from_mmap = True
+        except MemoryError:
+            raise
+        except Exception as _ex_mm:
+            if _ex_mm.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                raise
+            loaded_static = False
+            loaded_from_mmap = False
+
+    if not loaded_static and bc_path is not None and bc_path.is_file() and nbase > 0:
         try:
             with np.load(bc_path, allow_pickle=False) as zb:
+                sub_ok = (len(sub_mids_bc) == 1) or (
+                    "sub_mids" in zb.files and tuple(str(x) for x in zb["sub_mids"]) == sub_mids_bc
+                )
                 if (
-                    "schema" in zb.files
+                    sub_ok
+                    and "schema" in zb.files
                     and str(zb["schema"][0]) == _BCACHE_SCHEMA
                     and int(zb["nbase"][0]) == nbase
                     and int(zb["nwalk"][0]) == nwalk
@@ -1110,41 +1324,32 @@ def _get_mesh_base_cache(mesh) -> dict:
                     raise
                 roof_bridges = []
 
-    if not loaded_static and bc_path is not None and nbase >= 50_000:
-        try:
-            bc_path.parent.mkdir(parents=True, exist_ok=True)
-            bc_arrays = {
-                "schema": np.array([_BCACHE_SCHEMA], dtype="<U32"),
-                "nbase": np.array([nbase], dtype=np.int64),
-                "nwalk": np.array([nwalk], dtype=np.int64),
-                "cost_full": cost_full.astype(np.float32, copy=False),
-                "w_dcy": w_dcy.astype(np.float32, copy=False),
-                "steep_sill_mask": steep_sill_mask.astype(np.uint8, copy=False),
-                "cell_order": cell_order.astype(np.int32, copy=False),
-                "cell_key_sorted": cell_key_sorted.astype(np.int64, copy=False),
-                "arc_x_lo": arc_x_lo.astype(np.float32, copy=False),
-                "arc_x_hi": arc_x_hi.astype(np.float32, copy=False),
-                "mid_x": mid_x_f32.astype(np.float32, copy=False),
-                "mid_y": mid_y.astype(np.float32, copy=False),
-                "mid_z": mid_z_f32.astype(np.float32, copy=False),
-                "dedup_idx": dedup_idx.astype(np.int32, copy=False),
-            }
-            if roof_bridges:
-                bc_arrays["rb_uv"] = np.asarray([(r[0], r[1]) for r in roof_bridges], dtype=np.int32)
-                bc_arrays["rb_pa"] = np.asarray([r[2] for r in roof_bridges], dtype=np.float64)
-                bc_arrays["rb_pb"] = np.asarray([r[3] for r in roof_bridges], dtype=np.float64)
-                bc_arrays["rb_w"] = np.asarray([r[4] for r in roof_bridges], dtype=np.float64)
-            tmp_bc = bc_path.with_name(f".{bc_path.stem}.{os.getpid()}.tmp.npz")
-            with tmp_bc.open("wb") as fh:
-                np.savez(fh, **bc_arrays)
-            os.replace(tmp_bc, bc_path)
-        except MemoryError:
-            raise
-        except Exception as _ex_bcs:
-            if _ex_bcs.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
-                raise
-            pass
+    if not loaded_from_mmap and bc_dir is not None and nbase >= 50_000:
+        _planner_checkpoint()
+        _write_bcache_mmap(
+            bc_dir,
+            nbase=nbase,
+            nwalk=nwalk,
+            sub_mids=sub_mids_bc,
+            cost_full=cost_full,
+            w_dcy=w_dcy,
+            steep_sill_mask=steep_sill_mask,
+            cell_order=cell_order,
+            cell_key_sorted=cell_key_sorted,
+            arc_x_lo=arc_x_lo,
+            arc_x_hi=arc_x_hi,
+            mid_x=mid_x_f32,
+            mid_y=mid_y,
+            mid_z=mid_z_f32,
+            dedup_idx=dedup_idx,
+            roof_bridges=roof_bridges,
+        )
 
+    ledge_kind_masks = {}
+    if mesh.ledges_used and hasattr(mesh, "ledge_kind") and len(mesh.ledge_kind) == mesh.ledges_used:
+        _lk_b = mesh.ledge_kind
+        for _lkn in ("walk", "drop", "jump_gap", "jump_up", "spring", "spring_drop"):
+            ledge_kind_masks[_lkn] = (_lk_b == _lkn)
     cached = {
         "cost_full": cost_full,
         "w_dcy": w_dcy,
@@ -1160,6 +1365,7 @@ def _get_mesh_base_cache(mesh) -> dict:
         "sep_ledge_mask": sep_ledge_mask,
         "tight_pairs": tight_pairs,
         "roof_bridges": roof_bridges,
+        "ledge_kind_masks": ledge_kind_masks,
     }
     setattr(mesh, "_base_edge_cache", cached)
     return cached
@@ -1346,6 +1552,41 @@ def ernav_dungeon_corridor(
                         seen_did.add(did_i)
                     closed.append(cd_i)
 
+    # Fast zero-diff off_mesh early-out (ticket 9580bc2f): snap start & target before building 1.7M-edge masks;
+    # if start cannot snap onto any polygon AND no curated link or nearby closed door can supply a virtual node,
+    # return off_mesh in ~2ms instead of spending ~1s masking/filtering the full dungeon graph.
+    live_snapped: list[float] | None = None
+    eff_target_pt = list(request["target"])
+    start_p, end_p = mesh.snap([request["start"], eff_target_pt], 1.5)
+    if start_p < 0:
+        start_p = int(mesh.snap([request["start"]], 1.95)[0])
+    if start_p < 0:
+        start_p = int(mesh.block.resolve_many(np.asarray([request["start"]]) + mesh.offset, r=2.6, up=2.5, down=2.5)[0])
+    if start_p < 0:
+        # Allow mid-jump / prop start snap up to 3.0m horizontal, 5.5m down (matching route_server line 280)
+        s_shift = [float(request["start"][0]), float(request["start"][1]) - 1.8, float(request["start"][2])]
+        start_p = int(mesh.block.resolve_many(np.asarray([s_shift]) + mesh.offset, r=2.8, up=2.2, down=4.2)[0])
+    if start_p < 0 and request.get("_snapStartCollar"):
+        start_p = int(mesh.block.resolve_many(np.asarray([request["start"]]) + mesh.offset, r=5.8, up=3.5, down=3.5)[0])
+    if start_p < 0:
+        _sx_eo, _sy_eo, _sz_eo = float(request["start"][0]), float(request["start"][1]), float(request["start"][2])
+        _may_have_virt_start = False
+        for _lk_eo in getattr(mesh, "links", ()):
+            for _pt_eo in (_lk_eo.start, _lk_eo.end):
+                if abs(float(_pt_eo[1]) - _sy_eo) <= 1.75 and math.hypot(float(_pt_eo[0]) - _sx_eo, float(_pt_eo[2]) - _sz_eo) <= 2.35:
+                    _may_have_virt_start = True
+                    break
+            if _may_have_virt_start:
+                break
+        if not _may_have_virt_start:
+            for _dr_eo in closed:
+                _dp_eo = _dr_eo.get("position")
+                if _dp_eo and math.hypot(float(_dp_eo[0]) - _sx_eo, float(_dp_eo[2]) - _sz_eo) <= 25.0 and abs(float(_dp_eo[1]) - _sy_eo) <= 8.0:
+                    _may_have_virt_start = True
+                    break
+        if not _may_have_virt_start:
+            return {"state": "off_mesh", "points": [], "actions": []}
+
     # Base barriers on Format-2 walk & baked-ledge arcs
     bcache = _get_mesh_base_cache(mesh)
     blocked = _fast_crossing_indices(mesh, closed, crosses_door)
@@ -1381,7 +1622,7 @@ def ernav_dungeon_corridor(
             denied |= (mesh.ledge_kind != "walk") & bcache["sep_ledge_mask"]
         # Ticket 20261130-162141-0e45352f: suppress dangerous exposed cliff plunges off Farum Azula rooftop slab (baked:212024/212025)
         if mesh.mid == "m13_00_00_00" and hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
-            la0 = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
+            la0 = _ledge_anchor_col(mesh.ledge_anchors, 0)
             denied |= (
                 (mesh.ledge_kind != "walk")
                 & (mesh.ledge_drop > 4.5)
@@ -1389,9 +1630,32 @@ def ernav_dungeon_corridor(
                 & (la0[:, 1] >= -132.5) & (la0[:, 1] <= -125.5)
                 & (la0[:, 2] >= 506.0) & (la0[:, 2] <= 532.0)
             )
+        # Ticket 20261226-213510-fe281ba0: block upward baked jumps (>0.35m) involving tiny <48-cell pads in Storehouse (m21_01_00_00) only
+        _is_m21_01_fe = mesh.mid == "m21_01_00_00"
+        _has_m21_01_sub = hasattr(mesh, "sub_mids") and ("m21_01_00_00" in mesh.sub_mids)
+        if (
+            (_is_m21_01_fe or _has_m21_01_sub)
+            and rc is not None
+            and len(rc) == mesh.block.n
+            and hasattr(mesh, "ledge_anchors")
+            and len(mesh.ledge_anchors) == mesh.ledges_used
+        ):
+            _la0_fe = _ledge_anchor_col(mesh.ledge_anchors, 0)
+            _la1_fe = _ledge_anchor_col(mesh.ledge_anchors, 1)
+            if _has_m21_01_sub and hasattr(mesh.block, "poly_offsets"):
+                _sub_idx_fe = np.searchsorted(mesh.block.poly_offsets[1:], l_src_all, side="right")
+                _m21_01_mask = np.array([sm == "m21_01_00_00" for sm in mesh.sub_mids], dtype=bool)[_sub_idx_fe]
+            else:
+                _m21_01_mask = _is_m21_01_fe
+            denied |= (
+                _m21_01_mask
+                & ((mesh.ledge_kind == "jump_up") | (mesh.ledge_kind == "jump_gap"))
+                & (_la1_fe[:, 1] > _la0_fe[:, 1] + 0.35)
+                & ((rc[l_src_all] < 48) | (rc[l_dst_all] < 48))
+            )
         m32_shaft_ok = np.zeros(mesh.ledges_used, dtype=bool)
         if mesh.mid == "m32_01_00_00" and hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
-            la32 = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
+            la32 = _ledge_anchor_col(mesh.ledge_anchors, 0)
             m32_shaft_ok = (
                 (mesh.ledge_drop <= 9.0)
                 & (la32[:, 0] >= 68.0) & (la32[:, 0] <= 81.5)
@@ -1414,6 +1678,22 @@ def ernav_dungeon_corridor(
                 _is_torrent_den = np.full(mesh.ledges_used, mesh.mid in _torrent_maps, dtype=bool)
             _max_baked_up = np.where(_is_torrent_den, 3.85, 1.85)
             denied |= ((mesh.ledge_kind == "jump_up") | (mesh.ledge_kind == "jump_gap")) & (_l_dy_up > _max_baked_up)
+            # R231 (Ticket 20261211-131818-b307a239 + full 88-dungeon / 2,392-leg flying-jump census):
+            # Permanently hard-block physically impossible unverified baked on-foot upward jumps across
+            # ALL non-torrent dungeons (dy > 1.38m OR dy > 0.95m with dh > 2.40m). Verified across all
+            # 2,392 consecutive dungeon legs (9/9 flying legs eliminated, 0 remaining, 1 exposed tent gap
+            # m35_00 35007710 closed via field-verified flat walk link).
+            _is_fly_ban_den = ~_is_torrent_den
+            if np.any(_is_fly_ban_den):
+                _l_dh_fly = np.hypot(
+                    mesh.ledge_anchors[:, 1, 0] - mesh.ledge_anchors[:, 0, 0],
+                    mesh.ledge_anchors[:, 1, 2] - mesh.ledge_anchors[:, 0, 2],
+                )
+                denied |= (
+                    _is_fly_ban_den
+                    & ((mesh.ledge_kind == "jump_up") | (mesh.ledge_kind == "jump_gap"))
+                    & ((_l_dy_up > 1.38) | ((_l_dy_up > 0.95) & (_l_dh_fly > 2.40)))
+                )
         if policy and policy.get("allowTorrent") is False:
             denied |= is_spring_l
         if rc is not None and len(rc) == mesh.block.n:
@@ -1434,7 +1714,14 @@ def ernav_dungeon_corridor(
                     else np.zeros(mesh.ledges_used, dtype=bool)
                 )
                 nat_step_ok = ((mesh.ledge_kind == "jump_up") & (-mesh.ledge_drop <= 1.55) & nat_end_ok) if policy["allowedTransitions"] else np.zeros(mesh.ledges_used, dtype=bool)
-                denied |= (~np.isin(mesh.ledge_kind, allowed_l)) & (~nat_step_ok) & (~m32_shaft_ok)
+                _lkm = bcache.get("ledge_kind_masks")
+                if _lkm and all(k in _lkm for k in allowed_l):
+                    _lk_allowed_m = np.zeros(mesh.ledges_used, dtype=bool)
+                    for _ak in allowed_l:
+                        _lk_allowed_m |= _lkm[_ak]
+                    denied |= (~_lk_allowed_m) & (~nat_step_ok) & (~m32_shaft_ok)
+                else:
+                    denied |= (~np.isin(mesh.ledge_kind, allowed_l)) & (~nat_step_ok) & (~m32_shaft_ok)
                 if "jump" not in policy["allowedTransitions"] and "step_jump" not in policy["allowedTransitions"]:
                     l_dcy_p = mesh.centres[l_dst_all, 1] - mesh.centres[l_src_all, 1]
                     denied |= (mesh.ledge_kind == "walk") & (l_dcy_p >= 0.38)
@@ -1454,8 +1741,8 @@ def ernav_dungeon_corridor(
                         _inact_pts.append(_ld["from"])
                         _inact_pts.append(_ld["to"])
             if _inact_pts:
-                _la0 = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
-                _la1 = np.asarray([la[1] for la in mesh.ledge_anchors], dtype=np.float64)
+                _la0 = _ledge_anchor_col(mesh.ledge_anchors, 0)
+                _la1 = _ledge_anchor_col(mesh.ledge_anchors, 1)
                 _big_dy = np.abs(_la1[:, 1] - _la0[:, 1]) >= 2.2
                 if np.any(_big_dy):
                     _ip = np.asarray(_inact_pts, dtype=np.float64)
@@ -1468,8 +1755,8 @@ def ernav_dungeon_corridor(
         _bt_baked = [x for x in (request.get("blockedTransitions") or ()) if isinstance(x, dict) and isinstance(x.get("from"), list) and len(x["from"]) == 3 and isinstance(x.get("to"), list) and len(x["to"]) == 3]
         if _bt_baked and hasattr(mesh, "ledge_anchors") and len(mesh.ledge_anchors) == mesh.ledges_used:
             _kmap_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump", "spring": "spring", "spring_drop": "spring"}
-            _la0_b = np.asarray([la[0] for la in mesh.ledge_anchors], dtype=np.float64)
-            _la1_b = np.asarray([la[1] for la in mesh.ledge_anchors], dtype=np.float64)
+            _la0_b = _ledge_anchor_col(mesh.ledge_anchors, 0)
+            _la1_b = _ledge_anchor_col(mesh.ledge_anchors, 1)
             for _bad in _bt_baked:
                 _bk = str(_bad.get("kind") or "")
                 _bf = np.asarray(_bad["from"], dtype=np.float64)
@@ -1482,20 +1769,7 @@ def ernav_dungeon_corridor(
                     if not _bk or _bk == _lk_c or (_bk in ("jump", "step_jump") and _lk_c in ("jump", "step_jump")):
                         denied[int(_ci)] = True
 
-    # Snap start & target onto Format-2 polygons
-    live_snapped: list[float] | None = None
-    eff_target_pt = list(request["target"])
-    start_p, end_p = mesh.snap([request["start"], eff_target_pt], 1.5)
-    if start_p < 0:
-        start_p = int(mesh.snap([request["start"]], 1.95)[0])
-    if start_p < 0:
-        start_p = int(mesh.block.resolve_many(np.asarray([request["start"]]) + mesh.offset, r=2.6, up=2.5, down=2.5)[0])
-    if start_p < 0:
-        # Allow mid-jump / prop start snap up to 3.0m horizontal, 5.5m down (matching route_server line 280)
-        s_shift = [float(request["start"][0]), float(request["start"][1]) - 1.8, float(request["start"][2])]
-        start_p = int(mesh.block.resolve_many(np.asarray([s_shift]) + mesh.offset, r=2.8, up=2.2, down=4.2)[0])
-    if start_p < 0 and request.get("_snapStartCollar"):
-        start_p = int(mesh.block.resolve_many(np.asarray([request["start"]]) + mesh.offset, r=5.8, up=3.5, down=3.5)[0])
+    # Finish snapping target (start_p was already snapped above for fast off_mesh early-out)
     if end_p < 0:
         end_p = int(mesh.snap([eff_target_pt], 1.95)[0])
     if end_p < 0:
@@ -1655,6 +1929,150 @@ def ernav_dungeon_corridor(
             screw_tip[end_p] = False
         if np.any(screw_tip):
             bad_polys |= screw_tip
+            has_bad_polys = True
+    if mesh.mid == "m22_00_00_00" and len(mesh.src):
+        # 2026-12-11 surgical local obstacle masks for 5 reported Stone Coffin Fissure rock/wall/boulder/coffin clips
+        # (tickets 18743b97, 453817d9/a29fb00e, 622eafe1, 92eac401/4311c9b6, b950bf7c/af60e87c; zero global changes).
+        cx_m22 = mesh.centres[:, 0]
+        cy_m22 = mesh.centres[:, 1]
+        cz_m22 = mesh.centres[:, 2]
+        m22_obs = np.zeros(n_poly, dtype=bool)
+        for _x0, _x1, _y0, _y1, _z0, _z1 in (
+            (-337.0, -333.0, 223.5, 229.0, -45.5, -39.5),  # 18743b97: 22007120 cliff-edge rock
+            (-281.5, -273.0, 220.0, 228.0, -72.5, -63.0),  # 453817d9/a29fb00e: 72202 sheer right wall/pillar
+            (-254.2, -247.5, 178.5, 185.0,   0.0,  12.2),  # 622eafe1: 22007160 sheer cave rock wall
+            (-245.5, -238.5, 175.0, 181.5, 165.0, 169.5),  # 92eac401/4311c9b6: 22007140/72203 giant boulder core
+            (-179.2, -171.5, 173.5, 178.5, 232.8, 237.0),  # b950bf7c/af60e87c: 22007210 stone coffin pillar
+            (-148.8, -146.6, 179.8, 182.1, 354.4, 356.8),  # 23c1bf8d: 22007230 hairpin under-rock wall pocket
+        ):
+            m22_obs |= (cx_m22 >= _x0) & (cx_m22 <= _x1) & (cy_m22 >= _y0) & (cy_m22 <= _y1) & (cz_m22 >= _z0) & (cz_m22 <= _z1)
+        if 0 <= start_p < n_poly:
+            m22_obs[start_p] = False
+        if 0 <= end_p < n_poly:
+            m22_obs[end_p] = False
+        if np.any(m22_obs):
+            bad_polys |= m22_obs
+            has_bad_polys = True
+    if "m21_00_00_00" in sub_mids and len(mesh.src):
+        # Ticket 20261211-154153-0e4c44b0 (P1): Shadow Keep Church District flooded basin (Y < 39.8m)
+        # is lethal deep water before draining via lever 21000500. When drain flag 21000500 is not open
+        # and both start & target are on the rooftops (Y >= 40.0m), block all underwater basin polys so
+        # ERNav stays on the rooftops instead of plunging into deep water.
+        _open_m21 = {str(f) for f in (request.get("openFlags") or ())} | {str(f) for f in (request.get("openEntranceFlags") or ())}
+        _sy_m21 = float(mesh.centres[start_p, 1]) if 0 <= start_p < n_poly else float((request.get("start") or [0.0, 0.0, 0.0])[1])
+        _ey_m21 = float(mesh.centres[end_p, 1]) if 0 <= end_p < n_poly else float((request.get("target") or [0.0, 0.0, 0.0])[1])
+        if "21000500" not in _open_m21 and _sy_m21 >= 40.0 and _ey_m21 >= 40.0:
+            cx_m21 = mesh.centres[:, 0]
+            cy_m21 = mesh.centres[:, 1]
+            cz_m21 = mesh.centres[:, 2]
+            m21_water = (
+                (cx_m21 >= 210.0) & (cx_m21 <= 415.0)
+                & (cy_m21 >= 10.0) & (cy_m21 < 39.8)
+                & (cz_m21 >= 100.0) & (cz_m21 <= 295.0)
+            )
+            if 0 <= start_p < n_poly:
+                m21_water[start_p] = False
+            if 0 <= end_p < n_poly:
+                m21_water[end_p] = False
+            if np.any(m21_water):
+                bad_polys |= m21_water
+                has_bad_polys = True
+        # Tickets 20261211-160346-fa743249 & 20261211-160452-d2f61e7b (P2): Shadow Keep Church District
+        # drained-floor stone colonnade plinths (Y~33.43m) have narrow twin-pillar gaps that the player
+        # cannot squeeze through. Block only the two tight pillar-plinth boxes so ERNav walks cleanly
+        # around the open hall doorway.
+        cx_m21p = mesh.centres[:, 0]
+        cy_m21p = mesh.centres[:, 1]
+        cz_m21p = mesh.centres[:, 2]
+        m21_pillars = (
+            ((cx_m21p >= 345.0) & (cx_m21p <= 347.8) & (cy_m21p >= 32.45) & (cy_m21p <= 34.6) & (cz_m21p >= 229.8) & (cz_m21p <= 233.2))
+            | ((cx_m21p >= 358.8) & (cx_m21p <= 361.5) & (cy_m21p >= 32.45) & (cy_m21p <= 34.6) & (cz_m21p >= 247.5) & (cz_m21p <= 250.5))
+            | ((cx_m21p >= 370.2) & (cx_m21p <= 373.8) & (cy_m21p >= 32.45) & (cy_m21p <= 34.6) & (cz_m21p >= 224.2) & (cz_m21p <= 227.3))
+            | ((cx_m21p >= 369.8) & (cx_m21p <= 373.0) & (cy_m21p >= 32.45) & (cy_m21p <= 34.6) & (cz_m21p >= 203.5) & (cz_m21p <= 206.5))
+        )
+        if 0 <= start_p < n_poly:
+            m21_pillars[start_p] = False
+        if 0 <= end_p < n_poly:
+            m21_pillars[end_p] = False
+        if np.any(m21_pillars):
+            bad_polys |= m21_pillars
+            has_bad_polys = True
+        # Ticket 20261227-133852-91ee2da5 (P2): single-ticket fix strictly scoped to
+        # native.pickup.21007380 (Prayer Room -> Hero's Rune). Block the exposed wooden
+        # crate/railing hop (baked.132442 step_jump / baked.137669 drop at X~279..283, Y~42.8, Z~173..174)
+        # so ERNav stays on the safer interior floor without affecting any other goal.
+        if str(request.get("goalId") or "") == "native.pickup.21007380":
+            m21_crate = (
+                (cx_m21p >= 278.9) & (cx_m21p <= 283.1)
+                & (cy_m21p >= 42.35) & (cy_m21p <= 44.0)
+                & (cz_m21p >= 171.5) & (cz_m21p <= 175.5)
+            )
+            if 0 <= start_p < n_poly:
+                m21_crate[start_p] = False
+            if 0 <= end_p < n_poly:
+                m21_crate[end_p] = False
+            if np.any(m21_crate):
+                bad_polys |= m21_crate
+                has_bad_polys = True
+    if "m21_01_00_00" in sub_mids and len(mesh.src):
+        # Ticket 20261211-162529-12c4599b (P1): Specimen Storehouse loft (Y~378m) north of
+        # the real wooden rafter (Z <= 323.2m) contains baked static elevator-cage & brick
+        # wall-cornice polys over empty air (X in [220, 238], Y in [375.5, 380.5], Z in [323.6, 335.0]).
+        # Blocking them keeps ERNav on the real wooden rafters ([230,378,321] -> [221,378,307] -> [207.5,378,306.5]).
+        cx_m211 = mesh.centres[:, 0]
+        cy_m211 = mesh.centres[:, 1]
+        cz_m211 = mesh.centres[:, 2]
+        m211_cornice = (
+            (cx_m211 >= 220.0) & (cx_m211 <= 238.0)
+            & (cy_m211 >= 375.5) & (cy_m211 <= 380.5)
+            & (cz_m211 >= 323.6) & (cz_m211 <= 335.0)
+        )
+        if 0 <= start_p < n_poly:
+            m211_cornice[start_p] = False
+        if 0 <= end_p < n_poly:
+            m211_cornice[end_p] = False
+        if np.any(m211_cornice):
+            bad_polys |= m211_cornice
+            has_bad_polys = True
+    if "m28_00_00_00" in sub_mids and len(mesh.src):
+        # Ticket 20261211-184328-34992abd (P1): Midra's Manse one-way double door 28001541
+        # (AEG464_010_0500 at [-12.85, 3.0, -38.0], flag 28008541) was excluded as a gate_body
+        # during ERNav baking but missing from door-links.json. Block the doorway slab whenever
+        # door flag 28008541 (or post-door library-shelf flag 28008500 for pre-v0.2.16 HUD) is not open.
+        _open_m28 = {str(f) for f in (request.get("openFlags") or ())} | {str(f) for f in (request.get("openEntranceFlags") or ())}
+        if "28008541" not in _open_m28 and "28008500" not in _open_m28:
+            cx_m28 = mesh.centres[:, 0]
+            cy_m28 = mesh.centres[:, 1]
+            cz_m28 = mesh.centres[:, 2]
+            m28_door = (
+                (cx_m28 >= -13.9) & (cx_m28 <= -11.7)
+                & (cy_m28 >= 1.0) & (cy_m28 <= 7.0)
+                & (cz_m28 >= -43.0) & (cz_m28 <= -33.0)
+            )
+            if 0 <= start_p < n_poly:
+                m28_door[start_p] = False
+            if 0 <= end_p < n_poly:
+                m28_door[end_p] = False
+            if np.any(m28_door):
+                bad_polys |= m28_door
+                has_bad_polys = True
+        # Ticket 20261211-184056-d03a2809 (P2): Midra's Manse solid wooden bookshelf east of
+        # [68.89, 2.7, -104.9] on the way to native.pickup.28007040. Block only the bookshelf footprint
+        # so ERNav walks around the open south hallway (Z <= -106.4) instead of clipping through it.
+        cx_m28b = mesh.centres[:, 0]
+        cy_m28b = mesh.centres[:, 1]
+        cz_m28b = mesh.centres[:, 2]
+        m28_shelf = (
+            (cx_m28b >= 69.6) & (cx_m28b <= 74.5)
+            & (cy_m28b >= 1.5) & (cy_m28b <= 4.5)
+            & (cz_m28b >= -105.6) & (cz_m28b <= -102.5)
+        )
+        if 0 <= start_p < n_poly:
+            m28_shelf[start_p] = False
+        if 0 <= end_p < n_poly:
+            m28_shelf[end_p] = False
+        if np.any(m28_shelf):
+            bad_polys |= m28_shelf
             has_bad_polys = True
     if has_bad_polys and len(mesh.src):
         blocked |= bad_polys[mesh.src] | bad_polys[mesh.dst]
@@ -1848,6 +2266,8 @@ def ernav_dungeon_corridor(
                     pts_id = did_s.split(":")
                     if len(pts_id) >= 3 and pts_id[2] in ridden_pids_set:
                         continue
+                elif any(_SPECIAL_RIDDEN_DOOR_EXEMPTIONS.get(pid_s) == did_s for pid_s in ridden_pids_set):
+                    continue
             if crosses_door(pa, pb, dr):
                 return True
         return False
@@ -2675,755 +3095,770 @@ def ernav_dungeon_corridor(
                     if np.any(hit_vw):
                         cost_base[u_vw[hit_vw]] += 28.0
 
-    _planner_checkpoint()
-    # Base edges (src_base, dst_base) are ALREADY sorted & deduplicated via bcache["dedup_idx"]!
-    b_src, b_dst, b_cost, b_code = src_base, dst_base, np.maximum(cost_base, 0.001), used.astype(np.int64)
-    if exclude_codes:
-        keep_b = ~np.isin(b_code, list(exclude_codes))
-        b_src, b_dst, b_cost, b_code = b_src[keep_b], b_dst[keep_b], b_cost[keep_b], b_code[keep_b]
-    has_dyn = bool(a_list) or len(inc_used) > 0
-    if has_dyn:
-        if a_list and len(inc_used):
-            d_src = np.r_[inc_src, np.asarray(a_list, dtype=np.int32)]
-            d_dst = np.r_[inc_dst, np.asarray(b_list, dtype=np.int32)]
-            d_cost = np.maximum(np.r_[inc_cost, np.asarray(weight_list, dtype=np.float64)], 0.001)
-            d_code = np.r_[inc_used, nbase + np.arange(len(extras), dtype=np.int64)]
-        elif a_list:
-            d_src = np.asarray(a_list, dtype=np.int32)
-            d_dst = np.asarray(b_list, dtype=np.int32)
-            d_cost = np.maximum(np.asarray(weight_list, dtype=np.float64), 0.001)
-            d_code = nbase + np.arange(len(extras), dtype=np.int64)
-        else:
-            d_src = inc_src
-            d_dst = inc_dst
-            d_cost = np.maximum(inc_cost, 0.001)
-            d_code = inc_used
+    # R237 Layer 1 (zero-diff perf): retry bad_arcs in-place without rebuilding the 1,500-line graph setup or recomputing portals.
+    _portal_cache = {}
+    _init_start_p = start_p
+    while True:
+        _planner_checkpoint()
+        start_p = _init_start_p
+        # Base edges (src_base, dst_base) are ALREADY sorted & deduplicated via bcache["dedup_idx"]!
+        b_src, b_dst, b_cost, b_code = src_base, dst_base, np.maximum(cost_base, 0.001), used.astype(np.int64)
         if exclude_codes:
-            keep_d = ~np.isin(d_code, list(exclude_codes))
-            d_src, d_dst, d_cost, d_code = d_src[keep_d], d_dst[keep_d], d_cost[keep_d], d_code[keep_d]
-        if len(d_src):
-            d_ord = np.lexsort((d_code, d_cost, d_dst, d_src))
-            d_src, d_dst, d_cost, d_code = d_src[d_ord], d_dst[d_ord], d_cost[d_ord], d_code[d_ord]
-            d_uniq = np.r_[True, (d_src[:-1] != d_src[1:]) | (d_dst[:-1] != d_dst[1:])]
-            d_src, d_dst, d_cost, d_code = d_src[d_uniq], d_dst[d_uniq], d_cost[d_uniq], d_code[d_uniq]
-            # Resolve any exact (u, v) collisions between base and dynamic edges (keep smaller cost)
-            if len(b_src):
-                stride_m = total_nodes + 1
-                b_keys = b_src.astype(np.int64) * stride_m + b_dst.astype(np.int64)
-                d_keys = d_src.astype(np.int64) * stride_m + d_dst.astype(np.int64)
-                pos_in_b = np.searchsorted(b_keys, d_keys)
-                hit_m = (pos_in_b < len(b_keys)) & (b_keys[np.minimum(pos_in_b, len(b_keys) - 1)] == d_keys)
-                if np.any(hit_m):
-                    keep_dyn = np.ones(len(d_src), dtype=bool)
-                    for di in np.flatnonzero(hit_m):
-                        bi = int(pos_in_b[di])
-                        if d_cost[di] < b_cost[bi]:
-                            b_cost[bi] = d_cost[di]
-                            b_code[bi] = d_code[di]
-                        keep_dyn[di] = False
-                    d_src, d_dst, d_cost, d_code = d_src[keep_dyn], d_dst[keep_dyn], d_cost[keep_dyn], d_code[keep_dyn]
-            # Merge two sorted runs via searchsorted in O(|d_src| log |b_src|)
-            if len(d_src) and len(b_src):
-                stride_m = total_nodes + 1
-                b_keys = b_src.astype(np.int64) * stride_m + b_dst.astype(np.int64)
-                d_keys = d_src.astype(np.int64) * stride_m + d_dst.astype(np.int64)
-                ins = np.searchsorted(b_keys, d_keys)
-                src = np.insert(b_src, ins, d_src)
-                dst = np.insert(b_dst, ins, d_dst)
-                cost = np.insert(b_cost, ins, d_cost)
-                code = np.insert(b_code, ins, d_code)
-            elif len(d_src):
-                src, dst, cost, code = d_src, d_dst, d_cost, d_code
+            keep_b = ~np.isin(b_code, list(exclude_codes))
+            b_src, b_dst, b_cost, b_code = b_src[keep_b], b_dst[keep_b], b_cost[keep_b], b_code[keep_b]
+        has_dyn = bool(a_list) or len(inc_used) > 0
+        if has_dyn:
+            if a_list and len(inc_used):
+                d_src = np.r_[inc_src, np.asarray(a_list, dtype=np.int32)]
+                d_dst = np.r_[inc_dst, np.asarray(b_list, dtype=np.int32)]
+                d_cost = np.maximum(np.r_[inc_cost, np.asarray(weight_list, dtype=np.float64)], 0.001)
+                d_code = np.r_[inc_used, nbase + np.arange(len(extras), dtype=np.int64)]
+            elif a_list:
+                d_src = np.asarray(a_list, dtype=np.int32)
+                d_dst = np.asarray(b_list, dtype=np.int32)
+                d_cost = np.maximum(np.asarray(weight_list, dtype=np.float64), 0.001)
+                d_code = nbase + np.arange(len(extras), dtype=np.int64)
+            else:
+                d_src = inc_src
+                d_dst = inc_dst
+                d_cost = np.maximum(inc_cost, 0.001)
+                d_code = inc_used
+            if exclude_codes:
+                keep_d = ~np.isin(d_code, list(exclude_codes))
+                d_src, d_dst, d_cost, d_code = d_src[keep_d], d_dst[keep_d], d_cost[keep_d], d_code[keep_d]
+            if len(d_src):
+                d_ord = np.lexsort((d_code, d_cost, d_dst, d_src))
+                d_src, d_dst, d_cost, d_code = d_src[d_ord], d_dst[d_ord], d_cost[d_ord], d_code[d_ord]
+                d_uniq = np.r_[True, (d_src[:-1] != d_src[1:]) | (d_dst[:-1] != d_dst[1:])]
+                d_src, d_dst, d_cost, d_code = d_src[d_uniq], d_dst[d_uniq], d_cost[d_uniq], d_code[d_uniq]
+                # Resolve any exact (u, v) collisions between base and dynamic edges (keep smaller cost)
+                if len(b_src):
+                    stride_m = total_nodes + 1
+                    b_keys = b_src.astype(np.int64) * stride_m + b_dst.astype(np.int64)
+                    d_keys = d_src.astype(np.int64) * stride_m + d_dst.astype(np.int64)
+                    pos_in_b = np.searchsorted(b_keys, d_keys)
+                    hit_m = (pos_in_b < len(b_keys)) & (b_keys[np.minimum(pos_in_b, len(b_keys) - 1)] == d_keys)
+                    if np.any(hit_m):
+                        keep_dyn = np.ones(len(d_src), dtype=bool)
+                        for di in np.flatnonzero(hit_m):
+                            bi = int(pos_in_b[di])
+                            if d_cost[di] < b_cost[bi]:
+                                b_cost[bi] = d_cost[di]
+                                b_code[bi] = d_code[di]
+                            keep_dyn[di] = False
+                        d_src, d_dst, d_cost, d_code = d_src[keep_dyn], d_dst[keep_dyn], d_cost[keep_dyn], d_code[keep_dyn]
+                # Merge two sorted runs via searchsorted in O(|d_src| log |b_src|)
+                if len(d_src) and len(b_src):
+                    stride_m = total_nodes + 1
+                    b_keys = b_src.astype(np.int64) * stride_m + b_dst.astype(np.int64)
+                    d_keys = d_src.astype(np.int64) * stride_m + d_dst.astype(np.int64)
+                    ins = np.searchsorted(b_keys, d_keys)
+                    src = np.insert(b_src, ins, d_src)
+                    dst = np.insert(b_dst, ins, d_dst)
+                    cost = np.insert(b_cost, ins, d_cost)
+                    code = np.insert(b_code, ins, d_code)
+                elif len(d_src):
+                    src, dst, cost, code = d_src, d_dst, d_cost, d_code
+                else:
+                    src, dst, cost, code = b_src, b_dst, b_cost, b_code
             else:
                 src, dst, cost, code = b_src, b_dst, b_cost, b_code
         else:
             src, dst, cost, code = b_src, b_dst, b_cost, b_code
-    else:
-        src, dst, cost, code = b_src, b_dst, b_cost, b_code
-    if not len(src):
-        return {"state": "disconnected", "points": [], "actions": []}
+        if not len(src):
+            return {"state": "disconnected", "points": [], "actions": []}
 
-    graph = csr_matrix((cost, (src, dst)), shape=(total_nodes, total_nodes))
-    distances, parent = dijkstra(graph, directed=True, indices=int(start_p), return_predecessors=True)
-    _planner_checkpoint()
+        graph = csr_matrix((cost, (src, dst)), shape=(total_nodes, total_nodes))
+        distances, parent = dijkstra(graph, directed=True, indices=int(start_p), return_predecessors=True)
+        _planner_checkpoint()
 
-    reachable_goals = [g for g in goal_candidates if np.isfinite(distances[g])]
-    # Rescue start_p when snapped onto an isolated multi-polygon brazier/prop/ledge (<64 reachable polys) with nearby main floor
-    if not reachable_goals and n_poly > 0 and int(np.isfinite(distances[:n_poly]).sum()) < 64:
-        b_blk_rs = mesh.block
-        sw_rs = req_s + mesh.offset
-        dx_rs = np.maximum(0.0, np.maximum(b_blk_rs.rx0 - float(sw_rs[0]), float(sw_rs[0]) - b_blk_rs.rx1))
-        dz_rs = np.maximum(0.0, np.maximum(b_blk_rs.rz0 - float(sw_rs[2]), float(sw_rs[2]) - b_blk_rs.rz1))
-        dh_rs = np.hypot(dx_rs, dz_rs)
-        dv_rs = np.abs(b_blk_rs.cy - float(sw_rs[1]))
-        big_rs = (rc_arr[:n_poly] >= 8) if (rc_arr is not None and len(rc_arr) >= n_poly) else np.ones(n_poly, dtype=bool)
-        cand_rs = np.flatnonzero((dh_rs <= 2.95) & (dv_rs <= 2.95) & big_rs & (~np.isfinite(distances[:n_poly])))
-        if len(cand_rs):
-            fallback_rs = None
-            _rs_t0 = time.monotonic()
-            for rs_raw in cand_rs[np.argsort(dh_rs[cand_rs] + 2.2 * dv_rs[cand_rs])[:16]]:
-                if time.monotonic() - _rs_t0 > 0.12:
-                    break
-                rs_i = int(rs_raw)
-                cl_rs = _clamp_in_poly(b_blk_rs, mesh.offset, rs_i, req_s, inset=0.05)
-                if any(crosses_door(req_s, cl_rs, d) for d in closed):
-                    continue
-                d_try, p_try = dijkstra(graph, directed=True, indices=rs_i, return_predecessors=True)
-                rg_try = [g for g in goal_candidates if np.isfinite(d_try[g])]
-                if rg_try:
-                    start_p, distances, parent, reachable_goals = rs_i, d_try, p_try, rg_try
-                    fallback_rs = None
-                    break
-                if fallback_rs is None and int(np.isfinite(d_try[:n_poly]).sum()) >= 64:
-                    fallback_rs = (rs_i, d_try, p_try, rg_try)
-            if fallback_rs is not None:
-                start_p, distances, parent, reachable_goals = fallback_rs
+        reachable_goals = [g for g in goal_candidates if np.isfinite(distances[g])]
+        # Rescue start_p when snapped onto an isolated multi-polygon brazier/prop/ledge (<64 reachable polys) with nearby main floor
+        if not reachable_goals and n_poly > 0 and int(np.isfinite(distances[:n_poly]).sum()) < 64:
+            b_blk_rs = mesh.block
+            sw_rs = req_s + mesh.offset
+            dx_rs = np.maximum(0.0, np.maximum(b_blk_rs.rx0 - float(sw_rs[0]), float(sw_rs[0]) - b_blk_rs.rx1))
+            dz_rs = np.maximum(0.0, np.maximum(b_blk_rs.rz0 - float(sw_rs[2]), float(sw_rs[2]) - b_blk_rs.rz1))
+            dh_rs = np.hypot(dx_rs, dz_rs)
+            dv_rs = np.abs(b_blk_rs.cy - float(sw_rs[1]))
+            big_rs = (rc_arr[:n_poly] >= 8) if (rc_arr is not None and len(rc_arr) >= n_poly) else np.ones(n_poly, dtype=bool)
+            cand_rs = np.flatnonzero((dh_rs <= 2.95) & (dv_rs <= 2.95) & big_rs & (~np.isfinite(distances[:n_poly])))
+            if len(cand_rs):
+                fallback_rs = None
+                _rs_t0 = time.monotonic()
+                for rs_raw in cand_rs[np.argsort(dh_rs[cand_rs] + 2.2 * dv_rs[cand_rs])[:16]]:
+                    if time.monotonic() - _rs_t0 > 0.12:
+                        break
+                    rs_i = int(rs_raw)
+                    cl_rs = _clamp_in_poly(b_blk_rs, mesh.offset, rs_i, req_s, inset=0.05)
+                    if any(crosses_door(req_s, cl_rs, d) for d in closed):
+                        continue
+                    d_try, p_try = dijkstra(graph, directed=True, indices=rs_i, return_predecessors=True)
+                    rg_try = [g for g in goal_candidates if np.isfinite(d_try[g])]
+                    if rg_try:
+                        start_p, distances, parent, reachable_goals = rs_i, d_try, p_try, rg_try
+                        fallback_rs = None
+                        break
+                    if fallback_rs is None and int(np.isfinite(d_try[:n_poly]).sum()) >= 64:
+                        fallback_rs = (rs_i, d_try, p_try, rg_try)
+                if fallback_rs is not None:
+                    start_p, distances, parent, reachable_goals = fallback_rs
 
-    if reachable_goals:
-        end_p = min(reachable_goals, key=lambda g: float(distances[g]) + 0.5 * float(np.linalg.norm(_node_pos(g) - req_t)))
-    else:
-        end_p = -1
-        b_blk = mesh.block
-        tw = req_t + mesh.offset
-        reach_mask = np.isfinite(distances[:n_poly])
-        if reach_mask.any():
-            dx_r = np.maximum(0.0, np.maximum(b_blk.rx0 - tw[0], tw[0] - b_blk.rx1))
-            dz_r = np.maximum(0.0, np.maximum(b_blk.rz0 - tw[2], tw[2] - b_blk.rz1))
-            cand_p = np.flatnonzero(reach_mask & (np.hypot(dx_r, dz_r) <= 2.55) & (np.abs(b_blk.cy - tw[1]) <= 2.35))
-            best_alt, best_err = -1, 999.0
-            for cp in cand_p:
-                cp_i = int(cp)
-                cl_p = _clamp_in_poly(b_blk, mesh.offset, cp_i, req_t, inset=0.05)
-                err3 = math.dist(cl_p, req_t)
-                if err3 <= 2.65 and err3 < best_err and not any(crosses_door(cl_p, req_t, d) for d in closed):
-                    best_err, best_alt = err3, cp_i
-            if best_alt >= 0:
-                end_p = best_alt
+        if reachable_goals:
+            end_p = min(reachable_goals, key=lambda g: float(distances[g]) + 0.5 * float(np.linalg.norm(_node_pos(g) - req_t)))
+        else:
+            end_p = -1
+            b_blk = mesh.block
+            tw = req_t + mesh.offset
+            reach_mask = np.isfinite(distances[:n_poly])
+            if reach_mask.any():
+                dx_r = np.maximum(0.0, np.maximum(b_blk.rx0 - tw[0], tw[0] - b_blk.rx1))
+                dz_r = np.maximum(0.0, np.maximum(b_blk.rz0 - tw[2], tw[2] - b_blk.rz1))
+                cand_p = np.flatnonzero(reach_mask & (np.hypot(dx_r, dz_r) <= 2.55) & (np.abs(b_blk.cy - tw[1]) <= 2.35))
+                best_alt, best_err = -1, 999.0
+                for cp in cand_p:
+                    cp_i = int(cp)
+                    cl_p = _clamp_in_poly(b_blk, mesh.offset, cp_i, req_t, inset=0.05)
+                    err3 = math.dist(cl_p, req_t)
+                    if err3 <= 2.65 and err3 < best_err and not any(crosses_door(cl_p, req_t, d) for d in closed):
+                        best_err, best_alt = err3, cp_i
+                if best_alt >= 0:
+                    end_p = best_alt
 
-    if end_p < 0 or not np.isfinite(distances[end_p]):
-        if target_door_blocked and not goal_candidates:
-            return {"state": "target_across_closed_door", "points": [], "actions": []}
-        if orig_ep_real < 0 and not goal_candidates:
-            b_blk_chk = mesh.block
-            tw_chk = req_t + mesh.offset
-            dx_c = np.maximum(0.0, np.maximum(b_blk_chk.rx0 - tw_chk[0], tw_chk[0] - b_blk_chk.rx1))
-            dz_c = np.maximum(0.0, np.maximum(b_blk_chk.rz0 - tw_chk[2], tw_chk[2] - b_blk_chk.rz1))
-            if not np.any((np.hypot(dx_c, dz_c) <= 1.95) & (np.abs(b_blk_chk.cy - tw_chk[1]) <= 2.1)):
-                return {"state": "off_mesh", "points": [], "actions": []}
-        return {"state": "disconnected", "points": [], "actions": []}
+        if end_p < 0 or not np.isfinite(distances[end_p]):
+            if target_door_blocked and not goal_candidates:
+                return {"state": "target_across_closed_door", "points": [], "actions": []}
+            if orig_ep_real < 0 and not goal_candidates:
+                b_blk_chk = mesh.block
+                tw_chk = req_t + mesh.offset
+                dx_c = np.maximum(0.0, np.maximum(b_blk_chk.rx0 - tw_chk[0], tw_chk[0] - b_blk_chk.rx1))
+                dz_c = np.maximum(0.0, np.maximum(b_blk_chk.rz0 - tw_chk[2], tw_chk[2] - b_blk_chk.rz1))
+                if not np.any((np.hypot(dx_c, dz_c) <= 1.95) & (np.abs(b_blk_chk.cy - tw_chk[1]) <= 2.1)):
+                    return {"state": "off_mesh", "points": [], "actions": []}
+            return {"state": "disconnected", "points": [], "actions": []}
 
-    path = [int(end_p)]
-    while path[-1] != start_p:
-        path.append(int(parent[path[-1]]))
-    path.reverse()
+        path = [int(end_p)]
+        while path[-1] != start_p:
+            path.append(int(parent[path[-1]]))
+        path.reverse()
 
-    # R223 (Ticket 53682998): Fast-path graph reachability/distance probe for indoor_transports.py
-    # so Dijkstra over multi-chest teleport graphs never wastes seconds on funnel/voxel smoothing for probe legs.
-    if request.get("_indoorProbe"):
-        for u_pr, v_pr in zip(path, path[1:]):
-            b_pr = graph.indptr[u_pr]
-            i_pr = b_pr + int(np.searchsorted(graph.indices[b_pr:graph.indptr[u_pr + 1]], v_pr))
-            if graph.indices[i_pr] != v_pr:
-                return {"state": "disconnected", "points": [], "actions": []}
-            ac_pr = int(code[i_pr])
-            if ac_pr >= nbase:
-                segs_pr = extras[ac_pr - nbase][1]
-                if segs_pr and segs_pr[0] in ("waygate", "transport"):
+        # R223 (Ticket 53682998): Fast-path graph reachability/distance probe for indoor_transports.py
+        # so Dijkstra over multi-chest teleport graphs never wastes seconds on funnel/voxel smoothing for probe legs.
+        if request.get("_indoorProbe"):
+            for u_pr, v_pr in zip(path, path[1:]):
+                b_pr = graph.indptr[u_pr]
+                i_pr = b_pr + int(np.searchsorted(graph.indices[b_pr:graph.indptr[u_pr + 1]], v_pr))
+                if graph.indices[i_pr] != v_pr:
                     return {"state": "disconnected", "points": [], "actions": []}
-        return {
-            "state": "ready",
-            "points": [[float(v) for v in request["start"]], [float(v) for v in req_t]],
-            "actions": [],
-            "probeDistance": float(distances[end_p]),
-        }
+                ac_pr = int(code[i_pr])
+                if ac_pr >= nbase:
+                    segs_pr = extras[ac_pr - nbase][1]
+                    if segs_pr and segs_pr[0] in ("waygate", "transport"):
+                        return {"state": "disconnected", "points": [], "actions": []}
+            return {
+                "state": "ready",
+                "points": [[float(v) for v in request["start"]], [float(v) for v in req_t]],
+                "actions": [],
+                "probeDistance": float(distances[end_p]),
+            }
 
-    b = mesh.block
-    line = [[float(v) for v in request["start"]]]
-    kinds: list[str] = []
-    action_ids: list[str | None] = []
-    action_metas: list[dict | None] = []
-    arc_codes: list[int | None] = []
-    missing: list[list[float]] = []
-    warnings: list[dict] = []
-    cur_arc: int | None = None
+        b = mesh.block
+        line = [[float(v) for v in request["start"]]]
+        kinds: list[str] = []
+        action_ids: list[str | None] = []
+        action_metas: list[dict | None] = []
+        arc_codes: list[int | None] = []
+        missing: list[list[float]] = []
+        warnings: list[dict] = []
+        cur_arc: int | None = None
 
-    def add(point, kind: str, name: str | None = None, meta: dict | None = None):
-        pt_f = [float(v) for v in point]
-        if math.dist(line[-1], pt_f) < 0.001:
-            return
-        line.append(pt_f)
-        kinds.append(kind)
-        action_ids.append(name)
-        action_metas.append(meta)
-        arc_codes.append(cur_arc)
+        def add(point, kind: str, name: str | None = None, meta: dict | None = None):
+            pt_f = [float(v) for v in point]
+            if math.dist(line[-1], pt_f) < 0.001:
+                return
+            line.append(pt_f)
+            kinds.append(kind)
+            action_ids.append(name)
+            action_metas.append(meta)
+            arc_codes.append(cur_arc)
 
-    import ernav_router as _er_w
-    _off_x_w, _off_y_w, _off_z_w = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
-    def walk(point, *, track_stairs: bool = False, allow_end_cliff_push: bool = False):
-        a_pt = np.array(line[-1], dtype=np.float64)
-        b_pt = np.asarray(point, dtype=np.float64)
-        steps = max(1, int(np.ceil(np.linalg.norm((a_pt - b_pt)[[0, 2]]) / 0.5)))
-        y_track = float(a_pt[1]) + float(mesh.offset[1])
-        if track_stairs:
-            f_start = b.floor_at(float(a_pt[0]) + float(mesh.offset[0]), y_track, float(a_pt[2]) + float(mesh.offset[2]), up=0.95, down=0.95)
-            if f_start is not None:
-                y_track = float(f_start)
-        for i in range(1, steps + 1):
-            p = a_pt + (b_pt - a_pt) * i / steps
-            w = p + mesh.offset
+        import ernav_router as _er_w
+        _off_x_w, _off_y_w, _off_z_w = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
+        def walk(point, *, track_stairs: bool = False, allow_end_cliff_push: bool = False):
+            a_pt = np.array(line[-1], dtype=np.float64)
+            b_pt = np.asarray(point, dtype=np.float64)
+            steps = max(1, int(np.ceil(np.linalg.norm((a_pt - b_pt)[[0, 2]]) / 0.5)))
+            y_track = float(a_pt[1]) + float(mesh.offset[1])
             if track_stairs:
-                floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=0.85, down=0.85)
-                if floor is None or abs(float(floor) - y_track) > 0.65:
-                    floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.45, down=1.45)
-            else:
-                floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.45, down=1.45)
-                if floor is None:
-                    floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=1.55, down=1.55)
-            if floor is None:
-                floor_deep, pv_deep = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.65, down=2.40)
-                if floor_deep is None:
-                    floor_deep, pv_deep = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=1.65, down=2.40)
-                if floor_deep is not None and not _is_static_wall_pt(b, float(w[0]), float(floor_deep), float(w[2])):
-                    p_deep = np.array([float(p[0]), float(floor_deep) - float(mesh.offset[1]), float(p[2])], dtype=np.float64)
-                    if not any(crosses_door(line[-1], p_deep, d) for d in closed):
-                        floor, pv_fl = floor_deep, pv_deep
-            if floor is None:
-                nudged = False
-                best_nudge = None
-                best_nudge_sc = -1e9
-                for ox_n, oz_n in (
-                    (0.16, 0.0), (-0.16, 0.0), (0.0, 0.16), (0.0, -0.16),
-                    (0.28, 0.0), (-0.28, 0.0), (0.0, 0.28), (0.0, -0.28),
-                    (0.22, 0.22), (0.22, -0.22), (-0.22, 0.22), (-0.22, -0.22),
-                    (0.44, 0.0), (-0.44, 0.0), (0.0, 0.44), (0.0, -0.44),
-                    (0.36, 0.36), (0.36, -0.36), (-0.36, 0.36), (-0.36, -0.36),
-                    (0.64, 0.0), (-0.64, 0.0), (0.0, 0.64), (0.0, -0.64),
-                    (0.52, 0.52), (0.52, -0.52), (-0.52, 0.52), (-0.52, -0.52),
-                    (0.80, 0.0), (-0.80, 0.0), (0.0, 0.80), (0.0, -0.80),
-                    (0.68, 0.68), (0.68, -0.68), (-0.68, 0.68), (-0.68, -0.68),
-                ):
-                    wx_n, wz_n = float(w[0]) + ox_n, float(w[2]) + oz_n
-                    fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, y_track, wz_n, up=1.65, down=1.65)
-                    if fn is None and not track_stairs:
-                        fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, float(w[1]), wz_n, up=1.65, down=2.40)
-                    if fn is None:
-                        fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, y_track, wz_n, up=1.65, down=2.40)
-                    if fn is not None and pv_n >= 0 and not _is_static_wall_pt(b, wx_n, float(fn), wz_n):
-                        p_try = np.array([float(p[0]) + ox_n, fn - mesh.offset[1], float(p[2]) + oz_n], dtype=np.float64)
-                        if not any(crosses_door(line[-1], p_try, d) or crosses_door(p_try, b_pt, d) for d in closed):
-                            clr_n = _er_w.voxel_clearance_at_world(b, wx_n, float(fn), wz_n, max_rings=2)
-                            sc_n = clr_n * 1.80 - 1.10 * math.hypot(ox_n, oz_n)
-                            if sc_n > best_nudge_sc:
-                                best_nudge_sc = sc_n
-                                best_nudge = (p_try, float(fn))
-                if best_nudge is not None:
-                    p, y_track = best_nudge
-                    nudged = True
+                f_start = b.floor_at(float(a_pt[0]) + float(mesh.offset[0]), y_track, float(a_pt[2]) + float(mesh.offset[2]), up=0.95, down=0.95)
+                if f_start is not None:
+                    y_track = float(f_start)
+            for i in range(1, steps + 1):
+                p = a_pt + (b_pt - a_pt) * i / steps
+                w = p + mesh.offset
+                if track_stairs:
+                    floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=0.85, down=0.85)
+                    if floor is None or abs(float(floor) - y_track) > 0.65:
+                        floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.45, down=1.45)
                 else:
-                    # Fallback for eroded doorway thresholds (poly == -1 under baked closed door) when no poly>=0 nudge exists
-                    fl_raw = b.floor_at(float(w[0]), y_track, float(w[2]), up=1.65, down=2.40)
-                    if fl_raw is not None and not _is_static_wall_pt(b, float(w[0]), float(fl_raw), float(w[2])):
-                        p_raw = np.array([float(p[0]), float(fl_raw) - float(mesh.offset[1]), float(p[2])], dtype=np.float64)
-                        if not any(crosses_door(line[-1], p_raw, d) or crosses_door(p_raw, b_pt, d) for d in closed):
-                            p = p_raw
-                            y_track = float(fl_raw)
-                            nudged = True
-                if not nudged:
-                    # Short bridge between two floor-supported endpoints (e.g. start/end prop rim clamp or narrow cliff-ledge chord)
-                    fa_end = b.floor_at(float(a_pt[0]) + float(mesh.offset[0]), float(a_pt[1]) + float(mesh.offset[1]), float(a_pt[2]) + float(mesh.offset[2]), up=1.8, down=1.8)
-                    fb_end = b.floor_at(float(b_pt[0]) + float(mesh.offset[0]), float(b_pt[1]) + float(mesh.offset[1]), float(b_pt[2]) + float(mesh.offset[2]), up=1.8, down=1.8)
-                    dh_ab = math.hypot(float(b_pt[0] - a_pt[0]), float(b_pt[2] - a_pt[2]))
-                    if (
-                        ((dh_ab <= 3.2 and (fa_end is not None or fb_end is not None)) or (dh_ab <= 5.5 and fa_end is not None and fb_end is not None))
-                        and not _is_static_wall_pt(b, float(w[0]), float(w[1]), float(w[2]))
+                    floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.45, down=1.45)
+                    if floor is None:
+                        floor, pv_fl = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=1.55, down=1.55)
+                if floor is None:
+                    floor_deep, pv_deep = _er_w.voxel_walkable_floor_at(b, float(w[0]), float(w[1]), float(w[2]), up=1.65, down=2.40)
+                    if floor_deep is None:
+                        floor_deep, pv_deep = _er_w.voxel_walkable_floor_at(b, float(w[0]), y_track, float(w[2]), up=1.65, down=2.40)
+                    if floor_deep is not None and not _is_static_wall_pt(b, float(w[0]), float(floor_deep), float(w[2])):
+                        p_deep = np.array([float(p[0]), float(floor_deep) - float(mesh.offset[1]), float(p[2])], dtype=np.float64)
+                        if not any(crosses_door(line[-1], p_deep, d) for d in closed):
+                            floor, pv_fl = floor_deep, pv_deep
+                if floor is None:
+                    nudged = False
+                    best_nudge = None
+                    best_nudge_sc = -1e9
+                    for ox_n, oz_n in (
+                        (0.16, 0.0), (-0.16, 0.0), (0.0, 0.16), (0.0, -0.16),
+                        (0.28, 0.0), (-0.28, 0.0), (0.0, 0.28), (0.0, -0.28),
+                        (0.22, 0.22), (0.22, -0.22), (-0.22, 0.22), (-0.22, -0.22),
+                        (0.44, 0.0), (-0.44, 0.0), (0.0, 0.44), (0.0, -0.44),
+                        (0.36, 0.36), (0.36, -0.36), (-0.36, 0.36), (-0.36, -0.36),
+                        (0.64, 0.0), (-0.64, 0.0), (0.0, 0.64), (0.0, -0.64),
+                        (0.52, 0.52), (0.52, -0.52), (-0.52, 0.52), (-0.52, -0.52),
+                        (0.80, 0.0), (-0.80, 0.0), (0.0, 0.80), (0.0, -0.80),
+                        (0.68, 0.68), (0.68, -0.68), (-0.68, 0.68), (-0.68, -0.68),
                     ):
+                        wx_n, wz_n = float(w[0]) + ox_n, float(w[2]) + oz_n
+                        fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, y_track, wz_n, up=1.65, down=1.65)
+                        if fn is None and not track_stairs:
+                            fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, float(w[1]), wz_n, up=1.65, down=2.40)
+                        if fn is None:
+                            fn, pv_n = _er_w.voxel_walkable_floor_at(b, wx_n, y_track, wz_n, up=1.65, down=2.40)
+                        if fn is not None and pv_n >= 0 and not _is_static_wall_pt(b, wx_n, float(fn), wz_n):
+                            p_try = np.array([float(p[0]) + ox_n, fn - mesh.offset[1], float(p[2]) + oz_n], dtype=np.float64)
+                            if not any(crosses_door(line[-1], p_try, d) or crosses_door(p_try, b_pt, d) for d in closed):
+                                clr_n = _er_w.voxel_clearance_at_world(b, wx_n, float(fn), wz_n, max_rings=2)
+                                sc_n = clr_n * 1.80 - 1.10 * math.hypot(ox_n, oz_n)
+                                if sc_n > best_nudge_sc:
+                                    best_nudge_sc = sc_n
+                                    best_nudge = (p_try, float(fn))
+                    if best_nudge is not None:
+                        p, y_track = best_nudge
                         nudged = True
                     else:
-                        missing.append(p.round(3).tolist())
-            else:
-                y_track = float(floor)
-                p[1] = floor - mesh.offset[1]
-                clr_arr_w = getattr(b, "clr", None)
-                if (
-                    clr_arr_w is not None and 0 <= pv_fl < len(clr_arr_w) and int(clr_arr_w[pv_fl]) >= 1
-                    and (i < steps or math.dist(b_pt, req_t) > 1.8) and np.any(DUNGEON_CLR_COST)
-                ):
-                    clr_cur = _er_w.voxel_clearance_at_world(b, float(w[0]), float(floor), float(w[2]), max_rings=2)
-                    if clr_cur < 0.45:
-                        best_push = None
-                        best_push_sc = -1e9
-                        for ox_p, oz_p in (
-                            (0.32, 0.0), (-0.32, 0.0), (0.0, 0.32), (0.0, -0.32),
-                            (0.26, 0.26), (0.26, -0.26), (-0.26, 0.26), (-0.26, -0.26),
+                        # Fallback for eroded doorway thresholds (poly == -1 under baked closed door) when no poly>=0 nudge exists
+                        fl_raw = b.floor_at(float(w[0]), y_track, float(w[2]), up=1.65, down=2.40)
+                        if fl_raw is not None and not _is_static_wall_pt(b, float(w[0]), float(fl_raw), float(w[2])):
+                            p_raw = np.array([float(p[0]), float(fl_raw) - float(mesh.offset[1]), float(p[2])], dtype=np.float64)
+                            if not any(crosses_door(line[-1], p_raw, d) or crosses_door(p_raw, b_pt, d) for d in closed):
+                                p = p_raw
+                                y_track = float(fl_raw)
+                                nudged = True
+                    if not nudged:
+                        # Short bridge between two floor-supported endpoints (e.g. start/end prop rim clamp or narrow cliff-ledge chord)
+                        fa_end = b.floor_at(float(a_pt[0]) + float(mesh.offset[0]), float(a_pt[1]) + float(mesh.offset[1]), float(a_pt[2]) + float(mesh.offset[2]), up=1.8, down=1.8)
+                        fb_end = b.floor_at(float(b_pt[0]) + float(mesh.offset[0]), float(b_pt[1]) + float(mesh.offset[1]), float(b_pt[2]) + float(mesh.offset[2]), up=1.8, down=1.8)
+                        dh_ab = math.hypot(float(b_pt[0] - a_pt[0]), float(b_pt[2] - a_pt[2]))
+                        if (
+                            ((dh_ab <= 3.2 and (fa_end is not None or fb_end is not None)) or (dh_ab <= 5.5 and fa_end is not None and fb_end is not None))
+                            and not _is_static_wall_pt(b, float(w[0]), float(w[1]), float(w[2]))
                         ):
-                            wx_p, wz_p = float(w[0]) + ox_p, float(w[2]) + oz_p
-                            fn_p, pv_p = _er_w.voxel_walkable_floor_at(b, wx_p, float(floor), wz_p, up=0.35, down=0.35)
-                            if fn_p is not None and pv_p >= 0 and not _is_static_wall_pt(b, wx_p, float(fn_p), wz_p):
-                                clr_p = _er_w.voxel_clearance_at_world(b, wx_p, float(fn_p), wz_p, max_rings=2)
-                                if clr_p > clr_cur + 0.04:
-                                    sc_p = (clr_p - clr_cur) * 3.0 - 0.55 * math.hypot(ox_p, oz_p)
-                                    if sc_p > best_push_sc:
-                                        p_push = np.array([float(p[0]) + ox_p, float(fn_p) - float(mesh.offset[1]), float(p[2]) + oz_p], dtype=np.float64)
-                                        if not any(crosses_door(line[-1], p_push, d) or crosses_door(p_push, b_pt, d) for d in closed):
-                                            best_push_sc = sc_p
-                                            best_push = (p_push, float(fn_p))
-                        if best_push is not None:
-                            p, y_track = best_push
-                # R223 (QA P0-2): General post-funnel inland push away from >5.0m open cliffs when safe walkway space exists
-                if (
-                    np.any(DUNGEON_CLR_COST)
-                    and ((i < steps) or (allow_end_cliff_push and math.dist(b_pt, req_t) > 1.8))
-                    and math.dist(p, req_s) > 1.2
-                    and math.dist(p, req_t) > 1.4
-                ):
-                    wx_c = float(p[0]) + _off_x_w
-                    wz_c = float(p[2]) + _off_z_w
-                    c_cliff = _er_w.voxel_cliff_edge_dist_at_world(b, wx_c, float(y_track), wz_c, max_dist_m=1.15)
-                    if c_cliff < 1.05:
-                        best_cp = None
-                        best_cp_sc = -1e9
-                        for rad_c in (0.45, 0.85, 1.25):
-                            for ang_ci in range(8):
-                                ang_c = ang_ci * (math.pi / 4.0)
-                                ox_c = rad_c * math.cos(ang_c)
-                                oz_c = rad_c * math.sin(ang_c)
-                                wx_t, wz_t = wx_c + ox_c, wz_c + oz_c
-                                fn_c, pv_c = _er_w.voxel_walkable_floor_at(b, wx_t, float(y_track), wz_t, up=0.45, down=0.45)
-                                if fn_c is None or pv_c < 0 or _is_static_wall_pt(b, wx_t, float(fn_c), wz_t):
-                                    continue
-                                wclr_c = _er_w.voxel_clearance_at_world(b, wx_t, float(fn_c), wz_t, max_rings=2)
-                                if wclr_c < 0.35:
-                                    continue
-                                k_new = _er_w.voxel_cliff_edge_dist_at_world(b, wx_t, float(fn_c), wz_t, max_dist_m=1.20)
-                                if k_new < c_cliff + 0.15:
-                                    continue
-                                p_cp = np.array([float(p[0]) + ox_c, float(fn_c) - _off_y_w, float(p[2]) + oz_c], dtype=np.float64)
-                                if any(crosses_door(line[-1], p_cp, d) or crosses_door(p_cp, b_pt, d) for d in closed):
-                                    continue
-                                # Verify midpoint between line[-1] and p_cp doesn't cut across a static wall
-                                mid_cp = 0.5 * (np.asarray(line[-1], dtype=np.float64) + p_cp)
-                                if _is_static_wall_pt(b, float(mid_cp[0]) + _off_x_w, float(mid_cp[1]) + _off_y_w, float(mid_cp[2]) + _off_z_w):
-                                    continue
-                                sc_cp = min(k_new, 1.15) * 6.0 + min(wclr_c, 0.75) * 1.5 - 1.10 * rad_c
-                                if sc_cp > best_cp_sc:
-                                    best_cp_sc = sc_cp
-                                    best_cp = (p_cp, float(fn_c), k_new)
-                            if best_cp is not None and best_cp[2] >= 1.10:
-                                break
-                        if best_cp is not None:
-                            p, y_track = best_cp[0], best_cp[1]
-            add(p, "walk")
+                            nudged = True
+                        else:
+                            missing.append(p.round(3).tolist())
+                else:
+                    y_track = float(floor)
+                    p[1] = floor - mesh.offset[1]
+                    clr_arr_w = getattr(b, "clr", None)
+                    if (
+                        clr_arr_w is not None and 0 <= pv_fl < len(clr_arr_w) and int(clr_arr_w[pv_fl]) >= 1
+                        and (i < steps or math.dist(b_pt, req_t) > 1.8) and np.any(DUNGEON_CLR_COST)
+                    ):
+                        clr_cur = _er_w.voxel_clearance_at_world(b, float(w[0]), float(floor), float(w[2]), max_rings=2)
+                        if clr_cur < 0.45:
+                            best_push = None
+                            best_push_sc = -1e9
+                            for ox_p, oz_p in (
+                                (0.32, 0.0), (-0.32, 0.0), (0.0, 0.32), (0.0, -0.32),
+                                (0.26, 0.26), (0.26, -0.26), (-0.26, 0.26), (-0.26, -0.26),
+                            ):
+                                wx_p, wz_p = float(w[0]) + ox_p, float(w[2]) + oz_p
+                                fn_p, pv_p = _er_w.voxel_walkable_floor_at(b, wx_p, float(floor), wz_p, up=0.35, down=0.35)
+                                if fn_p is not None and pv_p >= 0 and not _is_static_wall_pt(b, wx_p, float(fn_p), wz_p):
+                                    clr_p = _er_w.voxel_clearance_at_world(b, wx_p, float(fn_p), wz_p, max_rings=2)
+                                    if clr_p > clr_cur + 0.04:
+                                        sc_p = (clr_p - clr_cur) * 3.0 - 0.55 * math.hypot(ox_p, oz_p)
+                                        if sc_p > best_push_sc:
+                                            p_push = np.array([float(p[0]) + ox_p, float(fn_p) - float(mesh.offset[1]), float(p[2]) + oz_p], dtype=np.float64)
+                                            if not any(crosses_door(line[-1], p_push, d) or crosses_door(p_push, b_pt, d) for d in closed):
+                                                best_push_sc = sc_p
+                                                best_push = (p_push, float(fn_p))
+                            if best_push is not None:
+                                p, y_track = best_push
+                    # R223 (QA P0-2): General post-funnel inland push away from >5.0m open cliffs when safe walkway space exists
+                    if (
+                        np.any(DUNGEON_CLR_COST)
+                        and ((i < steps) or (allow_end_cliff_push and math.dist(b_pt, req_t) > 1.8))
+                        and math.dist(p, req_s) > 1.2
+                        and math.dist(p, req_t) > 1.4
+                    ):
+                        wx_c = float(p[0]) + _off_x_w
+                        wz_c = float(p[2]) + _off_z_w
+                        c_cliff = _er_w.voxel_cliff_edge_dist_at_world(b, wx_c, float(y_track), wz_c, max_dist_m=1.15)
+                        if c_cliff < 1.05:
+                            best_cp = None
+                            best_cp_sc = -1e9
+                            for rad_c in (0.45, 0.85, 1.25):
+                                for ang_ci in range(8):
+                                    ang_c = ang_ci * (math.pi / 4.0)
+                                    ox_c = rad_c * math.cos(ang_c)
+                                    oz_c = rad_c * math.sin(ang_c)
+                                    wx_t, wz_t = wx_c + ox_c, wz_c + oz_c
+                                    fn_c, pv_c = _er_w.voxel_walkable_floor_at(b, wx_t, float(y_track), wz_t, up=0.45, down=0.45)
+                                    if fn_c is None or pv_c < 0 or _is_static_wall_pt(b, wx_t, float(fn_c), wz_t):
+                                        continue
+                                    wclr_c = _er_w.voxel_clearance_at_world(b, wx_t, float(fn_c), wz_t, max_rings=2)
+                                    if wclr_c < 0.35:
+                                        continue
+                                    k_new = _er_w.voxel_cliff_edge_dist_at_world(b, wx_t, float(fn_c), wz_t, max_dist_m=1.20)
+                                    if k_new < c_cliff + 0.15:
+                                        continue
+                                    p_cp = np.array([float(p[0]) + ox_c, float(fn_c) - _off_y_w, float(p[2]) + oz_c], dtype=np.float64)
+                                    if any(crosses_door(line[-1], p_cp, d) or crosses_door(p_cp, b_pt, d) for d in closed):
+                                        continue
+                                    # Verify midpoint between line[-1] and p_cp doesn't cut across a static wall
+                                    mid_cp = 0.5 * (np.asarray(line[-1], dtype=np.float64) + p_cp)
+                                    if _is_static_wall_pt(b, float(mid_cp[0]) + _off_x_w, float(mid_cp[1]) + _off_y_w, float(mid_cp[2]) + _off_z_w):
+                                        continue
+                                    sc_cp = min(k_new, 1.15) * 6.0 + min(wclr_c, 0.75) * 1.5 - 1.10 * rad_c
+                                    if sc_cp > best_cp_sc:
+                                        best_cp_sc = sc_cp
+                                        best_cp = (p_cp, float(fn_c), k_new)
+                                if best_cp is not None and best_cp[2] >= 1.10:
+                                    break
+                            if best_cp is not None:
+                                p, y_track = best_cp[0], best_cp[1]
+                add(p, "walk")
 
-    def _real_poly(nid: int) -> int:
-        return nid if nid < n_poly else virt_poly_parent.get(nid, -1)
+        def _real_poly(nid: int) -> int:
+            return nid if nid < n_poly else virt_poly_parent.get(nid, -1)
 
-    p0_real = _real_poly(path[0])
-    if p0_real >= 0:
-        _wy_rs = float(req_s[1]) + float(mesh.offset[1])
-        _fl_rs, _pv_rs = _er_w.voxel_walkable_floor_at(b, float(req_s[0]) + float(mesh.offset[0]), _wy_rs, float(req_s[2]) + float(mesh.offset[2]), up=0.9, down=0.9)
-        _clr_rs = _er_w.voxel_clearance_at_world(b, float(req_s[0]) + float(mesh.offset[0]), float(_fl_rs), float(req_s[2]) + float(mesh.offset[2]), max_rings=2) if (_fl_rs is not None and _pv_rs >= 0) else 0.0
-        _start_on_pedestal = (_fl_rs is None)
-        if _start_on_pedestal:
-            best_s_pt = _clamp_in_poly(b, mesh.offset, p0_real, req_s, inset=0.35)
-            best_s_clr = -1.0
-            for r_s in (0.60, 1.00, 1.40, 1.80):
-                for ang_i in range(8):
-                    ang = ang_i * (math.pi / 4.0)
-                    ox_s, oz_s = r_s * math.cos(ang), r_s * math.sin(ang)
-                    wx_s = float(req_s[0]) + ox_s + float(mesh.offset[0])
-                    wz_s = float(req_s[2]) + oz_s + float(mesh.offset[2])
-                    fn_s, pv_s = _er_w.voxel_walkable_floor_at(b, wx_s, _wy_rs, wz_s, up=0.45, down=0.65)
-                    if fn_s is not None and pv_s >= 0:
-                        c_s = _er_w.voxel_clearance_at_world(b, wx_s, float(fn_s), wz_s, max_rings=3)
-                        if c_s > best_s_clr + 0.05:
-                            cand_s = np.array([float(req_s[0]) + ox_s, float(fn_s) - float(mesh.offset[1]), float(req_s[2]) + oz_s], dtype=np.float64)
-                            if not any(crosses_door(req_s, cand_s, d) for d in closed):
-                                best_s_clr = c_s
-                                best_s_pt = cand_s
-                if best_s_clr >= 0.45:
-                    break
-            add(best_s_pt, "walk")
+        p0_real = _real_poly(path[0])
+        if p0_real >= 0:
+            _wy_rs = float(req_s[1]) + float(mesh.offset[1])
+            _fl_rs, _pv_rs = _er_w.voxel_walkable_floor_at(b, float(req_s[0]) + float(mesh.offset[0]), _wy_rs, float(req_s[2]) + float(mesh.offset[2]), up=0.9, down=0.9)
+            _clr_rs = _er_w.voxel_clearance_at_world(b, float(req_s[0]) + float(mesh.offset[0]), float(_fl_rs), float(req_s[2]) + float(mesh.offset[2]), max_rings=2) if (_fl_rs is not None and _pv_rs >= 0) else 0.0
+            _start_on_pedestal = (_fl_rs is None)
+            if _start_on_pedestal:
+                best_s_pt = _clamp_in_poly(b, mesh.offset, p0_real, req_s, inset=0.35)
+                best_s_clr = -1.0
+                for r_s in (0.60, 1.00, 1.40, 1.80):
+                    for ang_i in range(8):
+                        ang = ang_i * (math.pi / 4.0)
+                        ox_s, oz_s = r_s * math.cos(ang), r_s * math.sin(ang)
+                        wx_s = float(req_s[0]) + ox_s + float(mesh.offset[0])
+                        wz_s = float(req_s[2]) + oz_s + float(mesh.offset[2])
+                        fn_s, pv_s = _er_w.voxel_walkable_floor_at(b, wx_s, _wy_rs, wz_s, up=0.45, down=0.65)
+                        if fn_s is not None and pv_s >= 0:
+                            c_s = _er_w.voxel_clearance_at_world(b, wx_s, float(fn_s), wz_s, max_rings=3)
+                            if c_s > best_s_clr + 0.05:
+                                cand_s = np.array([float(req_s[0]) + ox_s, float(fn_s) - float(mesh.offset[1]), float(req_s[2]) + oz_s], dtype=np.float64)
+                                if not any(crosses_door(req_s, cand_s, d) for d in closed):
+                                    best_s_clr = c_s
+                                    best_s_pt = cand_s
+                    if best_s_clr >= 0.45:
+                        break
+                add(best_s_pt, "walk")
 
-    try:
-        from ernav.blockroute import funnel as _funnel2d
-    except Exception:
-        _funnel2d = None
+        try:
+            from ernav.blockroute import funnel as _funnel2d
+        except Exception:
+            _funnel2d = None
 
-    off_x_m, off_y_m, off_z_m = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
+        off_x_m, off_y_m, off_z_m = float(mesh.offset[0]), float(mesh.offset[1]), float(mesh.offset[2])
 
-    def _touching_portal_local(pa_r: int, pb_r: int):
-        if pa_r < 0 or pb_r < 0 or pa_r == pb_r:
-            return None
-        if abs(float(b.cy[pa_r]) - float(b.cy[pb_r])) > 1.65:
-            return None
-        x0_p, x1_p = max(float(b.rx0[pa_r]), float(b.rx0[pb_r])), min(float(b.rx1[pa_r]), float(b.rx1[pb_r]))
-        z0_p, z1_p = max(float(b.rz0[pa_r]), float(b.rz0[pb_r])), min(float(b.rz1[pa_r]), float(b.rz1[pb_r]))
-        if x0_p > x1_p + 0.01 or z0_p > z1_p + 0.01:
-            return None
-        lx0, lx1 = x0_p - off_x_m, x1_p - off_x_m
-        lz0, lz1 = z0_p - off_z_m, z1_p - off_z_m
-        ym_p = 0.5 * (float(b.cy[pa_r]) + float(b.cy[pb_r])) - off_y_m
-        if (lx1 - lx0) >= (lz1 - lz0):
-            zm_c = 0.5 * (lz0 + lz1)
-            p_a2, p_b2 = np.array([lx0, zm_c], dtype=np.float64), np.array([lx1, zm_c], dtype=np.float64)
-        else:
-            xm_c = 0.5 * (lx0 + lx1)
-            p_a2, p_b2 = np.array([xm_c, lz0], dtype=np.float64), np.array([xm_c, lz1], dtype=np.float64)
-        mid_p2 = 0.5 * (p_a2 + p_b2)
-        near_closed_door = bool(closed_boxes) and any(
-            (xl_cb - 3.0) <= float(mid_p2[0]) <= (xh_cb + 3.0) and (zl_cb - 3.0) <= float(mid_p2[1]) <= (zh_cb + 3.0)
-            for _, xl_cb, xh_cb, _, _, zl_cb, zh_cb in closed_boxes
-        )
-        if near_closed_door:
-            plen = float(np.linalg.norm(p_b2 - p_a2))
-            if plen > 1e-4:
-                sh_p = min(0.72, 0.42 * plen)
-                uv_p = (p_b2 - p_a2) / plen
-                p_a2 = p_a2 + uv_p * sh_p
-                p_b2 = p_b2 - uv_p * sh_p
-        elif np.any(DUNGEON_CLR_COST):
-            p_a2, p_b2 = _er_w.trim_portal_by_clearance(b, mesh.offset, p_a2, p_b2, ym_p, min_clearance_m=0.50, min_cliff_m=1.12)
-        dv_c = np.array([float(b.cx[pb_r] - b.cx[pa_r]), float(b.cz[pb_r] - b.cz[pa_r])], dtype=np.float64)
-        cross_v = dv_c[0] * (p_a2[1] - p_b2[1]) - dv_c[1] * (p_a2[0] - p_b2[0])
-        left2, right2 = (p_a2, p_b2) if cross_v > 0.0 else (p_b2, p_a2)
-        return left2, right2, ym_p
+        def _touching_portal_local(pa_r: int, pb_r: int):
+            _pk_c = (pa_r, pb_r)
+            if _pk_c in _portal_cache:
+                return _portal_cache[_pk_c]
+            if pa_r < 0 or pb_r < 0 or pa_r == pb_r:
+                _portal_cache[_pk_c] = None; return None
+            if abs(float(b.cy[pa_r]) - float(b.cy[pb_r])) > 1.65:
+                _portal_cache[_pk_c] = None; return None
+            x0_p, x1_p = max(float(b.rx0[pa_r]), float(b.rx0[pb_r])), min(float(b.rx1[pa_r]), float(b.rx1[pb_r]))
+            z0_p, z1_p = max(float(b.rz0[pa_r]), float(b.rz0[pb_r])), min(float(b.rz1[pa_r]), float(b.rz1[pb_r]))
+            if x0_p > x1_p + 0.01 or z0_p > z1_p + 0.01:
+                _portal_cache[_pk_c] = None; return None
+            lx0, lx1 = x0_p - off_x_m, x1_p - off_x_m
+            lz0, lz1 = z0_p - off_z_m, z1_p - off_z_m
+            ym_p = 0.5 * (float(b.cy[pa_r]) + float(b.cy[pb_r])) - off_y_m
+            if (lx1 - lx0) >= (lz1 - lz0):
+                zm_c = 0.5 * (lz0 + lz1)
+                p_a2, p_b2 = np.array([lx0, zm_c], dtype=np.float64), np.array([lx1, zm_c], dtype=np.float64)
+            else:
+                xm_c = 0.5 * (lx0 + lx1)
+                p_a2, p_b2 = np.array([xm_c, lz0], dtype=np.float64), np.array([xm_c, lz1], dtype=np.float64)
+            mid_p2 = 0.5 * (p_a2 + p_b2)
+            near_closed_door = bool(closed_boxes) and any(
+                (xl_cb - 3.0) <= float(mid_p2[0]) <= (xh_cb + 3.0) and (zl_cb - 3.0) <= float(mid_p2[1]) <= (zh_cb + 3.0)
+                for _, xl_cb, xh_cb, _, _, zl_cb, zh_cb in closed_boxes
+            )
+            if near_closed_door:
+                plen = float(np.linalg.norm(p_b2 - p_a2))
+                if plen > 1e-4:
+                    sh_p = min(0.72, 0.42 * plen)
+                    uv_p = (p_b2 - p_a2) / plen
+                    p_a2 = p_a2 + uv_p * sh_p
+                    p_b2 = p_b2 - uv_p * sh_p
+            elif np.any(DUNGEON_CLR_COST):
+                p_a2, p_b2 = _er_w.trim_portal_by_clearance(b, mesh.offset, p_a2, p_b2, ym_p, min_clearance_m=0.50, min_cliff_m=1.12)
+            dv_c = np.array([float(b.cx[pb_r] - b.cx[pa_r]), float(b.cz[pb_r] - b.cz[pa_r])], dtype=np.float64)
+            cross_v = dv_c[0] * (p_a2[1] - p_b2[1]) - dv_c[1] * (p_a2[0] - p_b2[0])
+            left2, right2 = (p_a2, p_b2) if cross_v > 0.0 else (p_b2, p_a2)
+            _res_pl = (left2, right2, ym_p)
+            _portal_cache[_pk_c] = _res_pl
+            return _res_pl
 
-    def _door_guard(p_a3: np.ndarray, p_b3: np.ndarray) -> bool:
-        return not _seg_hits_doors(p_a3, p_b3)
+        def _door_guard(p_a3: np.ndarray, p_b3: np.ndarray) -> bool:
+            return not _seg_hits_doors(p_a3, p_b3)
 
-    def _chord_walkable(pa2: np.ndarray, ya: float, pb2: np.ndarray, yb: float) -> bool:
-        _clr_on = bool(np.any(DUNGEON_CLR_COST))
-        return _er_w.chord_has_wall_clearance(
-            b, mesh.offset, pa2, ya, pb2, yb,
-            min_clearance_m=(0.48 if _clr_on else 0.0),
-            min_cliff_m=(1.15 if _clr_on else 0.0),
-            extra_guard=_door_guard,
-        )
+        def _chord_walkable(pa2: np.ndarray, ya: float, pb2: np.ndarray, yb: float) -> bool:
+            _clr_on = bool(np.any(DUNGEON_CLR_COST))
+            return _er_w.chord_has_wall_clearance(
+                b, mesh.offset, pa2, ya, pb2, yb,
+                min_clearance_m=(0.48 if _clr_on else 0.0),
+                min_cliff_m=(1.15 if _clr_on else 0.0),
+                extra_guard=_door_guard,
+            )
 
-    def _pick_portal_split(lp_m: np.ndarray, rp_m: np.ndarray, ym_m: float, ref_m: np.ndarray) -> np.ndarray:
-        if not np.any(DUNGEON_CLR_COST):
-            return 0.5 * (lp_m + rp_m)
-        return _er_w.pick_max_clearance_portal_point(
-            b, mesh.offset, lp_m, rp_m, ym_m, ref_m, min_cliff_m=1.20, extra_guard=(_door_guard if closed_boxes else None)
-        )
+        def _pick_portal_split(lp_m: np.ndarray, rp_m: np.ndarray, ym_m: float, ref_m: np.ndarray) -> np.ndarray:
+            if not np.any(DUNGEON_CLR_COST):
+                return 0.5 * (lp_m + rp_m)
+            return _er_w.pick_max_clearance_portal_point(
+                b, mesh.offset, lp_m, rp_m, ym_m, ref_m, min_cliff_m=1.20, extra_guard=(_door_guard if closed_boxes else None)
+            )
 
-    def _emit_funnel_subrun(portals_sub, p_s2: np.ndarray, y_s: float, p_e2: np.ndarray, y_e: float, arcs_sub):
-        nonlocal cur_arc
-        cur_arc = arcs_sub[0] if arcs_sub else None
-        if not portals_sub or _funnel2d is None:
-            walk([float(p_e2[0]), float(y_e), float(p_e2[1])])
-            return
-        def _emit_pt(pt2: np.ndarray, yv: float, arc_c, ts_flag: bool):
+        def _emit_funnel_subrun(portals_sub, p_s2: np.ndarray, y_s: float, p_e2: np.ndarray, y_e: float, arcs_sub):
             nonlocal cur_arc
-            cur_arc = arc_c
-            walk([float(pt2[0]), float(yv), float(pt2[1])], track_stairs=ts_flag, allow_end_cliff_push=True)
-        _er_w.funnel_string_pull_safe(
-            portals_sub, p_s2, y_s, p_e2, y_e,
-            is_chord_safe=_chord_walkable,
-            pick_split_pt=_pick_portal_split,
-            funnel_fn=_funnel2d,
-            arcs=arcs_sub,
-            emit_point=_emit_pt,
-        )
+            cur_arc = arcs_sub[0] if arcs_sub else None
+            if not portals_sub or _funnel2d is None:
+                walk([float(p_e2[0]), float(y_e), float(p_e2[1])])
+                return
+            def _emit_pt(pt2: np.ndarray, yv: float, arc_c, ts_flag: bool):
+                nonlocal cur_arc
+                cur_arc = arc_c
+                walk([float(pt2[0]), float(yv), float(pt2[1])], track_stairs=ts_flag, allow_end_cliff_push=True)
+            _er_w.funnel_string_pull_safe(
+                portals_sub, p_s2, y_s, p_e2, y_e,
+                is_chord_safe=_chord_walkable,
+                pick_split_pt=_pick_portal_split,
+                funnel_fn=_funnel2d,
+                arcs=arcs_sub,
+                emit_point=_emit_pt,
+            )
 
-    edge_steps = []
-    for u_st, v_st in zip(path, path[1:]):
-        begin_st = graph.indptr[u_st]
-        idx_st = begin_st + int(np.searchsorted(graph.indices[begin_st:graph.indptr[u_st + 1]], v_st))
-        if graph.indices[idx_st] != v_st:
-            return {"state": "disconnected", "points": [], "actions": []}
-        ac_st = int(code[idx_st])
-        ename_st = extras[ac_st - nbase][2] if ac_st >= nbase else None
-        edge_steps.append((u_st, v_st, ac_st, _real_poly(u_st), _real_poly(v_st), ename_st))
+        edge_steps = []
+        for u_st, v_st in zip(path, path[1:]):
+            begin_st = graph.indptr[u_st]
+            idx_st = begin_st + int(np.searchsorted(graph.indices[begin_st:graph.indptr[u_st + 1]], v_st))
+            if graph.indices[idx_st] != v_st:
+                return {"state": "disconnected", "points": [], "actions": []}
+            ac_st = int(code[idx_st])
+            ename_st = extras[ac_st - nbase][2] if ac_st >= nbase else None
+            edge_steps.append((u_st, v_st, ac_st, _real_poly(u_st), _real_poly(v_st), ename_st))
 
-    ei_pos = 0
-    n_edges = len(edge_steps)
-    teleport_stop: dict | None = None
-    while ei_pos < n_edges:
-        u, v, cur_arc, ru, rv, ename = edge_steps[ei_pos]
-        # Absorb virtual __vstart__ / __vend__ seamlessly into touching walk runs!
-        is_vstart = ename == "__vstart__"
-        is_vend = ename == "__vend__"
-        pr_uv = None
-        if is_vstart:
-            if ru == rv:
-                pr_uv = "same"
-            else:
+        ei_pos = 0
+        n_edges = len(edge_steps)
+        teleport_stop: dict | None = None
+        while ei_pos < n_edges:
+            u, v, cur_arc, ru, rv, ename = edge_steps[ei_pos]
+            # Absorb virtual __vstart__ / __vend__ seamlessly into touching walk runs!
+            is_vstart = ename == "__vstart__"
+            is_vend = ename == "__vend__"
+            pr_uv = None
+            if is_vstart:
+                if ru == rv:
+                    pr_uv = "same"
+                else:
+                    pr_uv = _touching_portal_local(ru, rv)
+                    if pr_uv is None:
+                        anch_vs = extras[cur_arc - nbase][0][-1]
+                        pr_uv = (np.array([anch_vs[0], anch_vs[2]]), np.array([anch_vs[0], anch_vs[2]]), float(anch_vs[1]))
+            elif is_vend:
+                if ru == rv:
+                    pr_uv = "same"
+                else:
+                    pr_uv = _touching_portal_local(ru, rv)
+                    if pr_uv is None:
+                        anch_ve = extras[cur_arc - nbase][0][0]
+                        pr_uv = (np.array([anch_ve[0], anch_ve[2]]), np.array([anch_ve[0], anch_ve[2]]), float(anch_ve[1]))
+            elif cur_arc < nwalk and ru >= 0 and rv >= 0:
                 pr_uv = _touching_portal_local(ru, rv)
-                if pr_uv is None:
-                    anch_vs = extras[cur_arc - nbase][0][-1]
-                    pr_uv = (np.array([anch_vs[0], anch_vs[2]]), np.array([anch_vs[0], anch_vs[2]]), float(anch_vs[1]))
-        elif is_vend:
-            if ru == rv:
-                pr_uv = "same"
-            else:
-                pr_uv = _touching_portal_local(ru, rv)
-                if pr_uv is None:
-                    anch_ve = extras[cur_arc - nbase][0][0]
-                    pr_uv = (np.array([anch_ve[0], anch_ve[2]]), np.array([anch_ve[0], anch_ve[2]]), float(anch_ve[1]))
-        elif cur_arc < nwalk and ru >= 0 and rv >= 0:
-            pr_uv = _touching_portal_local(ru, rv)
 
-        if pr_uv is not None:
-            portals_run = []
-            arcs_run = []
-            if pr_uv != "same":
-                portals_run.append(pr_uv)
-            arcs_run.append(cur_arc)
-            last_rv = rv
-            ej = ei_pos + 1
-            while ej < n_edges:
-                u2, v2, ac2, ru2, rv2, en2 = edge_steps[ej]
-                if en2 == "__vend__":
-                    if ru2 != rv2:
-                        pr2 = _touching_portal_local(ru2, rv2)
-                        if pr2 is None:
-                            anch_ve2 = extras[ac2 - nbase][0][0]
-                            pr2 = (np.array([anch_ve2[0], anch_ve2[2]]), np.array([anch_ve2[0], anch_ve2[2]]), float(anch_ve2[1]))
-                        portals_run.append(pr2)
-                    arcs_run.append(ac2)
-                    last_rv = rv2
-                    ej += 1
-                    break
-                if ac2 < nwalk and ru2 >= 0 and rv2 >= 0:
-                    pr2 = _touching_portal_local(ru2, rv2)
-                    if pr2 is not None:
-                        portals_run.append(pr2)
+            if pr_uv is not None:
+                portals_run = []
+                arcs_run = []
+                if pr_uv != "same":
+                    portals_run.append(pr_uv)
+                arcs_run.append(cur_arc)
+                last_rv = rv
+                ej = ei_pos + 1
+                while ej < n_edges:
+                    u2, v2, ac2, ru2, rv2, en2 = edge_steps[ej]
+                    if en2 == "__vend__":
+                        if ru2 != rv2:
+                            pr2 = _touching_portal_local(ru2, rv2)
+                            if pr2 is None:
+                                anch_ve2 = extras[ac2 - nbase][0][0]
+                                pr2 = (np.array([anch_ve2[0], anch_ve2[2]]), np.array([anch_ve2[0], anch_ve2[2]]), float(anch_ve2[1]))
+                            portals_run.append(pr2)
                         arcs_run.append(ac2)
                         last_rv = rv2
                         ej += 1
-                        continue
-                break
-
-            # Determine terminal goal of this continuous touching walk run
-            if ej >= n_edges:
-                if mesh.mid == "m34_12_00_00":
-                    stand_34_f = _m34_12_standing_endpoint(req_t)
-                    goal_ref = stand_34_f if (stand_34_f is not None and math.dist(stand_34_f, req_t) <= 0.40) else req_t
-                    end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, goal_ref, inset=0.04) if last_rv >= 0 else goal_ref
-                else:
-                    end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, req_t, inset=0.05) if last_rv >= 0 else req_t
-            else:
-                _, _, ac_nxt, ru_nxt, rv_nxt, _ = edge_steps[ej]
-                if ac_nxt < nwalk and ru_nxt >= 0 and rv_nxt >= 0:
-                    x0_n, x1_n = max(b.rx0[ru_nxt], b.rx0[rv_nxt]), min(b.rx1[ru_nxt], b.rx1[rv_nxt])
-                    z0_n, z1_n = max(b.rz0[ru_nxt], b.rz0[rv_nxt]), min(b.rz1[ru_nxt], b.rz1[rv_nxt])
-                    port_n = np.array([(x0_n + x1_n) / 2.0, (b.cy[ru_nxt] + b.cy[rv_nxt]) / 2.0, (z0_n + z1_n) / 2.0]) - mesh.offset
-                    end_pt3 = _clamp_in_poly(b, mesh.offset, ru_nxt, port_n, inset=0.02)
-                elif ac_nxt < nbase:
-                    pa_n = mesh.ledge_anchors[ac_nxt - nwalk][0]
-                    end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, pa_n, inset=0.05) if last_rv >= 0 else pa_n
-                else:
-                    pa_n = extras[ac_nxt - nbase][0][0]
-                    if last_rv >= 0:
-                        sw_n = np.asarray(pa_n, dtype=np.float64) + mesh.offset
-                        in_lr = (b.rx0[last_rv] + 0.01 <= float(sw_n[0]) <= b.rx1[last_rv] - 0.01) and (b.rz0[last_rv] + 0.01 <= float(sw_n[2]) <= b.rz1[last_rv] - 0.01)
-                        end_pt3 = pa_n if (in_lr and b.floor_at(*sw_n, up=0.9, down=0.9) is not None) else _clamp_in_poly(b, mesh.offset, last_rv, pa_n, inset=0.05)
-                    else:
-                        end_pt3 = pa_n
-
-            s_cur3 = line[-1]
-            _emit_funnel_subrun(
-                portals_run,
-                np.array([float(s_cur3[0]), float(s_cur3[2])], dtype=np.float64),
-                float(s_cur3[1]),
-                np.array([float(end_pt3[0]), float(end_pt3[2])], dtype=np.float64),
-                float(end_pt3[1]),
-                arcs_run,
-            )
-            ei_pos = ej
-            continue
-
-        if cur_arc < nwalk and ru >= 0 and rv >= 0:
-            x0, x1 = max(b.rx0[ru], b.rx0[rv]), min(b.rx1[ru], b.rx1[rv])
-            z0, z1 = max(b.rz0[ru], b.rz0[rv]), min(b.rz1[ru], b.rz1[rv])
-            if x0 > x1 + 0.01 or z0 > z1 + 0.01:
-                warnings.append({"reason": "non_touching_base_adjacency", "polygons": [ru, rv]})
-            portal = np.array([(x0 + x1) / 2.0, (b.cy[ru] + b.cy[rv]) / 2.0, (z0 + z1) / 2.0]) - mesh.offset
-            walk(_clamp_in_poly(b, mesh.offset, ru, portal, inset=0.02))
-            add(_clamp_in_poly(b, mesh.offset, rv, portal, inset=0.02), "walk")
-        else:
-            if cur_arc < nbase:
-                j = cur_arc - nwalk
-                pts_arc = mesh.ledge_anchors[j]
-                kind_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump", "spring": "spring", "spring_drop": "spring"}.get(mesh.ledge_kind[j], str(mesh.ledge_kind[j]))
-                segments = [kind_b]
-                name = f"baked:{j}"
-                metas = [None if kind_b == "walk" else {"id": f"ernav.{mesh.mid}.baked.{j}", "kind": kind_b, "source": name, "ruleId": "ernav.format2.corridor", "nonRule": False}]
-            else:
-                pts_arc, segments, name, metas = extras[cur_arc - nbase]
-            if name in ("__vstart__", "__vend__"):
-                walk(pts_arc[-1])
-                ei_pos += 1
-                continue
-            if ru >= 0:
-                start_w = np.asarray(pts_arc[0], dtype=np.float64) + mesh.offset
-                in_u = (b.rx0[ru] + 0.01 <= float(start_w[0]) <= b.rx1[ru] - 0.01) and (b.rz0[ru] + 0.01 <= float(start_w[2]) <= b.rz1[ru] - 0.01)
-                if not in_u or b.floor_at(*start_w, up=0.9, down=0.9) is None:
-                    walk(_clamp_in_poly(b, mesh.offset, ru, pts_arc[0], inset=0.05))
-                    add(pts_arc[0], "walk", name)
-                else:
-                    walk(pts_arc[0])
-                    add(pts_arc[0], "walk", name)
-            else:
-                add(pts_arc[0], "walk", name)
-            if segments and segments[0] in ("waygate", "transport"):
-                m0 = metas[0] if metas and metas[0] is not None else {}
-                if len(line) < 2:
-                    add([float(pts_arc[0][0]) + 0.04, float(pts_arc[0][1]), float(pts_arc[0][2])], "walk")
-                teleport_stop = {
-                    "kind": segments[0],
-                    "id": str(name or m0.get("source") or ""),
-                    "entry": [float(v) for v in pts_arc[0]],
-                    "arrival": [float(v) for v in pts_arc[-1]],
-                    "operation": m0.get("operation") or ("调查前方传送门前往目标区域。" if segments[0] == "waygate" else "调查前方传送装置前往目标区域。"),
-                }
-                break
-            for p_seg, k_seg, m_seg in zip(pts_arc[1:], segments, metas):
-                add(p_seg, k_seg, name, m_seg)
-            if rv >= 0:
-                end_w = np.asarray(pts_arc[-1], dtype=np.float64) + mesh.offset
-                in_v = (b.rx0[rv] + 0.01 <= float(end_w[0]) <= b.rx1[rv] - 0.01) and (b.rz0[rv] + 0.01 <= float(end_w[2]) <= b.rz1[rv] - 0.01)
-                if not in_v or b.floor_at(*end_w, up=0.9, down=0.9) is None:
-                    add(_clamp_in_poly(b, mesh.offset, rv, pts_arc[-1], inset=0.05), "walk")
-        ei_pos += 1
-
-    cur_arc = None
-    plast_real = _real_poly(path[-1])
-    if teleport_stop is not None:
-        pass
-    elif mesh.mid == "m34_12_00_00":
-        stand_34 = _m34_12_standing_endpoint(req_t)
-        if stand_34 is not None and math.dist(stand_34, req_t) <= 0.40:
-            if plast_real >= 0:
-                clamped_34 = _clamp_in_poly(b, mesh.offset, plast_real, stand_34, inset=0.04)
-                walk(clamped_34)
-            if not any(crosses_door(line[-1], stand_34, d) for d in closed):
-                add(stand_34, "walk")
-        else:
-            if plast_real >= 0:
-                walk(_clamp_in_poly(b, mesh.offset, plast_real, req_t, inset=0.05))
-    else:
-        if plast_real >= 0:
-            clamped_tgt = _clamp_in_poly(b, mesh.offset, plast_real, req_t, inset=0.05)
-            walk(clamped_tgt)
-        # Exact standing endpoint step when within safe capsule margin and door-clear
-        last_pt = np.asarray(line[-1], dtype=np.float64)
-        if math.dist(last_pt, req_t) > 0.01:
-            dh_t = float(math.hypot(last_pt[0] - req_t[0], last_pt[2] - req_t[2]))
-            dv_t = float(abs(last_pt[1] - req_t[1]))
-            max_dh_t, max_dv_t = (2.0, 1.2) if plast_real < 0 else (0.90, 0.65)
-            if dh_t <= max_dh_t and dv_t <= max_dv_t and not any(crosses_door(last_pt, req_t, d) for d in closed):
-                add(req_t, "walk")
-
-    # Thread un-emitted curated micro-walk_gap seams when the walked polyline passes right over them in the forward direction
-    if same_poly_curated and len(line) >= 2:
-        emitted_lids = {m["source"] for m in action_metas if m is not None and m.get("source")}
-        for _sp_u, sp_pts, sp_kinds, sp_lid, sp_metas in same_poly_curated:
-            if sp_lid in emitted_lids:
-                continue
-            p_start_sp = sp_pts[0]
-            p_end_sp = sp_pts[-1]
-            dir_sp = p_end_sp - p_start_sp
-            if float((np.asarray(line[-1], dtype=np.float64) - p_end_sp) @ dir_sp) < -0.25:
-                continue
-            best_seg, best_d = -1, 999.0
-            for idx_l in range(len(line) - 1):
-                if action_metas[idx_l] is not None or action_ids[idx_l] is not None:
-                    continue
-                la = np.asarray(line[idx_l], dtype=np.float64)
-                lb = np.asarray(line[idx_l + 1], dtype=np.float64)
-                # Use wider multi-point window for direction when micro-steps are 0.5m
-                la_dir = np.asarray(line[max(0, idx_l - 2)], dtype=np.float64)
-                lb_dir = np.asarray(line[min(len(line) - 1, idx_l + 3)], dtype=np.float64)
-                d_la = float(math.hypot(la[0] - p_start_sp[0], la[2] - p_start_sp[2]))
-                dv_la = float(abs(la[1] - p_start_sp[1]))
-                d_end_lb = float(math.hypot(p_end_sp[0] - lb[0], p_end_sp[2] - lb[2]))
-                dv_end_lb = float(abs(p_end_sp[1] - lb[1]))
-                # R197: prevent cascading splices from creating backwards wall-clipping teleports
-                # (e.g. m12_07 nokron.pickup.12077360 seg 97 5.655m chord through h001800 and AEG232_438 grazes).
-                if (
-                    d_la <= 2.65
-                    and dv_la <= 0.95
-                    and d_end_lb <= 2.65
-                    and dv_end_lb <= 0.95
-                    and float((lb_dir - la_dir) @ dir_sp) >= 0.0
-                    and float((lb - la) @ dir_sp) >= -0.15
-                    and d_la < best_d
-                ):
-                    mid_sp_chk = 0.5 * (la + p_start_sp) + mesh.offset
-                    mid_end_chk = 0.5 * (p_end_sp + lb) + mesh.offset
-                    if (
-                        b.floor_at(*mid_sp_chk, up=1.1, down=1.1) is not None
-                        and b.floor_at(*mid_end_chk, up=1.1, down=1.1) is not None
-                        and not _is_static_wall_pt(b, float(mid_sp_chk[0]), float(mid_sp_chk[1]), float(mid_sp_chk[2]))
-                        and not _is_static_wall_pt(b, float(mid_end_chk[0]), float(mid_end_chk[1]), float(mid_end_chk[2]))
-                        and not any(crosses_door(la, p_start_sp, d) or crosses_door(p_end_sp, lb, d) for d in closed)
-                    ):
-                        best_d, best_seg = d_la, idx_l
-            if best_seg >= 0:
-                tail_pts = line[best_seg + 1:]
-                tail_kinds = kinds[best_seg + 1:]
-                tail_ids = action_ids[best_seg + 1:]
-                tail_metas = action_metas[best_seg + 1:]
-                tail_arcs = arc_codes[best_seg + 1:]
-                del line[best_seg + 1:], kinds[best_seg:], action_ids[best_seg:], action_metas[best_seg:], arc_codes[best_seg:]
-                cur_arc = None
-                add(p_start_sp, "walk", sp_lid)
-                for p_s, k_s, m_s in zip(sp_pts[1:], sp_kinds, sp_metas):
-                    add(p_s, k_s, sp_lid, m_s)
-                for tp, tk, ti, tm, ta in zip(tail_pts, ["walk", *tail_kinds], [sp_lid, *tail_ids], [None, *tail_metas], [None, *tail_arcs]):
-                    cur_arc = ta
-                    add(tp, tk, ti, tm)
-                emitted_lids.add(sp_lid)
-
-    pts_arr = np.asarray(line, dtype=np.float64)
-    built_actions = []
-    for idx_s, m_s in enumerate(action_metas):
-        if m_s is not None and idx_s + 1 < len(line):
-            act_d = dict(m_s)
-            act_d["from"] = [round(float(v), 4) for v in line[idx_s]]
-            act_d["to"] = [round(float(v), 4) for v in line[idx_s + 1]]
-            built_actions.append(act_d)
-
-    eff_closed_final = filter_doors_for_ridden_lifts(closed, _ridden_lift_pids(built_actions))
-    n_final_segs = max(0, len(pts_arr) - 1)
-    crossed = [
-        {"door": d["id"], "segment": i}
-        for d in eff_closed_final
-        for i, (p, q) in enumerate(zip(pts_arr, pts_arr[1:]))
-        if not (own_dfl_dc and i == n_final_segs - 1 and float(math.dist(p, q)) <= 1.05 and str(d.get("openFlag") or "") == own_dfl_dc)
-        and crosses_door(p, q, d)
-    ]
-    if crossed or violates_arena_entry_seal(pts_arr.tolist(), arenas, crosses_door):
-        if len(exclude_codes) < 10:
-            bad_arcs = []
-            for item in crossed:
-                seg_i = item["segment"]
-                if 0 <= seg_i < len(arc_codes):
-                    ac = arc_codes[seg_i]
-                    if ac is not None and ac not in exclude_codes and ac not in bad_arcs:
-                        bad_arcs.append(ac)
-            if not bad_arcs and arenas:
-                for ac in reversed(arc_codes):
-                    if ac is not None and ac not in exclude_codes:
-                        bad_arcs.append(ac)
                         break
-            if bad_arcs:
-                return ernav_dungeon_corridor(
-                    mesh,
-                    request,
-                    exclude_codes=(*exclude_codes, *bad_arcs),
-                    preview_open_door_ids=preview_open_door_ids,
-                    preview_moving_link_ids=preview_moving_link_ids,
+                    if ac2 < nwalk and ru2 >= 0 and rv2 >= 0:
+                        pr2 = _touching_portal_local(ru2, rv2)
+                        if pr2 is not None:
+                            portals_run.append(pr2)
+                            arcs_run.append(ac2)
+                            last_rv = rv2
+                            ej += 1
+                            continue
+                    break
+
+                # Determine terminal goal of this continuous touching walk run
+                if ej >= n_edges:
+                    if mesh.mid == "m34_12_00_00":
+                        stand_34_f = _m34_12_standing_endpoint(req_t)
+                        goal_ref = stand_34_f if (stand_34_f is not None and math.dist(stand_34_f, req_t) <= 0.40) else req_t
+                        end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, goal_ref, inset=0.04) if last_rv >= 0 else goal_ref
+                    else:
+                        end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, req_t, inset=0.05) if last_rv >= 0 else req_t
+                else:
+                    _, _, ac_nxt, ru_nxt, rv_nxt, _ = edge_steps[ej]
+                    if ac_nxt < nwalk and ru_nxt >= 0 and rv_nxt >= 0:
+                        x0_n, x1_n = max(b.rx0[ru_nxt], b.rx0[rv_nxt]), min(b.rx1[ru_nxt], b.rx1[rv_nxt])
+                        z0_n, z1_n = max(b.rz0[ru_nxt], b.rz0[rv_nxt]), min(b.rz1[ru_nxt], b.rz1[rv_nxt])
+                        port_n = np.array([(x0_n + x1_n) / 2.0, (b.cy[ru_nxt] + b.cy[rv_nxt]) / 2.0, (z0_n + z1_n) / 2.0]) - mesh.offset
+                        end_pt3 = _clamp_in_poly(b, mesh.offset, ru_nxt, port_n, inset=0.02)
+                    elif ac_nxt < nbase:
+                        pa_n = mesh.ledge_anchors[ac_nxt - nwalk][0]
+                        end_pt3 = _clamp_in_poly(b, mesh.offset, last_rv, pa_n, inset=0.05) if last_rv >= 0 else pa_n
+                    else:
+                        pa_n = extras[ac_nxt - nbase][0][0]
+                        if last_rv >= 0:
+                            sw_n = np.asarray(pa_n, dtype=np.float64) + mesh.offset
+                            in_lr = (b.rx0[last_rv] + 0.01 <= float(sw_n[0]) <= b.rx1[last_rv] - 0.01) and (b.rz0[last_rv] + 0.01 <= float(sw_n[2]) <= b.rz1[last_rv] - 0.01)
+                            end_pt3 = pa_n if (in_lr and b.floor_at(*sw_n, up=0.9, down=0.9) is not None) else _clamp_in_poly(b, mesh.offset, last_rv, pa_n, inset=0.05)
+                        else:
+                            end_pt3 = pa_n
+
+                s_cur3 = line[-1]
+                _emit_funnel_subrun(
+                    portals_run,
+                    np.array([float(s_cur3[0]), float(s_cur3[2])], dtype=np.float64),
+                    float(s_cur3[1]),
+                    np.array([float(end_pt3[0]), float(end_pt3[2])], dtype=np.float64),
+                    float(end_pt3[1]),
+                    arcs_run,
                 )
-        return {
-            "state": "closed_door_conflict",
-            "points": [],
-            "actions": [],
-            "closedDoorCrossings": crossed,
-            "readyForDrawing": False,
-        }
+                ei_pos = ej
+                continue
+
+            if cur_arc < nwalk and ru >= 0 and rv >= 0:
+                x0, x1 = max(b.rx0[ru], b.rx0[rv]), min(b.rx1[ru], b.rx1[rv])
+                z0, z1 = max(b.rz0[ru], b.rz0[rv]), min(b.rz1[ru], b.rz1[rv])
+                if x0 > x1 + 0.01 or z0 > z1 + 0.01:
+                    warnings.append({"reason": "non_touching_base_adjacency", "polygons": [ru, rv]})
+                portal = np.array([(x0 + x1) / 2.0, (b.cy[ru] + b.cy[rv]) / 2.0, (z0 + z1) / 2.0]) - mesh.offset
+                walk(_clamp_in_poly(b, mesh.offset, ru, portal, inset=0.02))
+                add(_clamp_in_poly(b, mesh.offset, rv, portal, inset=0.02), "walk")
+            else:
+                if cur_arc < nbase:
+                    j = cur_arc - nwalk
+                    pts_arc = mesh.ledge_anchors[j]
+                    kind_b = {"drop": "drop", "jump_up": "step_jump", "jump_gap": "jump", "spring": "spring", "spring_drop": "spring"}.get(mesh.ledge_kind[j], str(mesh.ledge_kind[j]))
+                    segments = [kind_b]
+                    name = f"baked:{j}"
+                    metas = [None if kind_b == "walk" else {"id": f"ernav.{mesh.mid}.baked.{j}", "kind": kind_b, "source": name, "ruleId": "ernav.format2.corridor", "nonRule": False}]
+                else:
+                    pts_arc, segments, name, metas = extras[cur_arc - nbase]
+                if name in ("__vstart__", "__vend__"):
+                    walk(pts_arc[-1])
+                    ei_pos += 1
+                    continue
+                if ru >= 0:
+                    start_w = np.asarray(pts_arc[0], dtype=np.float64) + mesh.offset
+                    in_u = (b.rx0[ru] + 0.01 <= float(start_w[0]) <= b.rx1[ru] - 0.01) and (b.rz0[ru] + 0.01 <= float(start_w[2]) <= b.rz1[ru] - 0.01)
+                    if not in_u or b.floor_at(*start_w, up=0.9, down=0.9) is None:
+                        walk(_clamp_in_poly(b, mesh.offset, ru, pts_arc[0], inset=0.05))
+                        add(pts_arc[0], "walk", name)
+                    else:
+                        walk(pts_arc[0])
+                        add(pts_arc[0], "walk", name)
+                else:
+                    add(pts_arc[0], "walk", name)
+                if segments and segments[0] in ("waygate", "transport"):
+                    m0 = metas[0] if metas and metas[0] is not None else {}
+                    if len(line) < 2:
+                        add([float(pts_arc[0][0]) + 0.04, float(pts_arc[0][1]), float(pts_arc[0][2])], "walk")
+                    teleport_stop = {
+                        "kind": segments[0],
+                        "id": str(name or m0.get("source") or ""),
+                        "entry": [float(v) for v in pts_arc[0]],
+                        "arrival": [float(v) for v in pts_arc[-1]],
+                        "operation": m0.get("operation") or ("调查前方传送门前往目标区域。" if segments[0] == "waygate" else "调查前方传送装置前往目标区域。"),
+                    }
+                    break
+                for p_seg, k_seg, m_seg in zip(pts_arc[1:], segments, metas):
+                    add(p_seg, k_seg, name, m_seg)
+                if rv >= 0:
+                    end_w = np.asarray(pts_arc[-1], dtype=np.float64) + mesh.offset
+                    in_v = (b.rx0[rv] + 0.01 <= float(end_w[0]) <= b.rx1[rv] - 0.01) and (b.rz0[rv] + 0.01 <= float(end_w[2]) <= b.rz1[rv] - 0.01)
+                    if not in_v or b.floor_at(*end_w, up=0.9, down=0.9) is None:
+                        add(_clamp_in_poly(b, mesh.offset, rv, pts_arc[-1], inset=0.05), "walk")
+            ei_pos += 1
+
+        cur_arc = None
+        plast_real = _real_poly(path[-1])
+        if teleport_stop is not None:
+            pass
+        elif mesh.mid == "m34_12_00_00":
+            stand_34 = _m34_12_standing_endpoint(req_t)
+            if stand_34 is not None and math.dist(stand_34, req_t) <= 0.40:
+                if plast_real >= 0:
+                    clamped_34 = _clamp_in_poly(b, mesh.offset, plast_real, stand_34, inset=0.04)
+                    walk(clamped_34)
+                if not any(crosses_door(line[-1], stand_34, d) for d in closed):
+                    add(stand_34, "walk")
+            else:
+                if plast_real >= 0:
+                    walk(_clamp_in_poly(b, mesh.offset, plast_real, req_t, inset=0.05))
+        else:
+            if plast_real >= 0:
+                clamped_tgt = _clamp_in_poly(b, mesh.offset, plast_real, req_t, inset=0.05)
+                walk(clamped_tgt)
+            # Exact standing endpoint step when within safe capsule margin and door-clear
+            last_pt = np.asarray(line[-1], dtype=np.float64)
+            if math.dist(last_pt, req_t) > 0.01:
+                dh_t = float(math.hypot(last_pt[0] - req_t[0], last_pt[2] - req_t[2]))
+                dv_t = float(abs(last_pt[1] - req_t[1]))
+                max_dh_t, max_dv_t = (2.0, 1.2) if plast_real < 0 else (0.90, 0.65)
+                if dh_t <= max_dh_t and dv_t <= max_dv_t and not any(crosses_door(last_pt, req_t, d) for d in closed):
+                    add(req_t, "walk")
+
+        # Thread un-emitted curated micro-walk_gap seams when the walked polyline passes right over them in the forward direction
+        if same_poly_curated and len(line) >= 2:
+            emitted_lids = {m["source"] for m in action_metas if m is not None and m.get("source")}
+            for _sp_u, sp_pts, sp_kinds, sp_lid, sp_metas in same_poly_curated:
+                if sp_lid in emitted_lids:
+                    continue
+                p_start_sp = sp_pts[0]
+                p_end_sp = sp_pts[-1]
+                dir_sp = p_end_sp - p_start_sp
+                if float((np.asarray(line[-1], dtype=np.float64) - p_end_sp) @ dir_sp) < -0.25:
+                    continue
+                best_seg, best_d = -1, 999.0
+                for idx_l in range(len(line) - 1):
+                    if action_metas[idx_l] is not None or action_ids[idx_l] is not None:
+                        continue
+                    la = np.asarray(line[idx_l], dtype=np.float64)
+                    lb = np.asarray(line[idx_l + 1], dtype=np.float64)
+                    # Use wider multi-point window for direction when micro-steps are 0.5m
+                    la_dir = np.asarray(line[max(0, idx_l - 2)], dtype=np.float64)
+                    lb_dir = np.asarray(line[min(len(line) - 1, idx_l + 3)], dtype=np.float64)
+                    d_la = float(math.hypot(la[0] - p_start_sp[0], la[2] - p_start_sp[2]))
+                    dv_la = float(abs(la[1] - p_start_sp[1]))
+                    d_end_lb = float(math.hypot(p_end_sp[0] - lb[0], p_end_sp[2] - lb[2]))
+                    dv_end_lb = float(abs(p_end_sp[1] - lb[1]))
+                    # R197: prevent cascading splices from creating backwards wall-clipping teleports
+                    # (e.g. m12_07 nokron.pickup.12077360 seg 97 5.655m chord through h001800 and AEG232_438 grazes).
+                    if (
+                        d_la <= 2.65
+                        and dv_la <= 0.95
+                        and d_end_lb <= 2.65
+                        and dv_end_lb <= 0.95
+                        and float((lb_dir - la_dir) @ dir_sp) >= 0.0
+                        and float((lb - la) @ dir_sp) >= -0.15
+                        and d_la < best_d
+                    ):
+                        mid_sp_chk = 0.5 * (la + p_start_sp) + mesh.offset
+                        mid_end_chk = 0.5 * (p_end_sp + lb) + mesh.offset
+                        if (
+                            b.floor_at(*mid_sp_chk, up=1.1, down=1.1) is not None
+                            and b.floor_at(*mid_end_chk, up=1.1, down=1.1) is not None
+                            and not _is_static_wall_pt(b, float(mid_sp_chk[0]), float(mid_sp_chk[1]), float(mid_sp_chk[2]))
+                            and not _is_static_wall_pt(b, float(mid_end_chk[0]), float(mid_end_chk[1]), float(mid_end_chk[2]))
+                            and not any(crosses_door(la, p_start_sp, d) or crosses_door(p_end_sp, lb, d) for d in closed)
+                        ):
+                            best_d, best_seg = d_la, idx_l
+                if best_seg >= 0:
+                    tail_pts = line[best_seg + 1:]
+                    tail_kinds = kinds[best_seg + 1:]
+                    tail_ids = action_ids[best_seg + 1:]
+                    tail_metas = action_metas[best_seg + 1:]
+                    tail_arcs = arc_codes[best_seg + 1:]
+                    del line[best_seg + 1:], kinds[best_seg:], action_ids[best_seg:], action_metas[best_seg:], arc_codes[best_seg:]
+                    cur_arc = None
+                    add(p_start_sp, "walk", sp_lid)
+                    for p_s, k_s, m_s in zip(sp_pts[1:], sp_kinds, sp_metas):
+                        add(p_s, k_s, sp_lid, m_s)
+                    for tp, tk, ti, tm, ta in zip(tail_pts, ["walk", *tail_kinds], [sp_lid, *tail_ids], [None, *tail_metas], [None, *tail_arcs]):
+                        cur_arc = ta
+                        add(tp, tk, ti, tm)
+                    emitted_lids.add(sp_lid)
+
+        pts_arr = np.asarray(line, dtype=np.float64)
+        built_actions = []
+        for idx_s, m_s in enumerate(action_metas):
+            if m_s is not None and idx_s + 1 < len(line):
+                act_d = dict(m_s)
+                act_d["from"] = [round(float(v), 4) for v in line[idx_s]]
+                act_d["to"] = [round(float(v), 4) for v in line[idx_s + 1]]
+                built_actions.append(act_d)
+
+        eff_closed_final = filter_doors_for_ridden_lifts(closed, _ridden_lift_pids(built_actions))
+        n_final_segs = max(0, len(pts_arr) - 1)
+        crossed = [
+            {"door": d["id"], "segment": i}
+            for d in eff_closed_final
+            for i, (p, q) in enumerate(zip(pts_arr, pts_arr[1:]))
+            if not (own_dfl_dc and i == n_final_segs - 1 and float(math.dist(p, q)) <= 1.05 and str(d.get("openFlag") or "") == own_dfl_dc)
+            and crosses_door(p, q, d)
+        ]
+        if crossed or violates_arena_entry_seal(pts_arr.tolist(), arenas, crosses_door):
+            if len(exclude_codes) < 10:
+                bad_arcs = []
+                for item in crossed:
+                    seg_i = item["segment"]
+                    if 0 <= seg_i < len(arc_codes):
+                        ac = arc_codes[seg_i]
+                        if ac is not None and ac not in exclude_codes and ac not in bad_arcs:
+                            bad_arcs.append(ac)
+                if not bad_arcs and arenas:
+                    for ac in reversed(arc_codes):
+                        if ac is not None and ac not in exclude_codes:
+                            bad_arcs.append(ac)
+                            break
+                if bad_arcs:
+                    next_exclude = (*exclude_codes, *bad_arcs)
+                    if live_snapped is not None:
+                        return ernav_dungeon_corridor(
+                            mesh,
+                            request,
+                            exclude_codes=next_exclude,
+                            preview_open_door_ids=preview_open_door_ids,
+                            preview_moving_link_ids=preview_moving_link_ids,
+                        )
+                    exclude_codes = next_exclude
+                    continue
+            return {
+                "state": "closed_door_conflict",
+                "points": [],
+                "actions": [],
+                "closedDoorCrossings": crossed,
+                "readyForDrawing": False,
+            }
+        break
 
     pts_list = pts_arr.round(4).tolist()
     # Align built_actions from/to to rounded points
@@ -3531,6 +3966,11 @@ def load_overworld_reviewed_patches(
                 ck = (tile_world, sid)
                 cached = _OW_REV_PATCH_CACHE.get(ck)
                 if cached is None:
+                    try:
+                        import planner_jobs as _pj
+                        _pj.checkpoint()
+                    except ImportError:
+                        pass
                     fp = _sf.resolve_navmesh_file((_GUIDES_DIR / row["file"]).resolve())
                     if fp is None:
                         continue
@@ -3538,56 +3978,98 @@ def load_overworld_reviewed_patches(
                         doc = _sf.load_navmesh_doc(fp)
                         pmap = str(doc.get("map") or rmp)
                         _, off_w = rs.normalize(pmap, [0.0, 0.0, 0.0])
-                        off_er = np.array([float(off_w[0]) + 128.0, float(off_w[1]), float(off_w[2]) + 128.0], dtype=np.float64)
-                        verts = np.asarray(doc.get("vertices") or (), dtype=np.float64) + off_er
+                        ox = float(off_w[0]) + 128.0
+                        oy = float(off_w[1])
+                        oz = float(off_w[2]) + 128.0
+                        raw_verts = doc.get("vertices") or ()
                         polys = doc.get("polygons") or ()
                         raw_adj = doc.get("adjacency") or ()
-                        if not len(verts) or not len(polys):
+                        if not len(raw_verts) or not len(polys):
                             continue
+                        verts_t = [(float(v[0]) + ox, float(v[1]) + oy, float(v[2]) + oz) for v in raw_verts]
                         cx_l, cy_l, cz_l, rect_l = [], [], [], []
                         orig_to_nodes: list[list[int]] = [[] for _ in range(len(polys))]
                         qxz_to_nodes: dict[tuple[int, int], list[int]] = {}
                         node_orig_poly: list[int] = []
+                        _sqrt = math.sqrt
+                        _ceil = math.ceil
                         for pi, poly in enumerate(polys):
-                            if len(poly) < 3:
+                            plen = len(poly)
+                            if plen < 3:
                                 continue
-                            pv = verts[poly]
-                            max_e = max(float(np.linalg.norm(pv[(i + 1) % len(pv)] - pv[i])) for i in range(len(pv)))
-                            if max_e <= 4.2:
+                            pv = [verts_t[vi] for vi in poly]
+                            max_e2 = 0.0
+                            p_prev = pv[-1]
+                            for p_cur in pv:
+                                dx = p_cur[0] - p_prev[0]
+                                dy = p_cur[1] - p_prev[1]
+                                dz = p_cur[2] - p_prev[2]
+                                e2 = dx * dx + dy * dy + dz * dz
+                                if e2 > max_e2:
+                                    max_e2 = e2
+                                p_prev = p_cur
+                            if max_e2 <= 17.64:  # 4.2 * 4.2
                                 nid = len(cx_l)
-                                mc = pv.mean(axis=0)
-                                cx_l.append(float(mc[0])); cy_l.append(float(mc[1])); cz_l.append(float(mc[2]))
-                                rect_l.append([float(pv[:, 0].min()), float(pv[:, 2].min()), float(pv[:, 0].max()), float(pv[:, 2].max())])
+                                sx = sy = sz = 0.0
+                                min_x = max_x = pv[0][0]
+                                min_z = max_z = pv[0][2]
+                                for qx, qy, qz in pv:
+                                    sx += qx; sy += qy; sz += qz
+                                    if qx < min_x: min_x = qx
+                                    elif qx > max_x: max_x = qx
+                                    if qz < min_z: min_z = qz
+                                    elif qz > max_z: max_z = qz
+                                    qk = (int(round(qx * 20.0)), int(round(qz * 20.0)))
+                                    lst = qxz_to_nodes.get(qk)
+                                    if lst is None:
+                                        qxz_to_nodes[qk] = [nid]
+                                    else:
+                                        lst.append(nid)
+                                inv_n = 1.0 / plen
+                                cx_l.append(sx * inv_n); cy_l.append(sy * inv_n); cz_l.append(sz * inv_n)
+                                rect_l.append([min_x, min_z, max_x, max_z])
                                 orig_to_nodes[pi].append(nid)
                                 node_orig_poly.append(pi)
-                                for qpt in pv:
-                                    qk = (int(round(float(qpt[0]) * 20.0)), int(round(float(qpt[2]) * 20.0)))
-                                    qxz_to_nodes.setdefault(qk, []).append(nid)
                             else:
-                                v0 = pv[0]
-                                for ti in range(1, len(pv) - 1):
-                                    v1, v2 = pv[ti], pv[ti + 1]
-                                    me_t = max(float(np.linalg.norm(v1 - v0)), float(np.linalg.norm(v2 - v1)), float(np.linalg.norm(v0 - v2)))
-                                    k_div = max(1, min(10, int(math.ceil(me_t / 3.8))))
-                                    e_ab, e_ac = (v1 - v0) / k_div, (v2 - v0) / k_div
+                                v0x, v0y, v0z = pv[0]
+                                for ti in range(1, plen - 1):
+                                    v1x, v1y, v1z = pv[ti]
+                                    v2x, v2y, v2z = pv[ti + 1]
+                                    d01 = (v1x - v0x) ** 2 + (v1y - v0y) ** 2 + (v1z - v0z) ** 2
+                                    d12 = (v2x - v1x) ** 2 + (v2y - v1y) ** 2 + (v2z - v1z) ** 2
+                                    d20 = (v0x - v2x) ** 2 + (v0y - v2y) ** 2 + (v0z - v2z) ** 2
+                                    me_t = _sqrt(d01 if d01 >= d12 and d01 >= d20 else (d12 if d12 >= d20 else d20))
+                                    k_div = int(_ceil(me_t / 3.8))
+                                    if k_div < 1: k_div = 1
+                                    elif k_div > 10: k_div = 10
+                                    inv_k = 1.0 / k_div
+                                    eab_x, eab_y, eab_z = (v1x - v0x) * inv_k, (v1y - v0y) * inv_k, (v1z - v0z) * inv_k
+                                    eac_x, eac_y, eac_z = (v2x - v0x) * inv_k, (v2y - v0y) * inv_k, (v2z - v0z) * inv_k
                                     for iu in range(k_div):
                                         for jv in range(k_div - iu):
-                                            p00 = v0 + iu * e_ab + jv * e_ac
-                                            p10, p01 = p00 + e_ab, p00 + e_ac
-                                            tris_sub = [(p00, p10, p01)]
+                                            p00x = v0x + iu * eab_x + jv * eac_x
+                                            p00y = v0y + iu * eab_y + jv * eac_y
+                                            p00z = v0z + iu * eab_z + jv * eac_z
+                                            p10x, p10y, p10z = p00x + eab_x, p00y + eab_y, p00z + eab_z
+                                            p01x, p01y, p01z = p00x + eac_x, p00y + eac_y, p00z + eac_z
+                                            tris_sub = [((p00x, p00y, p00z), (p10x, p10y, p10z), (p01x, p01y, p01z))]
                                             if iu + jv + 1 < k_div:
-                                                tris_sub.append((p10, p10 + e_ac, p01))
+                                                tris_sub.append(((p10x, p10y, p10z), (p10x + eac_x, p10y + eac_y, p10z + eac_z), (p01x, p01y, p01z)))
                                             for ta, tb, tc in tris_sub:
                                                 nid = len(cx_l)
-                                                cx_l.append(float((ta[0] + tb[0] + tc[0]) / 3.0))
-                                                cy_l.append(float((ta[1] + tb[1] + tc[1]) / 3.0))
-                                                cz_l.append(float((ta[2] + tb[2] + tc[2]) / 3.0))
-                                                rect_l.append([float(min(ta[0], tb[0], tc[0])), float(min(ta[2], tb[2], tc[2])), float(max(ta[0], tb[0], tc[0])), float(max(ta[2], tb[2], tc[2]))])
+                                                cx_l.append((ta[0] + tb[0] + tc[0]) / 3.0)
+                                                cy_l.append((ta[1] + tb[1] + tc[1]) / 3.0)
+                                                cz_l.append((ta[2] + tb[2] + tc[2]) / 3.0)
+                                                rect_l.append([min(ta[0], tb[0], tc[0]), min(ta[2], tb[2], tc[2]), max(ta[0], tb[0], tc[0]), max(ta[2], tb[2], tc[2])])
                                                 orig_to_nodes[pi].append(nid)
                                                 node_orig_poly.append(pi)
-                                                for qpt in (ta, tb, tc):
-                                                    qk = (int(round(float(qpt[0]) * 20.0)), int(round(float(qpt[2]) * 20.0)))
-                                                    qxz_to_nodes.setdefault(qk, []).append(nid)
+                                                for qx, _, qz in (ta, tb, tc):
+                                                    qk = (int(round(qx * 20.0)), int(round(qz * 20.0)))
+                                                    lst = qxz_to_nodes.get(qk)
+                                                    if lst is None:
+                                                        qxz_to_nodes[qk] = [nid]
+                                                    else:
+                                                        lst.append(nid)
                         if not cx_l:
                             continue
                         edge_set: set[tuple[int, int]] = set()
@@ -5361,7 +5843,7 @@ def _try_ernav_authored_terminal(req: dict, world: str, start_w: list[float], ta
         return None
 
     eff_start_map, eff_start = (
-        _to_world_frame_req(world, exit_term["anchor"]) if exit_term else (req["map"], req["start"])
+        _to_world_frame_req(world, rs.terminal_exit_anchor(exit_term)) if exit_term else (req["map"], req["start"])
     )
     eff_tgt_map, eff_tgt = (
         _to_world_frame_req(world, terminal["anchor"]) if terminal else (req.get("targetMap") or req["map"], req["target"])
@@ -5375,9 +5857,9 @@ def _try_ernav_authored_terminal(req: dict, world: str, start_w: list[float], ta
     pts = list(r["points"])
     acts = list(r.get("actions") or ())
     if exit_term:
-        ex_trace = rs.terminal_trace(exit_term, s_np, True)
+        ex_trace = rs.terminal_exit_trace(exit_term, s_np)
         pts = [[float(v) for v in p] for p in ex_trace] + pts[1:]
-        acts = rs.terminal_actions(exit_term, ex_trace, True) + acts
+        acts = rs.terminal_exit_actions(exit_term, ex_trace) + acts
     if terminal:
         t_trace = list(terminal.get("points") or [terminal["anchor"], terminal["landing"]])
         pts = pts + [[float(v) for v in p] for p in t_trace]

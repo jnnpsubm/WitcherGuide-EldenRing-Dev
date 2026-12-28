@@ -629,9 +629,31 @@ static class UiI18n
         ["正在根据已加载地形规划完整通路；连通目标后显示箭头，前方变化会自动重算。"] = "Planning full path from loaded terrain...",
         ["尚未找到可核对的通路；不要按目标方向直接跳崖。"] = "No verified walking path yet; avoid blind cliff drops.",
         ["本段访问路线待核对：保留收集目标与入口说明，暂不绘制猜测通路。"] = "Visit path pending verification; follow step instructions.",
+        ["当前箭头终点是上层残墙入口检查点，不是锻造石拾取点。后续上墙路线尚在核对；抵达这里不会完成物品目标。"] = "Current arrow ends at the upper broken wall checkpoint, not the Smithing Stone pickup. The climb route is pending verification; arriving here will not complete the step.",
+        ["实时检测：目标敌人已击杀，掉落物光球在另一位置，已自动重指导航至地面掉落物。"] = "Live tracking: Target enemy defeated; loot orb detected elsewhere. Route redirected to the dropped item.",
+        ["实时检测：目标敌人已击杀，当前附近未见掉落物光球；若尚未拾取，请就近坐赐福刷新重生。"] = "Live tracking: Target enemy defeated; no loot orb visible nearby. Rest at a Site of Grace to respawn if uncollected.",
+        ["实时检测：已锁定目标敌人当前存活位置，击败后拾取掉落物。"] = "Live tracking: Locked onto the live enemy position. Defeat it to collect the drop.",
+        ["正在读取门或机关实际状态，暂不指向未确认通路"] = "Reading live door/mechanism state; holding route until confirmed.",
         ["可选：与此处菈雅交谈并接受接引；进入大厅后点亮赐福。"] = "Optional: speak with Rya to accept Volcano Manor invitation, then light the grace.",
         ["等待上一项寻路请求退出"] = "Waiting for previous path request",
     };
+
+    private static readonly Dictionary<string, string> RandomizerTierLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["一至二周目（NG0–NG+1）· 自由随机与初阶奖励"] = "NG0–NG+1 · Free Randomizer & Entry Rewards",
+        ["三周目（NG+2）· 初启惊喜与精炼起步"] = "NG+2 · Early Surprise & Refinement Start",
+        ["四周目（NG+3）· 精炼提速与高阶成型"] = "NG+3 · Faster Refinement & Mid-High Scaling",
+        ["五周目（NG+4）· 强力冲刺与古龙岩爆发"] = "NG+4 · Power Surge & Ancient Dragon Stones",
+        ["六周目（NG+5）· 终局顶配与满精炼冲刺"] = "NG+5 · Endgame Loadout & Max Refinement Push",
+        ["七至八周目+（NG+6+）· 全顶阶狂欢"] = "NG+6+ · Full Max-Tier Loot Pool",
+    };
+
+    public static string TranslateRandomizerTierLabel(string? zhLabel)
+    {
+        if (string.IsNullOrWhiteSpace(zhLabel) || !IsEnglish) return zhLabel ?? "";
+        if (RandomizerTierLabelsEn.TryGetValue(zhLabel.Trim(), out var en)) return en;
+        return CjkRegex.IsMatch(zhLabel) ? "Scaled Loot Tier" : zhLabel;
+    }
 
     public static string TranslateRouteHint(string? zhHint)
     {
@@ -647,6 +669,12 @@ static class UiI18n
         }
         if (text.StartsWith("三维目标点尚待核对：", StringComparison.Ordinal))
             return "3D target coordinates pending verification; follow step description.";
+        if (text.StartsWith("先完成开门／机关目标，确认开启后自动返回：", StringComparison.Ordinal))
+            return "Complete the door/mechanism objective first; returns automatically to: " + text["先完成开门／机关目标，确认开启后自动返回：".Length..];
+        if (text.StartsWith("先完成门或机关操作，确认后继续：", StringComparison.Ordinal))
+            return "Complete the door/mechanism action first, then continue to: " + text["先完成门或机关操作，确认后继续：".Length..];
+        if (text.StartsWith("此操作需要先完成：", StringComparison.Ordinal))
+            return "Complete prerequisite first: " + text["此操作需要先完成：".Length..];
         if (text.StartsWith("实时检测：", StringComparison.Ordinal))
             return "Live tracking active.";
         if (!CjkRegex.IsMatch(text))

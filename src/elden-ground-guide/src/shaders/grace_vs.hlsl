@@ -21,7 +21,10 @@ struct PSIn {
     float  viewZ : TEXCOORD1;
 };
 
+#include "route_art_vs.hlsli"
+
 PSIn main(VSIn inp) {
+    if (inp.uv.w > 8.5) return trailVertex(inp, animParams.x);
     PSIn o;
     float time = animParams.x;
     float3 wp = inp.pos;

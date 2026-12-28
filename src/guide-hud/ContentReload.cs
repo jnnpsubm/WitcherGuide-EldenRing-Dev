@@ -71,8 +71,8 @@ partial class Hud {
      await ApplyHotReloadedContent(prep.library,prep.visits,prep.navChanged);
      ApplyReleaseVersionBadge(versionBadgeText,versionBadge,Root);
      if(prep.probeBinChanged){
-      try{if(probe is {HasExited:false})probe.Kill(entireProcessTree:true);}catch{}
-      probe?.Dispose();probe=null;running=false;reconnectAfter=DateTime.UtcNow;
+      try{telemetryCts?.Cancel();}catch{}
+      telemetryCts?.Dispose();telemetryCts=null;running=false;reconnectAfter=DateTime.UtcNow;
      }
      sw.Stop();
      Log("content_release_hot_reloaded",new{at=DateTimeOffset.UtcNow,elapsedMs=sw.ElapsedMilliseconds,changedFiles=prep.changedCount,navChanged=prep.navChanged,probeRestarted=prep.probeBinChanged});
@@ -81,8 +81,8 @@ partial class Hud {
     }
     sw.Stop();
     Log("content_release_reload",new{at=DateTimeOffset.UtcNow,elapsedMs=sw.ElapsedMilliseconds,changedFiles=prep.changedCount,reason="hud_binary_changed"});
-    try{if(probe is {HasExited:false})probe.Kill(entireProcessTree:true);}catch{}
-    probe?.Dispose();probe=null;
+    try{telemetryCts?.Cancel();}catch{}
+    telemetryCts?.Dispose();telemetryCts=null;
     try{if(worldMarkers!=null){await worldMarkers.StopAsync();worldMarkers.Dispose();worldMarkers=null;}}catch{}
     Process.Start(new ProcessStartInfo(Environment.ProcessPath!){UseShellExecute=false,CreateNoWindow=true,Arguments="--wait-for-hud "+Environment.ProcessId});
     contentReloadTimer.Stop();Close();

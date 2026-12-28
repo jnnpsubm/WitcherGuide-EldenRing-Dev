@@ -26,6 +26,67 @@ static class NpcSummonSigns {
  internal const int PillarCount=1;
  internal const float PillarStepMeters=0.55f;
 
+ static readonly Dictionary<string,string> NpcNamesEn=new(StringComparer.Ordinal){
+  ["D 的孪生弟弟"]="D's Twin Brother",
+  ["“叛律者”贝纳尔（下层门）"]="Recusant Bernahl (Lower Gate)",
+  ["“叛律者”贝纳尔（中层门）"]="Recusant Bernahl (Mid Gate)",
+  ["“红狮子”弗蕾亚"]="Redmane Freyja",
+  ["“落叶”丹恩"]="Dryleaf Dane",
+  ["“龙战士”埃贡"]="Igon",
+  ["休里耶"]="Thiollier",
+  ["城主艾德格"]="Castellan Edgar",
+  ["夏玻利利"]="Shabriri",
+  ["大角忒拉格斯"]="Great Horned Tragoth",
+  ["战士壶亚历山大（北门）"]="Iron Fist Alexander (North Gate)",
+  ["战士壶亚历山大（南门）"]="Iron Fist Alexander (South Gate)",
+  ["战士涅斐丽·露"]="Nepheli Loux, Warrior",
+  ["梅琳娜"]="Melina",
+  ["波莉安娜"]="Polyanna",
+  ["流氓"]="Blackguard",
+  ["涅斐丽·露"]="Nepheli Loux",
+  ["狩猎死诞者 D"]="D, Hunter of the Dead",
+  ["米莉森"]="Millicent",
+  ["老兵安帕赫"]="Pureblood Knight Ansbach",
+  ["角人"]="Hornsent",
+  ["金针骑士蕾妲"]="Needle Knight Leda",
+  ["食粪者"]="Dung Eater",
+  ["魔法师瑟濂"]="Sorceress Sellen",
+  ["魔法师罗杰尔"]="Sorcerer Rogier",
+ };
+
+ static readonly Dictionary<string,string> NotesEn=new(StringComparer.Ordinal){
+  ["上山坡道岩石旁金符"]="Gold sign by rocks on the uphill path",
+  ["升降机前广场金符"]="Gold sign in plaza before the lift",
+  ["召唤之池树根拱门旁金符"]="Gold sign by root arch near Summoning Pool",
+  ["山坡石阶中段金符·不在神皮身边"]="Mid-hill stone steps (not next to Godskin)",
+  ["幽影城正门雾门前金符"]="Gold sign outside Shadow Keep Main Gate fog",
+  ["恩希斯赏月地雾门前金符"]="Gold sign outside Ensis Moongazing Grounds fog",
+  ["楼梯中层雾门口金符"]="Gold sign at mid-stair fog gate",
+  ["石棺大洞深处战前金符（推进支线后可见）"]="Gold sign deep in Stone Coffin Fissure (after quest)",
+  ["神之门雾门前金符"]="Gold sign outside Gate of Divinity fog",
+  ["穿过北侧铁链雾门后内侧金符"]="Gold sign inside north chain fog gate",
+  ["穿过南侧铁链雾门后内侧金符"]="Gold sign inside south chain fog gate",
+  ["红花平原入口左侧地面金符（拿过埃贡的勾指后可见）"]="Gold sign left of arena entrance (after Igon's Furled Finger)",
+  ["舞台前方赐福旁雾门前金符"]="Gold sign by grace outside stage fog gate",
+  ["花蕾教堂雾门旁金符"]="Gold sign beside Church of the Bud fog gate",
+  ["隐藏雾门前金符"]="Gold sign outside hidden fog gate",
+  ["雾门前平台金符（放他出牢后可见）"]="Gold sign on landing before fog (after freeing him)",
+  ["雾门前走廊金符"]="Gold sign in corridor before fog gate",
+  ["雾门前金符"]="Gold sign outside fog gate",
+  ["雾门前金符（支线推进后可见）"]="Gold sign outside fog gate (after quest)",
+  ["雾门右侧下坡处金符"]="Gold sign downslope right of fog gate",
+  ["雾门右侧台阶金符"]="Gold sign on steps right of fog gate",
+  ["雾门右侧金符"]="Gold sign right of fog gate",
+  ["雾门右侧金符（完成风暴王支线后可见）"]="Gold sign right of fog gate (after Stormhawk quest)",
+  ["雾门左侧金符（受癫火后可见）"]="Gold sign left of fog gate (after Frenzied Flame)",
+  ["雾门旁金符"]="Gold sign beside fog gate",
+  ["雾门阶梯下金符（交出铠甲后可见）"]="Gold sign below fog stairs (after giving armor)",
+  ["龙教堂耳堂下层雾门口金符"]="Gold sign at lower Dragon Temple Transept fog",
+ };
+
+ static string LocNpc(string npc)=>UiI18n.IsEnglish&&NpcNamesEn.TryGetValue(npc,out var en)?en:npc;
+ static string LocNote(string note)=>UiI18n.IsEnglish&&NotesEn.TryGetValue(note,out var en)?en:note;
+
  public static NpcSummonSign[] Load(){
   try{
    var path=Path.Combine(Hud.Root,"data/guides/npc-summon-signs.json");
@@ -96,7 +157,7 @@ static class NpcSummonSigns {
   return active.Where(s=>FlagFromSample(sample,s.summonedFlag)!=true).Select(s=>new GuideMapPoint(
    primaryStepId!,
    s.summonedFlag??"0",
-   $"★ 可召唤协战：{s.npc}（{s.note}）",
+   UiI18n.T($"★ 可召唤协战：{s.npc}（{s.note}）",$"★ Summon: {LocNpc(s.npc)} ({LocNote(s.note)})"),
    s.u,
    s.v,
    s.page,
@@ -125,18 +186,21 @@ static class NpcSummonSigns {
   var pending=new List<string>();
   var summoned=new List<string>();
   foreach(var s in active){
+   var npcName=LocNpc(s.npc);
    if(FlagFromSample(sample,s.summonedFlag)==true){
-    if(!summoned.Contains(s.npc))summoned.Add(s.npc);
+    if(!summoned.Contains(npcName))summoned.Add(npcName);
    }else{
     var d=DistanceMeters(s,sample);
-    var distTag=d is float meters&&meters<600f?$" · 距金符 {meters:0}m":"";
-    pending.Add($"{s.npc}（{s.note}{distTag}）");
+    var distTag=d is float meters&&meters<600f?UiI18n.T($" · 距金符 {meters:0}m",$" · {meters:0}m away"):"";
+    pending.Add(UiI18n.T($"{npcName}（{s.note}{distTag}）",$"{npcName} ({LocNote(s.note)}{distTag})"));
    }
   }
   if(pending.Count==0&&summoned.Count>0)
-   return ("✓ 已召唤协战NPC："+string.Join("、",summoned),true);
-  var prefix="★ 战前可召唤NPC："+string.Join("；",pending)+" —— 金符处已标变色赐福光效 · 地图已标金星";
-  if(summoned.Count>0)prefix+="（已召唤："+string.Join("、",summoned)+"）";
+   return (UiI18n.T("✓ 已召唤协战NPC："+string.Join("、",summoned),"✓ Summoned NPC: "+string.Join(", ",summoned)),true);
+  var prefix=UiI18n.T(
+   "★ 战前可召唤NPC："+string.Join("；",pending)+" —— 金符处已标变色赐福光效 · 地图已标金星",
+   "★ Summonable NPC: "+string.Join("; ",pending)+" — marked in 3D & gold star on map");
+  if(summoned.Count>0)prefix+=UiI18n.T("（已召唤："+string.Join("、",summoned)+"）"," (Summoned: "+string.Join(", ",summoned)+")");
   return (prefix,false);
  }
 
@@ -171,5 +235,12 @@ static class NpcSummonSigns {
    throw new Exception("Sellen Red Wolf summon sign rendered while 1034509259 is unknown");
   if(Indicators(new[]{rwTarget},new[]{sellen},new Dictionary<string,bool?>{{"1034509259",true},{"14000850",false},{"14002160",false}}).Length!=PillarCount)
    throw new Exception("Sellen Red Wolf summon sign missing when 1034509259 is true");
+  // Ticket ext-20261213-214859-18229926: d-brother-gargoyles requires EMEVD 90005780 flag 12029019
+  var dBro=new NpcSummonSign("d-brother-gargoyles",new[]{"nokron.next.12020800"},"D 的孪生弟弟","雾门阶梯下金符（交出铠甲后可见）","m12_02_00_00",new[]{1314.536f,-618.724f,1870.739f},5156.242,6324.349,1,"12029019","12020800","12022160");
+  var gargTarget=new WorldTarget("nokron.next.12020800","m12_02_00_00",new[]{1314.536f,-618.724f,1870.739f},"boss");
+  if(Indicators(new[]{gargTarget},new[]{dBro},new Dictionary<string,bool?>{{"12029019",false},{"12020800",false},{"12022160",false}}).Length!=0)
+   throw new Exception("D's twin brother summon sign rendered while 12029019 is false");
+  if(Indicators(new[]{gargTarget},new[]{dBro},new Dictionary<string,bool?>{{"12029019",true},{"12020800",false},{"12022160",false}}).Length!=PillarCount)
+   throw new Exception("D's twin brother summon sign missing when 12029019 is true");
  }
 }

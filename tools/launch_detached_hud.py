@@ -203,12 +203,16 @@ def build_clean_env(
     game_dir: Path | None = None,
 ) -> dict[str, str]:
     overrides: dict[str, str] = {
-        "DOTNET_ROOT_X64": str(strip_verbatim_prefix(dotnet_dir)),
-        "DOTNET_ROOT": str(strip_verbatim_prefix(dotnet_dir)),
-        "DOTNET_MULTILEVEL_LOOKUP": "0",
         "WITCHERGUIDE_CONFIG": str(strip_verbatim_prefix(config_path)),
         "WITCHERGUIDE_AUTO_BAKE_NAV": "1",
     }
+    clean_dotnet = strip_verbatim_prefix(dotnet_dir)
+    if (clean_dotnet / "dotnet.exe").is_file():
+        # Only override DOTNET_ROOT when a private portable runtime is actually bundled;
+        # otherwise let GuideTestHud.exe resolve the player's system .NET 10 Desktop Runtime.
+        overrides["DOTNET_ROOT_X64"] = str(clean_dotnet)
+        overrides["DOTNET_ROOT"] = str(clean_dotnet)
+        overrides["DOTNET_MULTILEVEL_LOOKUP"] = "0"
     if game_dir is not None:
         raw_gd = str(game_dir).strip()
         if raw_gd:

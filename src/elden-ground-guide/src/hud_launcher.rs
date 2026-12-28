@@ -545,17 +545,23 @@ where
     block
 }
 
-pub(crate) fn hud_env_overrides(
+pub(crate) fn hud_env_overrides_with_dotnet(
     layout: &PortableLayout,
     game_dir: Option<&Path>,
+    has_bundled_dotnet: bool,
 ) -> Vec<(&'static str, OsString)> {
     let mut vars = vec![
-        ("DOTNET_ROOT_X64", layout.dotnet_dir.as_os_str().to_os_string()),
-        ("DOTNET_ROOT", layout.dotnet_dir.as_os_str().to_os_string()),
-        ("DOTNET_MULTILEVEL_LOOKUP", OsString::from("0")),
         ("WITCHERGUIDE_CONFIG", layout.config_path.as_os_str().to_os_string()),
         ("WITCHERGUIDE_AUTO_BAKE_NAV", OsString::from("1")),
     ];
+    if has_bundled_dotnet {
+        // Only pin DOTNET_ROOT when a private portable runtime is actually bundled.
+        // Minimal Nexus/ME3 packages omit app\dotnet so GuideTestHud.exe uses the
+        // player's system-installed .NET 10 Desktop Runtime instead.
+        vars.push(("DOTNET_ROOT_X64", layout.dotnet_dir.as_os_str().to_os_string()));
+        vars.push(("DOTNET_ROOT", layout.dotnet_dir.as_os_str().to_os_string()));
+        vars.push(("DOTNET_MULTILEVEL_LOOKUP", OsString::from("0")));
+    }
     if let Some(gd) = game_dir {
         let clean_gd = strip_verbatim_prefix(gd);
         if !clean_gd.to_string_lossy().trim().is_empty() {
@@ -563,6 +569,14 @@ pub(crate) fn hud_env_overrides(
         }
     }
     vars
+}
+
+pub(crate) fn hud_env_overrides(
+    layout: &PortableLayout,
+    game_dir: Option<&Path>,
+) -> Vec<(&'static str, OsString)> {
+    let has_bundled = layout.dotnet_dir.join("dotnet.exe").is_file();
+    hud_env_overrides_with_dotnet(layout, game_dir, has_bundled)
 }
 
 fn redact_literal_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
@@ -1179,7 +1193,7 @@ mod tests {
             ("dotnet_root", r"C:\old\dotnet"),
             ("ZZ_KEEP", "ok"),
         ];
-        let overrides = hud_env_overrides(&layout, Some(&game_dir));
+        let overrides = hud_env_overrides_with_dotnet(&layout, Some(&game_dir), true);
         let block = build_unicode_environment_block(base_env, &overrides);
         let entries = decode_env_block(&block);
 
@@ -1193,6 +1207,18 @@ mod tests {
         ));
         assert!(entries.contains(&"ZZ_KEEP=ok".to_string()));
         assert!(!entries.iter().any(|e| e.contains(r"C:\old\dotnet")));
+
+        // When no bundled app\dotnet\dotnet.exe exists, DOTNET_ROOT must be left untouched
+        let sys_overrides = hud_env_overrides_with_dotnet(&layout, Some(&game_dir), false);
+        assert!(!sys_overrides.iter().any(|(k, _)| k.starts_with("DOTNET_")));
+        let sys_block = build_unicode_environment_block(
+            vec![("DOTNET_ROOT", r"C:\Program Files\dotnet")],
+            &sys_overrides,
+        );
+        let sys_entries = decode_env_block(&sys_block);
+        assert!(sys_entries.contains(&r"DOTNET_ROOT=C:\Program Files\dotnet".to_string()));
+        assert!(!sys_entries.iter().any(|e| e.starts_with("DOTNET_ROOT_X64=")));
+        assert!(!sys_entries.iter().any(|e| e.starts_with("DOTNET_MULTILEVEL_LOOKUP=")));
 
         // Verify strict case-insensitive sorted order required by CreateProcessW
         let keys: Vec<String> = entries
@@ -1433,7 +1459,7 @@ mod tests {
             ("PROTON_ENABLE_NVAPI", "1"),
             ("ZZ_KEEP", "keep_ok"),
         ];
-        let overrides = hud_env_overrides(&layout, Some(&game_dir));
+        let overrides = hud_env_overrides_with_dotnet(&layout, Some(&game_dir), true);
         let block = build_unicode_environment_block(base_env, &overrides);
         let entries = decode_env_block(&block);
         let upper_keys: Vec<String> = entries

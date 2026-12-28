@@ -679,7 +679,7 @@ def build_graph(Graph, files, transforms, normalize, closest_tri):
     if os.environ.get('GRAPH_BUILDER') != 'reference':
         try:
             return build(Graph, files, transforms, normalize, closest_tri)
-        except (Superseded, DeadlineExceeded):
+        except (Superseded, DeadlineExceeded, MemoryError):
             raise
         except Exception as error:  # includes _Fallback
             LAST_TIMINGS.clear()

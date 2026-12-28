@@ -48,6 +48,7 @@ static class DetectorIntegrity {
   ArrivalRegions.Validate(library,root,c.RootElement);
   ShopStock.Validate(library,root,c.RootElement);
   GoodsHeld.Validate(library);
+  BellBearingsHeld.Validate(library);
   SpiritSprings.Validate(root,c.RootElement);
   MovingPassageState.Validate(library,root);
   LiveTrackedTargetTracker.Validate(library,root);
@@ -69,6 +70,32 @@ static class DetectorIntegrity {
     if(!id.StartsWith("geo|")){if(!flags.Contains(id))throw new Exception("检测引用未登记："+s.id+" / "+id);continue;}
     var key=id[4..];if(!geo.TryGetValue(key,out var g)||!nodes.TryGetValue(key,out var node))throw new Exception("实时采集表缺失："+s.id+" / "+key);
     if(g.GetProperty("map").GetString()!=node.GetProperty("map").GetString()||g.GetProperty("instance").GetInt32()!=node.GetProperty("instance").GetInt32()||g.GetProperty("model").GetString()+"_"+g.GetProperty("instance").GetInt32().ToString("D4")!=node.GetProperty("part").GetString())throw new Exception("实时采集身份不匹配："+key);
+   }
+  }
+  ValidateSameModuleFlagOrderDeadlocks(library);
+ }
+ public static void Tests(){
+  GuideStep MakeStep(string id,string mode,string target)=>new(id,id,new GoalPlan(instruction:"",mode:mode,target:target,evidence:"",limitation:""),"ready",true,true,true,Array.Empty<string>(),Array.Empty<string>());
+  var bad=new GuideLibrary(1,"g",new(),new(){new GuideModule("m","m",Array.Empty<string>(),true,"",new(){MakeStep("s1","flag_true","1034509417"),MakeStep("s2","any_flags_true","1034509306,1034509417,1034509416")})});
+  var threw=false;try{ValidateSameModuleFlagOrderDeadlocks(bad);}catch(Exception ex){threw=ex.Message.Contains("前置死锁");}
+  if(!threw)throw new Exception("DetectorIntegrity failed to reject earlier sole aggregate flag deadlock");
+  var ok=new GuideLibrary(1,"g",new(),new(){new GuideModule("m","m",Array.Empty<string>(),true,"",new(){MakeStep("s1","any_flags_true","1034509205,1034509415,1034509417,1034509416"),MakeStep("s2","any_flags_true","1034509306,1034509417,1034509416"),MakeStep("s3","flag_true","1034509416")})});
+  ValidateSameModuleFlagOrderDeadlocks(ok);
+ }
+ internal static void ValidateSameModuleFlagOrderDeadlocks(GuideLibrary library){
+  foreach(var m in library.modules){
+   var readySteps=m.steps.Where(s=>s.status=="ready"&&s.plan!=null).ToArray();
+   for(var i=0;i<readySteps.Length;i++){
+    var earlier=readySteps[i];
+    if(earlier.plan!.mode!="flag_true"||string.IsNullOrWhiteSpace(earlier.plan.target))continue;
+    var soleFlag=earlier.plan.target.Trim();
+    for(var j=i+1;j<readySteps.Length;j++){
+     var later=readySteps[j];
+     if(later.plan!.mode!="any_flags_true"||string.IsNullOrWhiteSpace(later.plan.target))continue;
+     var laterFlags=later.plan.target.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+     if(laterFlags.Length>1&&laterFlags.Contains(soleFlag,StringComparer.Ordinal))
+      throw new Exception($"模块内步骤检测旗标存在前置死锁（前步独占聚合旗标被后步共享）：{m.id} / {earlier.id} ({soleFlag}) -> {later.id}");
+    }
    }
   }
  }

@@ -10,7 +10,15 @@ sealed partial class Hud {
  void ClearAfterManualChange(){fixedActive="";fixedUiKey="";fixedWatch="";currentCheck.IsChecked=false;worldMarkers?.ClearTargets();guideMap?.ClearTargets();RefreshGuidePickers();}
  void SkipDisplayedGoal(){
   var id=fixedActive;var slot=displayedGoalSlot;currentCheck.IsChecked=false;
-  if(showFixedOverview||id.Length==0||slot is not int selected||!fixedGuide.SkipManually(id,selected))return;
+  if(showFixedOverview||id.Length==0||slot is not int selected)return;
+  var deps=fixedGuide.CascadeDependents(id);
+  if(deps.Length>0){
+   var names=string.Join("\n• ",deps.Take(6).Select(UiI18n.StepTitle));
+   var more=deps.Length>6?UiI18n.T($"\n• …等共 {deps.Length} 项",$"\n• ... ({deps.Length} total)"):"";
+   var msg=UiI18n.T($"跳过此目标将一并暂隐以下依赖步骤：\n• {names}{more}\n\n确定要跳过吗？",$"Skipping this goal will also hide dependent steps:\n• {names}{more}\n\nSkip anyway?");
+   if(MessageBox.Show(this,msg,UiI18n.T("确认跳过目标","Confirm Skip"),MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes)return;
+  }
+  if(!fixedGuide.SkipManually(id,selected))return;
   ClearAfterManualChange();state.Text=UiI18n.T("已手动跳过，正在接续下一目标","Skipped; advancing to next goal");Log("fixed_guide_manual_skip",new{step=id,slot=selected,source="user_skip_not_detected"});
  }
  void ShowManualSkipped(){

@@ -102,74 +102,82 @@ class LaunchDetachedHudTests(unittest.TestCase):
                         subprocess.run(["cmd", "/c", "rmdir", str(junction_hud)], capture_output=True)
 
     def test_build_clean_env_strips_steam_vars_case_insensitively_and_sets_portable_vars(self):
-        base_env = {
-            "Path": r"C:\Windows\System32",
-            "SystemRoot": r"C:\Windows",
-            "dotnet_root": r"C:\Old\Dotnet",
-            "SteamAppId": "1245620",
-            "steamgameid": "1245620",
-            "STEAMOVERLAYGAMEID": "1245620",
-            "SteamClientLaunch": "1",
-            "steamTenfoot": "0",
-            "SteamEnv": "1",
-            "SteamVirtualGamepadInfo": r"C:\Program Files\Steam\gamepad.vdf",
-            "ENABLE_VK_LAYER_VALVE_FOSSILIZE": "1",
-            "enable_vk_layer_valve_steam_overlay_1": "1",
-            "PRESSURE_VESSEL_RUNTIME": "/tmp/pv",
-            "proton_log": "1",
-            "PROTON_ENABLE_NVAPI": "1",
-            "ZZ_KEEP": "keep_me",
-        }
-        dotnet_dir = Path(r"\\?\D:\游戏\WitcherGuide\app\dotnet")
-        config_path = Path(r"\\?\D:\游戏\WitcherGuide\user-config.json")
-        game_dir = Path(r"\\?\E:\SteamLibrary\steamapps\common\ELDEN RING\Game")
+        with tempfile.TemporaryDirectory(prefix="wg-ldh-env-") as td:
+            dotnet_real = Path(td) / "app" / "dotnet"
+            dotnet_real.mkdir(parents=True)
+            (dotnet_real / "dotnet.exe").write_bytes(b"MZ")
+            base_env = {
+                "Path": r"C:\Windows\System32",
+                "SystemRoot": r"C:\Windows",
+                "dotnet_root": r"C:\Old\Dotnet",
+                "SteamAppId": "1245620",
+                "steamgameid": "1245620",
+                "STEAMOVERLAYGAMEID": "1245620",
+                "SteamClientLaunch": "1",
+                "steamTenfoot": "0",
+                "SteamEnv": "1",
+                "SteamVirtualGamepadInfo": r"C:\Program Files\Steam\gamepad.vdf",
+                "ENABLE_VK_LAYER_VALVE_FOSSILIZE": "1",
+                "enable_vk_layer_valve_steam_overlay_1": "1",
+                "PRESSURE_VESSEL_RUNTIME": "/tmp/pv",
+                "proton_log": "1",
+                "PROTON_ENABLE_NVAPI": "1",
+                "ZZ_KEEP": "keep_me",
+            }
+            dotnet_dir = Path(f"\\\\?\\{dotnet_real}")
+            config_path = Path(r"\\?\D:\游戏\WitcherGuide\user-config.json")
+            game_dir = Path(r"\\?\E:\SteamLibrary\steamapps\common\ELDEN RING\Game")
 
-        cleaned = ldh.build_clean_env(
-            base_env,
-            dotnet_dir=dotnet_dir,
-            config_path=config_path,
-            game_dir=game_dir,
-        )
-        upper_keys = {k.upper() for k in cleaned}
+            cleaned = ldh.build_clean_env(
+                base_env,
+                dotnet_dir=dotnet_dir,
+                config_path=config_path,
+                game_dir=game_dir,
+            )
+            upper_keys = {k.upper() for k in cleaned}
 
-        for stripped in (
-            "STEAMAPPID",
-            "STEAMGAMEID",
-            "STEAMOVERLAYGAMEID",
-            "STEAMCLIENTLAUNCH",
-            "STEAMTENFOOT",
-            "STEAMENV",
-            "STEAMVIRTUALGAMEPADINFO",
-            "ENABLE_VK_LAYER_VALVE_FOSSILIZE",
-            "ENABLE_VK_LAYER_VALVE_STEAM_OVERLAY_1",
-            "PRESSURE_VESSEL_RUNTIME",
-            "PROTON_LOG",
-            "PROTON_ENABLE_NVAPI",
-        ):
-            self.assertNotIn(stripped, upper_keys, f"{stripped} should have been stripped")
+            for stripped in (
+                "STEAMAPPID",
+                "STEAMGAMEID",
+                "STEAMOVERLAYGAMEID",
+                "STEAMCLIENTLAUNCH",
+                "STEAMTENFOOT",
+                "STEAMENV",
+                "STEAMVIRTUALGAMEPADINFO",
+                "ENABLE_VK_LAYER_VALVE_FOSSILIZE",
+                "ENABLE_VK_LAYER_VALVE_STEAM_OVERLAY_1",
+                "PRESSURE_VESSEL_RUNTIME",
+                "PROTON_LOG",
+                "PROTON_ENABLE_NVAPI",
+            ):
+                self.assertNotIn(stripped, upper_keys, f"{stripped} should have been stripped")
 
-        self.assertEqual(cleaned["DOTNET_ROOT_X64"], r"D:\游戏\WitcherGuide\app\dotnet")
-        self.assertEqual(cleaned["DOTNET_ROOT"], r"D:\游戏\WitcherGuide\app\dotnet")
-        self.assertEqual(cleaned["DOTNET_MULTILEVEL_LOOKUP"], "0")
-        self.assertEqual(cleaned["WITCHERGUIDE_CONFIG"], r"D:\游戏\WitcherGuide\user-config.json")
-        self.assertEqual(cleaned["WITCHERGUIDE_AUTO_BAKE_NAV"], "1")
-        self.assertEqual(
-            cleaned["ELDEN_RING_GAME_DIR"],
-            r"E:\SteamLibrary\steamapps\common\ELDEN RING\Game",
-        )
-        self.assertEqual(cleaned["ZZ_KEEP"], "keep_me")
-        self.assertIn("Path", cleaned)
-        self.assertNotIn("dotnet_root", cleaned, "Mixed-case dotnet_root duplicate must be removed")
+            self.assertEqual(cleaned["DOTNET_ROOT_X64"], str(dotnet_real))
+            self.assertEqual(cleaned["DOTNET_ROOT"], str(dotnet_real))
+            self.assertEqual(cleaned["DOTNET_MULTILEVEL_LOOKUP"], "0")
+            self.assertEqual(cleaned["WITCHERGUIDE_CONFIG"], r"D:\游戏\WitcherGuide\user-config.json")
+            self.assertEqual(cleaned["WITCHERGUIDE_AUTO_BAKE_NAV"], "1")
+            self.assertEqual(
+                cleaned["ELDEN_RING_GAME_DIR"],
+                r"E:\SteamLibrary\steamapps\common\ELDEN RING\Game",
+            )
+            self.assertEqual(cleaned["ZZ_KEEP"], "keep_me")
+            self.assertIn("Path", cleaned)
+            self.assertNotIn("dotnet_root", cleaned, "Mixed-case dotnet_root duplicate must be removed")
 
-        # Without game_dir, ELDEN_RING_GAME_DIR is not added
-        cleaned_no_gd = ldh.build_clean_env(
-            {"Path": r"C:\Windows\System32", "SteamAppId": "1245620"},
-            dotnet_dir=dotnet_dir,
-            config_path=config_path,
-            game_dir=None,
-        )
-        self.assertNotIn("ELDEN_RING_GAME_DIR", cleaned_no_gd)
-        self.assertNotIn("SteamAppId", cleaned_no_gd)
+            # Without bundled app\dotnet\dotnet.exe, do NOT override system DOTNET_ROOT
+            missing_dotnet = Path(td) / "no-dotnet"
+            cleaned_sys = ldh.build_clean_env(
+                {"Path": r"C:\Windows\System32", "SteamAppId": "1245620", "DOTNET_ROOT": r"C:\SysDotnet"},
+                dotnet_dir=missing_dotnet,
+                config_path=config_path,
+                game_dir=None,
+            )
+            self.assertEqual(cleaned_sys["DOTNET_ROOT"], r"C:\SysDotnet")
+            self.assertNotIn("DOTNET_ROOT_X64", cleaned_sys)
+            self.assertNotIn("DOTNET_MULTILEVEL_LOOKUP", cleaned_sys)
+            self.assertNotIn("ELDEN_RING_GAME_DIR", cleaned_sys)
+            self.assertNotIn("SteamAppId", cleaned_sys)
 
     def test_win32_process_and_named_pipe_dedup_guards(self):
         if os.name != "nt":

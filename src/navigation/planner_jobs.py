@@ -40,13 +40,43 @@ def serve(plan,input_stream=None,output_stream=None,budget=150,heartbeat_seconds
   with writing:dst.write(json.dumps(row,separators=(',',':'))+'\n');dst.flush()
  def enqueue_prefetch(item):
   dk=_prefetch_dedup_key(item)
-  if dk is not None:
+  merged=dict(item) if isinstance(item,dict) else item
+  dropped_explicit=[]
+  if dk is not None and isinstance(merged,dict):
+   incoming_internal=bool(merged.get('_internalPrefetch'))
+   incoming_has_flags='openEntranceFlags' in item
    for i in range(len(prefetch_q)-1,-1,-1):
-    if _prefetch_dedup_key(prefetch_q[i])==dk:
+    prev=prefetch_q[i]
+    if _prefetch_dedup_key(prev)==dk:
+     if isinstance(prev,dict):
+      prev_internal=bool(prev.get('_internalPrefetch'))
+      if not prev_internal and incoming_internal:
+       # Preserve caller-awaited explicit HUD prefetch ID while merging richer internal intent
+       merged=dict(prev,warmClassic=bool(prev.get('warmClassic') or item.get('warmClassic')))
+       if item.get('openEntranceFlags'):
+        merged['openEntranceFlags']=list(item['openEntranceFlags'])
+      else:
+       if prev.get('warmClassic') and not merged.get('warmClassic'):
+        merged['warmClassic']=True
+       if not incoming_has_flags and 'openEntranceFlags' in prev:
+        merged['openEntranceFlags']=list(prev['openEntranceFlags']) if prev['openEntranceFlags'] is not None else None
+       if not prev_internal and not incoming_internal and prev.get('id')!=merged.get('id'):
+        dropped_explicit.append(prev.get('id'))
      del prefetch_q[i]
   while len(prefetch_q)>=8:
-   prefetch_q.popleft()
-  prefetch_q.append(item)
+   # Evict oldest internal auto-prefetch before touching any explicit caller-awaited prefetch
+   ev_idx=next((i for i,x in enumerate(prefetch_q) if isinstance(x,dict) and x.get('_internalPrefetch')),None)
+   if ev_idx is not None:
+    del prefetch_q[ev_idx]
+   else:
+    evicted=prefetch_q.popleft()
+    if isinstance(evicted,dict) and not evicted.get('_internalPrefetch'):
+     dropped_explicit.append(evicted.get('id'))
+  prefetch_q.append(merged)
+  return dropped_explicit
+ def emit_dropped(dropped_ids):
+  for did in dropped_ids:
+   emit(dict(id=did,state='prefetch_preempted',preempted=True,points=[],error='Superseded by queued prefetch',workerRetained=True))
  def read():
   try:
    for line in src:
@@ -66,8 +96,9 @@ def serve(plan,input_stream=None,output_stream=None,budget=150,heartbeat_seconds
        cancelled.add(ident)
     elif isinstance(item,dict) and item.get('op')=='prefetch':
      with cond:
-      enqueue_prefetch(item)
+      dropped=enqueue_prefetch(item)
       cond.notify()
+     if dropped:emit_dropped(dropped)
     else:
      with cond:
       live_q.append(item)
@@ -131,5 +162,7 @@ def serve(plan,input_stream=None,output_stream=None,budget=150,heartbeat_seconds
      if not live_q:
       pf_item={'id':f'__auto_prefetch__:{pf_map}','op':'prefetch','map':pf_map,'_internalPrefetch':True}
       if pf_cur:pf_item['currentMap']=pf_cur
-      enqueue_prefetch(pf_item)
+      dropped=enqueue_prefetch(pf_item)
       cond.notify()
+     else:dropped=[]
+    if dropped:emit_dropped(dropped)

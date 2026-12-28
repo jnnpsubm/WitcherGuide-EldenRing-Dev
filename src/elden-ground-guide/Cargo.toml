@@ -9,9 +9,14 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["ngp-randomizer"]
+ngp-randomizer = ["dep:er-ngp-randomizer"]
+
 [dependencies]
 eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "3c8c1d7633a99309fb004c9f894ea10b7967d0e0" }
 fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "3c8c1d7633a99309fb004c9f894ea10b7967d0e0" }
+er-ngp-randomizer = { path = "../er-ngp-randomizer", optional = true }
 glam = "0.33"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,7 +24,9 @@ sha2 = "0.10"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Pipes",
@@ -27,6 +34,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Variant",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",

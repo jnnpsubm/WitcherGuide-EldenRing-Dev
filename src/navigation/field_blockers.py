@@ -6,7 +6,8 @@ the generators drew a walk/drop across it, while the recorder shows the player's
 The registry data/guides/field-blockers.json is mined by claude/tools/navsurf/mine_field_blocks.py from passive
 recordings: an AIRBORNE stop (horizontal speed collapses while the player is still rising, i.e. not a landing) where
 the staged collision shows no wall is an unseen blocker. It is emitted here as a static barrier (door-links
-staticBarrier semantics, door_gates.crosses_door) spanning the collision opening it was recorded in. No per-goal data.
+staticBarrier semantics, door_gates.crosses_door) spanning the collision opening it was recorded in.
+Goal-scoped blockers (non-empty "goalIds") are emitted ONLY when req carries a matching goalId.
 """
 import json,pathlib
 _cache={}
@@ -17,7 +18,11 @@ def barriers(ROOT,req=None):
  if k not in _cache:
   d=json.loads(p.read_text(encoding='utf-8-sig'));out=[]
   for b in d.get('blockers',[]):
-   out.append(dict(id='fieldblock:%s:%s'%(b['map'],b['id']),map=b['map'],position=b['position'],yaw=b['yaw'],halfWidth=b['halfWidth'],
-     halfDepth=b['halfDepth'],height=b['height'],openFlag='0',staticBarrier=True,state='closed',rule='NAV-FIELD-BLOCK-1',source=b.get('evidence')))
+   if b.get('status','released')=='disabled':continue
+   gids=frozenset(b.get('goalIds') or ())
+   item=dict(id='fieldblock:%s:%s'%(b['map'],b['id']),map=b['map'],position=b['position'],yaw=b['yaw'],halfWidth=b['halfWidth'],
+     halfDepth=b['halfDepth'],height=b['height'],openFlag='0',staticBarrier=True,state='closed',rule='NAV-FIELD-BLOCK-1',source=b.get('evidence'))
+   out.append((gids,item))
   _cache.clear();_cache[k]=out
- return list(_cache[k])
+ gid=req.get('goalId') if isinstance(req,dict) else None
+ return [item for gids,item in _cache[k] if not gids or (gid and gid in gids)]

@@ -174,7 +174,7 @@ def runtime_env(app):
                 DOTNET_NOLOGO="1",DOTNET_CLI_TELEMETRY_OPTOUT="1")
 
 
-def additional_files(workspace,lab,lite_mode=False,*,seed):
+def additional_files(workspace,lab,lite_mode=False,*,field_passages):
     yield from desktop_runtime_files(lab)
     # Only documented navigation data consumed by the portable Python runtime.
     registry=lab/"data/guides/phase-navmesh.json"
@@ -199,53 +199,38 @@ def additional_files(workspace,lab,lite_mode=False,*,seed):
         f=lab/"data"/(name+".json")
         if f.exists():
             yield f,Path("app/data")/f.name
-    er=seed/"app/ernav"
-    er_data=er/"data"
+    # Never borrow unverified tools, geometry or metadata from a previous dist.
+    # These are precisely the stores covered by the worker's route identity.
     game_er_data=workspace/"games/elden-ring/ernav/data"
     package=Path("app/ernav")
     for rel in ("tools/audit_baked_dungeons.py","tools/dungeon_connections.py","tools/ernav/__init__.py",
                 "tools/ernav/blocks.py","tools/ernav/blockroute.py","tools/ernav/dungeon_corridor.py",
                 "tools/ernav/local_passages.py","tools/ernav/slim_formats.py"):
         local=workspace/"games/elden-ring/ernav"/rel
-        yield (local if local.is_file() else er/rel),package/rel
-    def pick_er_data(rel_path):
-        cand=game_er_data/rel_path
-        return cand if cand.exists() else er_data/rel_path
-    yield pick_er_data("export/transitions.json"),package/"data/export/transitions.json"
-    transitions_m61=pick_er_data("export/transitions-m61.json")
+        yield local,package/rel
+    yield game_er_data/"export/transitions.json",package/"data/export/transitions.json"
+    transitions_m61=game_er_data/"export/transitions-m61.json"
     if transitions_m61.is_file():
         yield transitions_m61,package/"data/export/transitions-m61.json"
-    cat_root=(game_er_data/"imports/ernav-catalog"
-              if any((game_er_data/"imports/ernav-catalog").glob("v-*/mechanisms.jsonl.gz"))
-              else er_data/"imports/ernav-catalog")
-    latest=max(cat_root.glob("v-*/mechanisms.jsonl.gz"),key=lambda f:f.parent.stat().st_mtime)
-    yield latest,package/"data"/latest.relative_to(game_er_data if cat_root.is_relative_to(game_er_data) else er_data)
-    cave_game=game_er_data/"navblocks-cave"
-    cave_proto=er_data/"navblocks-cave"
-    cave=cave_game if (cave_game/"blocks").is_dir() else cave_proto
-    field_passages=cave_proto/"field-passages" if (cave_proto/"field-passages").is_dir() else cave/"field-passages"
+    cat_root=game_er_data/"imports/ernav-catalog"
+    latest=max((d for d in cat_root.glob("v-*") if d.is_dir()),key=lambda d:d.stat().st_mtime)/"mechanisms.jsonl.gz"
+    yield latest,package/"data"/latest.relative_to(game_er_data)
+    cave=game_er_data/"navblocks-cave"
     for f in field_passages.glob("*.json"):
         yield f,package/"data/navblocks-cave/field-passages"/f.name
-    # Package every complete rebaked cave dungeon from project-owned games/elden-ring/ernav/data/navblocks-cave
-    # (matching ernav_router._cave_block_root_for), falling back to seed only if absent locally.
-    fallback_m60=er_data/"navblocks"
     m60_nb=game_er_data/"navblocks-prod"
     m61_nb=game_er_data/"navblocks-m61"
-    for store in (cave_game,m60_nb,m61_nb):
-        if not store.is_dir():
-            raise FileNotFoundError(f"Missing active ERNav store: {store}")
-    for nb,fb_nb,dst_nb in (
-        (cave,cave_proto,package/"data/navblocks-cave"),
-        (m60_nb,fallback_m60,package/"data/navblocks"),
-        (m61_nb,er_data/"navblocks-m61",package/"data/navblocks-m61"),
+    for nb,dst_nb in (
+        (cave,package/"data/navblocks-cave"),
+        (m60_nb,package/"data/navblocks"),
+        (m61_nb,package/"data/navblocks-m61"),
     ):
-        if not nb.exists():
-            continue
+        if not (nb/"blocks").is_dir():
+            raise FileNotFoundError(f"Missing active ERNav store: {nb}")
         if dst_nb.name=="navblocks-cave":
-            ids_set={f.parent.name for f in (nb/"blocks").glob("m*/meta.json") if re.fullmatch(r"m\d\d_\d\d_\d\d_\d\d",f.parent.name)}
-            if fb_nb.exists():
-                ids_set|={f.parent.name for f in (fb_nb/"blocks").glob("m*/meta.json") if re.fullmatch(r"m\d\d_\d\d_\d\d_\d\d",f.parent.name)}
-            ids=sorted(ids_set)
+            ids=sorted(p.name for p in (nb/"blocks").glob("m*") if p.is_dir() and re.fullmatch(r"m\d\d_\d\d_\d\d_\d\d",p.name))
+            if not ids:
+                raise ValueError("Missing authenticated cave blocks")
         else:
             manifest=nb/"manifest.json"
             ids=json.loads(manifest.read_bytes())["blocks"]
@@ -264,37 +249,19 @@ def additional_files(workspace,lab,lite_mode=False,*,seed):
                 yield lf,dst_nb/"links/foot-default"/s
             if dst_nb.name=="navblocks-m61":
                 for name in ("transitions.json","native-evidence.json","native-source-sha.json"):
-                    f=nb/name if (nb/name).is_file() else fb_nb/name
+                    f=nb/name
                     if f.is_file():
                         yield f,dst_nb/name
         if lite_mode:
             continue
-        torrent_primary=nb/"torrent" if (nb/"torrent").is_dir() else None
-        torrent_fallback=fb_nb/"torrent" if (fb_nb/"torrent").is_dir() else (er_data/"navblocks/torrent" if dst_nb.name=="navblocks" else None)
-        seed_manifest=fb_nb/"manifest.json"
-        prior_ids=json.loads(seed_manifest.read_bytes())["blocks"] if seed_manifest.is_file() else {}
         for bid in ids:
-            primary_complete=all((nb/"blocks"/bid/leaf).is_file() for leaf in ("block.json.gz","cellmap.bin.gz","meta.json"))
-            if dst_nb.name=="navblocks-cave":
-                block_src=nb if primary_complete else fb_nb
-            elif primary_complete:
-                block_src=nb
-            elif ids[bid]==prior_ids.get(bid):
-                block_src=fb_nb
-            else:
-                raise ValueError(f"Missing active tile {dst_nb.name}/{bid}; prior release identity differs")
-
-            blk_leaf = "block.json.gz" if (block_src/"blocks"/bid/"block.json.gz").is_file() else "block.eblk"
-            cm_leaf = "cellmap.bin.gz" if (block_src/"blocks"/bid/"cellmap.bin.gz").is_file() else "cellmap.ecmp"
+            block=nb/"blocks"/bid
+            blk_leaf = "block.json.gz" if (block/"block.json.gz").is_file() else "block.eblk"
+            cm_leaf = "cellmap.bin.gz" if (block/"cellmap.bin.gz").is_file() else "cellmap.ecmp"
             for leaf in (blk_leaf, cm_leaf, "meta.json"):
-                f=block_src/"blocks"/bid/leaf
-                yield f,dst_nb/"blocks"/bid/leaf
-            tf=None
-            if torrent_primary is not None and (torrent_primary/f"{bid}.npz").is_file():
-                tf=torrent_primary/f"{bid}.npz"
-            elif torrent_fallback is not None and (torrent_fallback/f"{bid}.npz").is_file():
-                tf=torrent_fallback/f"{bid}.npz"
-            if tf is not None:
+                yield block/leaf,dst_nb/"blocks"/bid/leaf
+            tf=nb/"torrent"/f"{bid}.npz"
+            if tf.is_file():
                 yield tf,dst_nb/"torrent"/f"{bid}.npz"
 
 
@@ -304,13 +271,129 @@ def prepare_portable_router(router):
     if b"\r\r\n" in raw:
         router.write_bytes(raw.replace(b"\r\r\n", b"\n"))
     replace_once(router,
-                 "and not over():\n  from collision_fallback import live as collision_fallback",
-                 "and not over() and (ROOT/'generated-collision-scenes.json').is_file():\n  from collision_fallback import live as collision_fallback")
+                 " if result.get('state') in ('navmesh_disconnected','endpoint_off_navmesh') and not over():\n"
+                 "  from collision_fallback import live as collision_fallback\n"
+                 "  generated,proof=collision_fallback(req,ROOT)\n"
+                 "  if generated is not None:\n"
+                 "   generated['collisionRecovery']=proof\n"
+                 "   return generated\n"
+                 "  if proof.get('state') not in ('disabled','collision_scene_not_applicable'):\n"
+                 "   result['collisionRecovery']=proof",
+                 " if result.get('state') in ('navmesh_disconnected','endpoint_off_navmesh') and not over():\n"
+                 "  if (ROOT/'generated-collision-scenes.json').is_file():\n"
+                 "   from collision_fallback import live as collision_fallback\n"
+                 "   generated,proof=collision_fallback(req,ROOT)\n"
+                 "   if generated is not None:\n"
+                 "    generated['collisionRecovery']=proof\n"
+                 "    return generated\n"
+                 "   if proof.get('state') not in ('disabled','collision_scene_not_applicable'):\n"
+                 "    result['collisionRecovery']=proof\n"
+                 "  else:\n"
+                 "   result['collisionRecovery']={'state':'native_gap_unavailable'}")
     # The distributed meshes are pre-built. The source-project import worker and
     # scene rebaker depend on developer tools and raw geometry outside the package.
     replace_once(router,
                  " from cache_builder import CacheBuilder\n builder=CacheBuilder()\n if __import__('os').environ.get('AUTO_COLLISION_REFRESH','1')!='0':\n  from automatic_collision_links import CollisionRefresh\n  collision_refresher=CollisionRefresh(ROOT)\n",
                  "")
+    replace_once(router,
+                 "_rows=_lift_json(ROOT.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or []",
+                 "_rows=_lift_json(ROOT.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or _lift_json(ROOT.parent/'guides/lift-links.json') or []")
+
+
+
+
+def prepare_portable_lift_shafts(stage, lab):
+    """Export dev-computed dynamic lift-shaft footprints and bind portable guide paths so
+    portable routes match dev bit-for-bit on dynamic lift barriers (e.g. state/lift/b)
+    without shipping raw work/navigation-collision-cache assets.
+    """
+    from portable_hud import replace_once
+    import importlib.util
+
+    dev_root = lab.parents[1]
+    ls_src = lab / "navigation" / "lift_shafts.py"
+    ll_path = lab / "data/guides/lift-links.json"
+    footprints = {}
+    if ls_src.is_file() and ll_path.is_file():
+        spec = importlib.util.spec_from_file_location("_dev_lift_shafts", ls_src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        links = json.loads(ll_path.read_bytes()).get("links", [])
+        for link in links:
+            if link.get("fromMap") == link.get("toMap") and link.get("platformEntity"):
+                fp = mod.footprint(dev_root, link)
+                if fp is not None:
+                    key = f"{link['fromMap']}:{int(link['platformEntity'])}"
+                    footprints[key] = {
+                        "part": fp["part"],
+                        "model": fp["model"],
+                        "yaw": fp["yaw"],
+                        "center": [fp["center"][0], fp["center"][1]],
+                        "half": [fp["half"][0], fp["half"][1]],
+                    }
+    fp_out = stage / "app/data/guides/lift-shaft-footprints.json"
+    fp_out.write_text(
+        json.dumps({"footprints": dict(sorted(footprints.items()))}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    ls_dst = stage / "app/navigation/lift_shafts.py"
+    if ls_dst.is_file():
+        raw = ls_dst.read_bytes()
+        if b"\r\r\n" in raw:
+            ls_dst.write_bytes(raw.replace(b"\r\r\n", b"\n"))
+        replace_once(
+            ls_dst,
+            "def footprint(Y,link):\n part=_parts(Y,link['fromMap']).get(int(link.get('platformEntity') or 0))",
+            "def footprint(Y,link):\n _pf=_json(pathlib.Path(__file__).resolve().parent.parent/'data/guides/lift-shaft-footprints.json')\n if isinstance(_pf,dict):\n  _rec=(_pf.get('footprints') or {}).get(f\"{link.get('fromMap')}:{int(link.get('platformEntity') or 0)}\")\n  if isinstance(_rec,dict):\n   return dict(part=_rec['part'],model=_rec['model'],yaw=float(_rec['yaw']),center=(float(_rec['center'][0]),float(_rec['center'][1])),half=(float(_rec['half'][0]),float(_rec['half'][1])))\n part=_parts(Y,link['fromMap']).get(int(link.get('platformEntity') or 0))",
+        )
+        replace_once(
+            ls_dst,
+            "def barriers(Y,req):\n Y=pathlib.Path(Y);links=_json(Y/'outputs/elden-guide-lab/data/guides/lift-links.json') or []",
+            "def barriers(Y,req):\n Y=pathlib.Path(Y);links=_json(Y/'outputs/elden-guide-lab/data/guides/lift-links.json') or _json(pathlib.Path(__file__).resolve().parent.parent/'data/guides/lift-links.json') or []",
+        )
+
+    es_dst = stage / "app/navigation/ernav_stages.py"
+    if es_dst.is_file():
+        replace_once(
+            es_dst,
+            '_rows = _lift_json(_NAVMESH_ROOT.parents[3] / "outputs/elden-guide-lab/data/guides/lift-links.json") or []',
+            '_rows = _lift_json(_NAVMESH_ROOT.parents[3] / "outputs/elden-guide-lab/data/guides/lift-links.json") or _lift_json(_NAVMESH_ROOT.parent / "guides/lift-links.json") or []',
+        )
+
+    lt_dst = stage / "app/navigation/lift_traces.py"
+    if lt_dst.is_file():
+        replace_once(
+            lt_dst,
+            "_rows=_lift_json(root.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or []",
+            "_rows=_lift_json(root.parents[3]/'outputs/elden-guide-lab/data/guides/lift-links.json') or _lift_json(root.parent/'guides/lift-links.json') or []",
+        )
+
+    fv_src = dev_root / "claude/regression/field-verified-links.json"
+    if fv_src.is_file():
+        fv_raw = json.loads(fv_src.read_bytes())
+        minimal_fv = [
+            {k: fl[k] for k in ("id", "map", "from", "to", "coveredBy", "supersededBy", "goalId", "source") if k in fl and fl[k] is not None}
+            for fl in (fv_raw.get("links") or ())
+            if isinstance(fl, dict) and fl.get("id")
+        ]
+        (stage / "app/data/guides/field-verified-links.json").write_text(
+            json.dumps({"links": minimal_fv}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        er_dst = stage / "app/navigation/ernav_router.py"
+        if er_dst.is_file():
+            replace_once(
+                er_dst,
+                'fv_path = _REPO_ROOT / "claude" / "regression" / "field-verified-links.json"',
+                'fv_path = _REPO_ROOT / "claude" / "regression" / "field-verified-links.json"\n    if not fv_path.is_file():\n        fv_path = pathlib.Path(__file__).resolve().parent.parent / "data" / "guides" / "field-verified-links.json"',
+            )
+        if es_dst.is_file():
+            replace_once(
+                es_dst,
+                'fv_path = _NAV_DIR.parents[2] / "claude" / "regression" / "field-verified-links.json"',
+                'fv_path = _NAV_DIR.parents[2] / "claude" / "regression" / "field-verified-links.json"\n    if not fv_path.is_file():\n        fv_path = _NAV_DIR.parent / "data" / "guides" / "field-verified-links.json"',
+            )
 
 
 def public_guide_sources(path):
@@ -383,7 +466,7 @@ def convert_stage_to_slim(stage: Path, slim_mode: str, certified_files: dict | N
     import slim_formats as _sf
     import zstandard as _zstd
     from concurrent.futures import ProcessPoolExecutor
-    max_w = max(1, min(6, os.cpu_count() or 4))
+    max_w = max(1, min(int(os.environ.get("WG_SLIM_WORKERS", "2")), os.cpu_count() or 2))
     er_data = stage / "app/ernav/data"
     # 1. Convert ERNav block.json.gz + cellmap.bin.gz -> block.eblk + cellmap.ecmp in parallel
     blk_jobs = []
@@ -425,8 +508,74 @@ def convert_stage_to_slim(stage: Path, slim_mode: str, certified_files: dict | N
         f.unlink()
 
 
+
+def prepare_portable_dungeon_cache(ernav_router_path):
+    """Preserve float64 geometry/ledge arrays in portable dungeon .npz caches.
+
+    In slim portable builds (`cellmap.ecmp`), decoded dungeon cellmaps reside in RAM
+    rather than `np.memmap`, so large dungeons such as `m12_02_00_00` can be evicted
+    by `_MAX_CACHED_DUNGEON_BYTES` and reloaded from `.npz` mid-session. Saving the
+    block centroid/rect/subdiv/ledge arrays as `float64` (matching cold build and
+    `_load_dungeon_npz`'s `float64` runtime dtype) guarantees bit-exact cold vs warm
+    parity and bumps `_DUNGEON_NPZ_SCHEMA` so legacy `float32` caches are ignored.
+    """
+    src = ernav_router_path.read_text(encoding="utf8")
+    old_schema = '_DUNGEON_NPZ_SCHEMA = "ernav-dgraph-v17-mmap-r212"'
+    new_schema = '_DUNGEON_NPZ_SCHEMA = "ernav-dgraph-v17-mmap-r212-f64"'
+    if old_schema in src:
+        if src.count(old_schema) != 1:
+            raise ValueError("Portable dungeon cache schema binding needs review")
+        src = src.replace(old_schema, new_schema, 1)
+    elif new_schema not in src:
+        raise ValueError("Portable dungeon cache schema constant missing")
+
+    old_block = (
+        '            "ledge_drop": np.asarray(mesh.ledge_drop, dtype=np.float32),\n'
+        '            "ledge_kind_vocab": vocab_arr,\n'
+        '            "ledge_kind_codes": lk_codes,\n'
+        '            "ledge_anchors": np.asarray(getattr(mesh, "ledge_anchors", np.empty((0, 2, 3), dtype=np.float32)), dtype=np.float32),\n'
+        '            "src": np.asarray(mesh.src, dtype=np.int32),\n'
+        '            "dst": np.asarray(mesh.dst, dtype=np.int32),\n'
+        '            "b_meta": np.array([float(blk.ox), float(blk.oz), float(blk.cs)], dtype=np.float64),\n'
+        '            "b_ints": np.array([int(blk.bw), int(blk.bh), int(blk.n), int(getattr(blk, "_rev_n0", blk.n)), has_rev], dtype=np.int64),\n'
+        '            "b_cx": np.asarray(blk.cx, dtype=np.float32),\n'
+        '            "b_cy": np.asarray(blk.cy, dtype=np.float32),\n'
+        '            "b_cz": np.asarray(blk.cz, dtype=np.float32),\n'
+        '            "b_rx0": np.asarray(blk.rx0, dtype=np.float32),\n'
+        '            "b_rx1": np.asarray(blk.rx1, dtype=np.float32),\n'
+        '            "b_rz0": np.asarray(blk.rz0, dtype=np.float32),\n'
+        '            "b_rz1": np.asarray(blk.rz1, dtype=np.float32),'
+    )
+    new_block = old_block.replace("dtype=np.float32", "dtype=np.float64")
+    if old_block in src:
+        if src.count(old_block) != 1:
+            raise ValueError("Portable dungeon cache _save_dungeon_npz block needs review")
+        src = src.replace(old_block, new_block, 1)
+    elif new_block not in src:
+        raise ValueError("Portable dungeon cache _save_dungeon_npz block missing")
+
+    old_dsub = (
+        '            arrays["dsub_orx0"] = np.asarray(ds_orx0, dtype=np.float32)\n'
+        '            arrays["dsub_orz0"] = np.asarray(ds_orz0, dtype=np.float32)\n'
+        '            arrays["dsub_dx"] = np.asarray(ds_dx, dtype=np.float32)\n'
+        '            arrays["dsub_dz"] = np.asarray(ds_dz, dtype=np.float32)'
+    )
+    new_dsub = old_dsub.replace("dtype=np.float32", "dtype=np.float64")
+    if old_dsub in src:
+        if src.count(old_dsub) != 1:
+            raise ValueError("Portable dungeon cache dsub block needs review")
+        src = src.replace(old_dsub, new_dsub, 1)
+    elif new_dsub not in src:
+        raise ValueError("Portable dungeon cache dsub block missing")
+
+    ernav_router_path.write_text(src, encoding="utf8")
+
+
+
 def finish_runtime(stage,lab,lite_mode=False,slim_mode="none",certified_files=None):
     prepare_portable_router(stage/"app/navigation/route_server.py")
+    prepare_portable_lift_shafts(stage, lab)
+    prepare_portable_dungeon_cache(stage/"app/navigation/ernav_router.py")
     er=stage/"app/ernav"
     # The portable router loads baked files only. Its runtime needs these two paths.
     (er/"tools/ernav/gamefs.py").write_text('from pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\nEXPORT = ROOT / "data/export"\n',encoding="utf8")

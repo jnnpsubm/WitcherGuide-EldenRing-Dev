@@ -1,0 +1,4 @@
+# Required runtime packages for WitcherGuide 2.0 offline pathfinding (Python 3.13 recommended)
+numpy>=2.0
+scipy>=1.13
+zstandard>=0.22

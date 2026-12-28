@@ -294,7 +294,8 @@ static class PortableFeedback
         string priorityCode,
         byte[]? gamePngBytes,
         string? outputDirOverride = null,
-        string? hudRootOverride = null)
+        string? hudRootOverride = null,
+        bool? saveAcceptanceRequested = null)
     {
         var hudRoot = hudRootOverride ?? Hud.Root;
         var outDir = outputDirOverride ?? ResolveOutputDir(hudRoot);
@@ -328,6 +329,7 @@ static class PortableFeedback
             ["categoryId"] = string.IsNullOrWhiteSpace(categoryId) ? null : categoryId,
             ["categoryLabel"] = string.IsNullOrWhiteSpace(categoryLabel) ? null : SanitizeText(categoryLabel),
         };
+        if (saveAcceptanceRequested is bool reqSave) reportObj["saveAcceptanceRequested"] = reqSave;
         if (playthrough is int pt) reportObj["playthrough"] = pt;
         if (clearCount is int cc) reportObj["clearCount"] = cc;
         if (!string.IsNullOrEmpty(map)) reportObj["map"] = map;
@@ -396,6 +398,7 @@ static class PortableFeedback
             ["map"] = map,
             ["members"] = manifestMembers,
         };
+        if (saveAcceptanceRequested is bool reqSaveM) manifestObj["saveAcceptanceRequested"] = reqSaveM;
         if (pos != null)
             manifestObj["position"] = new JsonArray(pos[0], pos[1], pos[2]);
 

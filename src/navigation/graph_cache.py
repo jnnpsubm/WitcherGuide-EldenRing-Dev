@@ -2,6 +2,7 @@
 import hashlib,json,pathlib,os,zipfile,ast
 import numpy as np
 from scipy.spatial import cKDTree
+from planner_jobs import checkpoint
 _DEPS=[pathlib.Path(__file__),pathlib.Path(__file__).with_name('route_server.py'),pathlib.Path(__file__).with_name('mesh_seams.py'),pathlib.Path(__file__).with_name('encounter_cost.py'),pathlib.Path(__file__).with_name('hierarchy.py'),pathlib.Path(__file__).with_name('entrance_overlaps.py')]
 # Bind compiled graphs to the code actually imported by this worker. A long-
 # running old worker must not label its output with an edited source-file hash.
@@ -26,7 +27,7 @@ class NativeMeshes(dict):
   return self.loaded[key]
 
 def location(root,key,transforms):
- data=[4,key,sorted((k,list(v)) for k,v in transforms.items()),_CODE_SIGNATURE]
+ data=[5,key,sorted((str(k),[float(x) for x in v]) for k,v in transforms.items()),_CODE_SIGNATURE]
  ident=hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
  return root/'compiled-graphs'/(ident+'.npz')
 
@@ -35,6 +36,7 @@ def ragged(rows):
  return np.asarray([v for x in rows for v in x],dtype=np.int32),np.concatenate(([0],np.cumsum(lengths))).astype(np.int32)
 
 def save(path,g):
+ checkpoint()
  path.parent.mkdir(exist_ok=True)
  poly,pi=ragged(g.polys);adj,ai=ragged(g.adj)
  maps=list(dict.fromkeys(g.face_maps));mi={m:i for i,m in enumerate(maps)}
@@ -42,20 +44,25 @@ def save(path,g):
  pairs=list(g.portals)
  from hierarchy import Hierarchy
  h=getattr(g,'hierarchy',None)
+ checkpoint()
  if h is None and len(g.polys)>512:h=Hierarchy(g);g.hierarchy=h
  hierarchy=dict(hLabels=np.asarray([],dtype=np.int32),hCenters=np.empty((0,3)),hBorders=np.empty((0,4),dtype=np.int32)) if h is None else dict(hLabels=h.labels,hCenters=h.centers,hBorders=np.asarray([(a,b,u,v) for (a,b),pairs in h.borders.items() for u,v in pairs],dtype=np.int32).reshape(-1,4))
+ checkpoint()
  temp=path.with_suffix('.'+str(os.getpid())+'.tmp')
  try:
   with temp.open('wb') as f:
    np.savez(f,vertices=g.v,poly=poly,polyOffsets=pi,adj=adj,adjOffsets=ai,centers=g.centers,low=g.face_low,high=g.face_high,boundaries=np.asarray(g.boundaries,dtype=np.int32).reshape(-1,3),portalKeys=np.asarray(pairs,dtype=np.int32).reshape(-1,2),portalValues=np.asarray([g.portals[k] for k in pairs],dtype=np.float64).reshape(-1,3),components=g.component_labels,exposure=g.exposure,faceMaps=np.asarray([mi[m] for m in g.face_maps],dtype=np.int16),metadata=np.asarray(json.dumps(meta,separators=(',',':'))),**hierarchy)
+  checkpoint()
   temp.replace(path)
  finally:
   if temp.exists():temp.unlink()
 
 def load(path,graph_type):
+ checkpoint()
  if not path.exists():return None
  try:
   with np.load(path,allow_pickle=False) as z:
+   checkpoint()
    m=json.loads(str(z['metadata']));g=graph_type.__new__(graph_type)
    g.v=z['vertices'];po=z['polyOffsets'];ad=z['adjOffsets'];p=z['poly'];a=z['adj'];n=len(po)-1
    if len(ad)!=n+1 or po[0]!=0 or ad[0]!=0 or po[-1]!=len(p) or ad[-1]!=len(a) or np.any(np.diff(po)<3) or np.any(np.diff(ad)<0):return None
@@ -66,14 +73,18 @@ def load(path,graph_type):
    g.boundaries=z['boundaries'].tolist();g.portals={(int(k[0]),int(k[1])):v for k,v in zip(z['portalKeys'],z['portalValues'])}
    g.face_maps=[m['maps'][int(i)] for i in z['faceMaps']]
    if len(g.face_maps)!=n:return None
+   checkpoint()
    g.native_meshes=NativeMeshes(m['nativeFiles']);g.static_edges={int(k):[(int(v),link) for v,link in rows] for k,rows in m['staticEdges'].items()}
    g.separated_components={tuple(x) for x in m['separated']};g.stitched=m['stitched'];g.overlap_stitched=m['overlapStitched'];g.drop_links=0;g.smoothing_clearance=[];g.tree=cKDTree(g.centers)
    if len(z['hLabels']):
+    checkpoint()
     from hierarchy import Hierarchy
     h=Hierarchy.__new__(Hierarchy);h.labels=z['hLabels'];h.centers=z['hCenters'];h.borders={};h.neighbors={};h.repairs={};h.abstracts={}
     if len(h.labels)!=n or h.labels.min()<0 or h.labels.max()>=len(h.centers):return None
-    for a,b,u,v in z['hBorders']:
+    for bi,(a,b,u,v) in enumerate(z['hBorders']):
+     if (bi&2047)==0:checkpoint()
      a,b,u,v=map(int,(a,b,u,v));h.borders.setdefault((a,b),[]).append((u,v));h.neighbors.setdefault(a,set()).add(b)
     g.hierarchy=h
+   checkpoint()
    return g
  except (OSError,ValueError,KeyError,IndexError,TypeError,zipfile.BadZipFile):return None

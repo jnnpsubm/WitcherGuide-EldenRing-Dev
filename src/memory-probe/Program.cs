@@ -143,6 +143,10 @@ internal static class Program {
    var trackedPath=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../data/guides/live-tracked-targets.json"));var trackedOption=Array.IndexOf(args,"--tracked-catalog");if(trackedOption>=0)trackedPath=args[trackedOption+1];var trackedTargets=File.Exists(trackedPath)?new LiveTrackedTargets(trackedPath):null;
    if(flagsFileOption>=0){var path=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[flagsFileOption+1]))!,"guides/geometry-nodes.json");var overrideAt=Array.IndexOf(args,"--geometry-catalog");if(overrideAt>=0)path=args[overrideAt+1];if(File.Exists(path))liveGeometry=new LiveGeometry(path,args.Contains("--geometry-details"));}
    var groundLoot=new GroundLoot();var until=Stopwatch.StartNew();var watch=args.Contains("--watch");var checks=0;
+   var diagRoot=flagsFileOption>=0?Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(args[flagsFileOption+1])))??Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"..")):Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,".."));
+   var nearbyReqPath=Path.Combine(diagRoot,"nearby-entities-request.json");
+   var nearbyOutPath=Path.Combine(diagRoot,"nearby-entities.json");
+   var lastNearbyReqId="";
    while(watch||until.Elapsed.TotalSeconds<duration) {
     try {
      if(!KnownBuilds.IsLive(game))break;
@@ -177,6 +181,22 @@ internal static class Program {
       if(!KnownBuilds.Has(exeHash!))throw new Exception("Live tracked targets build unsupported");
       liveTracked=trackedTargets.Observe(reader,w,currentMap,currentPosition,referenceHavok);
      }catch(Exception ex){liveTrackedError=ex.Message;liveTracked=trackedTargets.Unavailable(currentMap,ex.Message);}}
+     if(File.Exists(nearbyReqPath)&&KnownBuilds.Has(exeHash!)){
+      try{
+       using var reqDoc=JsonDocument.Parse(File.ReadAllText(nearbyReqPath));
+       var rr=reqDoc.RootElement;
+       var reqId=rr.TryGetProperty("id",out var idEl)?idEl.GetString()??"":"";
+       if(reqId.Length>0&&reqId!=lastNearbyReqId){
+        lastNearbyReqId=reqId;
+        var rad=rr.TryGetProperty("radius",out var radEl)&&radEl.TryGetSingle(out var rv)?rv:200f;
+        var maxN=rr.TryGetProperty("maxCount",out var mcEl)&&mcEl.TryGetInt32(out var mv)?mv:64;
+        var dump=LiveTrackedTargets.DumpNearbyEntities(reader.Read,w,currentMap,currentPosition,referenceHavok,rad,maxN,reqId);
+        var tmpOut=nearbyOutPath+"."+Environment.ProcessId+".tmp";
+        File.WriteAllText(tmpOut,JsonSerializer.Serialize(dump));
+        File.Move(tmpOut,nearbyOutPath,true);
+       }
+      }catch{}
+     }
      var nearbyGroundLoot=groundLoot.Read(reader,baseAddress,exeHash!,currentMap,new[]{x,y,z});
      var preparation=KnownBuilds.Has(exeHash!)?PreparationState.Read(reader,playerData,player):null;
      // Recheck identity roots to reject a load transition during the read.

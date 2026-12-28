@@ -101,6 +101,8 @@ def canonical_lift_polyline(Y, row, a, b, *, reverse=False, normalize=None, map_
  """
  a_loc = [float(a[0]), float(a[1]), float(a[2])]
  b_loc = [float(b[0]), float(b[1]), float(b[2])]
+ pad_a_y_loc = float(row['platformTopY']) if isinstance(row, dict) and row.get('platformTopY') is not None else a_loc[1]
+ pad_b_y_loc = float(row['platformBottomY']) if isinstance(row, dict) and row.get('platformBottomY') is not None else b_loc[1]
  cx_cz = platform_center_xz(Y, row, None, None)
  if normalize is not None and map_a:
   mb = map_b or map_a
@@ -113,10 +115,10 @@ def canonical_lift_polyline(Y, row, a, b, *, reverse=False, normalize=None, map_
    if frame_shift is not None:
     cx += float(frame_shift[0])
     cz += float(frame_shift[1])
-   _, c_a = normalize(map_a, [cx, a_loc[1], cz])
-   _, c_b = normalize(map_a, [cx, b_loc[1], cz])
-   pad_a = [float(c_a[0]), float(a_w[1]), float(c_a[2])]
-   pad_b = [float(c_b[0]), float(b_w[1]), float(c_b[2])]
+   _, c_a = normalize(map_a, [cx, pad_a_y_loc, cz])
+   _, c_b = normalize(map_a, [cx, pad_b_y_loc, cz])
+   pad_a = [float(c_a[0]), float(c_a[1]), float(c_a[2])]
+   pad_b = [float(c_b[0]), float(c_b[1]), float(c_b[2])]
    raw = [a_w, pad_a, pad_b, b_w]
   else:
    cx_w = 0.5 * (a_w[0] + b_w[0])
@@ -132,7 +134,7 @@ def canonical_lift_polyline(Y, row, a, b, *, reverse=False, normalize=None, map_
    if frame_shift is not None:
     cx += float(frame_shift[0])
     cz += float(frame_shift[1])
-   raw = [a_loc, [cx, a_loc[1], cz], [cx, b_loc[1], cz], b_loc]
+   raw = [a_loc, [cx, pad_a_y_loc, cz], [cx, pad_b_y_loc, cz], b_loc]
  if reverse:
   raw = list(reversed(raw))
  dedup = [raw[0]]

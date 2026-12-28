@@ -47,13 +47,17 @@ float3 linearToPQ(float3 L) {
     return pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
 }
 
+#include "route_art_ps.hlsli"
+
 float4 main(PSIn inp) : SV_TARGET {
     float time = animParams.x;
     float3 rgb;
     float alpha;
     float hdrBoost;
 
-    if (inp.uv.w < 0.5) {
+    if (inp.uv.w > 8.5) {
+        trailShade(inp, time, rgb, alpha, hdrBoost);
+    } else if (inp.uv.w < 0.5) {
         // v7: 1:1 matched to native Elden Ring Guidance of Grace (ticket 20261124-214013-f2bdae8a):
         // - 4 fanned, separated straight silky wind-rays with airy transparent gaps between strands
         // - Ultra-elongated native s26041_a silk grain (30-55 m/tile) for brushed straight rays, zero lightning zig-zag
@@ -366,8 +370,9 @@ float4 main(PSIn inp) : SV_TARGET {
                     alpha *= (1.0 - occ);
                 } else if (depthParams.z < 0.999) {
                     float bodyAlpha = pow(saturate(alpha), 0.72);
-                    float arcM = (inp.uv.w < 0.5) ? inp.uv.x : inp.uv.z;
-                    bool hasArc = (inp.uv.w < 0.5) || (inp.uv.w >= 3.5 && inp.uv.w < 6.5);
+                    bool ribbon = inp.uv.w < 0.5 || trailIsRibbon(inp.uv.w);
+                    float arcM = ribbon ? inp.uv.x : inp.uv.z;
+                    bool hasArc = ribbon || (inp.uv.w >= 3.5 && inp.uv.w < 6.5) || inp.uv.w > 11.5;
                     float dash = hasArc ? (0.52 + 0.48 * smoothstep(-0.22, 0.22, sin(arcM * 5.2359877))) : 1.0;
                     alpha = lerp(alpha, bodyAlpha * depthParams.z * dash, occ);
                     bool isCool = (inp.color.b > inp.color.r + 0.25);

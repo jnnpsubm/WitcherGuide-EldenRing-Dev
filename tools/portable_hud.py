@@ -354,17 +354,21 @@ def _apply_portable_feedback_patches(hud):
          'var copyId=new Button{Content=UiI18n.T("复制单号","Copy ID"),Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6)};copyId.Click+=(_,_)=>{if(history.SelectedItem is FeedbackEntry e)Clipboard.SetText(e.id);};bar.Children.Add(copyId);'),
         ('bar.Children.Add(withdraw);bar.Children.Add(accept);',
          'var portableWithdraw=new Button{Content=UiI18n.T("撤回","Withdraw"),Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false};portableWithdraw.Click+=(_,_)=>{if(history.SelectedItem is not FeedbackEntry e)return;try{var updated=e.status==FeedbackStore.Withdrawn?PortableFeedback.RestorePackage(e.folder):PortableFeedback.WithdrawPackage(e.folder);Refresh();history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(x=>x.id==updated.id);status.Text=updated.status==FeedbackStore.Withdrawn?UiI18n.T($"已撤回反馈包 {updated.id}（已移出 user-feedback\\\\）",$"Withdrew feedback package {updated.id} (moved out of user-feedback\\\\)"):UiI18n.T($"已取消撤回 {updated.id}（已恢复到 user-feedback\\\\）",$"Restored feedback package {updated.id} to user-feedback\\\\");}catch(Exception ex){status.Text=UiI18n.T("撤回操作失败：","Withdraw failed: ")+ex.Message;}};bar.Children.Add(portableWithdraw);'),
-        ('detail.Text=UiI18n.T($"反馈单号：{e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{e.kind} · {e.status}{marked}\\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\\n类别：{catDisplay}\\n目标：{e.goal}\\n\\n{e.description}\\n\\n处理说明：{e.response??"尚未处理"}{optional}\\n\\n角色存档：{FeedbackCharacter.Text(e.folder)}\\n\\n附件位置：\\n{e.folder}",$"Ticket ID: {e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{FeedbackStore.KindLabel(e.kind)} · {FeedbackStore.StatusLabel(e.status)}{marked}\\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\\nCategory: {catDisplay}\\nGoal: {e.goal}\\n\\n{e.description}\\n\\nResponse: {e.response??"Pending"}{optional}\\n\\nCharacter Save: {FeedbackCharacter.Text(e.folder)}\\n\\nLocation:\\n{e.folder}");load.IsEnabled=FeedbackCharacter.Loadable(e.folder);',
-         'var isW=e.status==FeedbackStore.Withdrawn;var stText=isW?UiI18n.T("用户撤回（已移出待发目录）","Withdrawn (moved out of user-feedback)"):UiI18n.T("已脱敏导出","Sanitized Export");detail.Text=UiI18n.T($"反馈包编号：{e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{e.kind} · {stText}\\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\\n类别：{catDisplay}\\n目标：{e.goal}\\n\\n{e.description}\\n\\n反馈包路径：\\n{e.folder}",$"Package ID: {e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{FeedbackStore.KindLabel(e.kind)} · {stText}\\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\\nCategory: {catDisplay}\\nGoal: {e.goal}\\n\\n{e.description}\\n\\nArchive path:\\n{e.folder}");portableWithdraw.Content=isW?UiI18n.T("取消撤回","Undo Withdraw"):UiI18n.T("撤回","Withdraw");portableWithdraw.IsEnabled=File.Exists(e.folder);'),
+        ('detail.Text=UiI18n.T($"反馈单号：{e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{e.kind} · {e.status}{marked}\\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\\n类别：{catDisplay}{graceLine}{saveAccLine}\\n目标：{e.goal}\\n\\n{e.description}\\n\\n处理说明：{e.response??"尚未处理"}{optional}\\n\\n角色存档：{FeedbackCharacter.Text(e.folder)}\\n\\n附件位置：\\n{e.folder}",$"Ticket ID: {e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{FeedbackStore.KindLabel(e.kind)} · {FeedbackStore.StatusLabel(e.status)}{marked}\\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\\nCategory: {catDisplay}{graceLine}{saveAccLine}\\nGoal: {e.goal}\\n\\n{e.description}\\n\\nResponse: {e.response??"Pending"}{optional}\\n\\nCharacter Save: {FeedbackCharacter.Text(e.folder)}\\n\\nLocation:\\n{e.folder}");load.IsEnabled=FeedbackCharacter.Loadable(e.folder);',
+         'var isW=e.status==FeedbackStore.Withdrawn;var stText=isW?UiI18n.T("用户撤回（已移出待发目录）","Withdrawn (moved out of user-feedback)"):UiI18n.T("已脱敏导出","Sanitized Export");detail.Text=UiI18n.T($"反馈包编号：{e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{e.kind} · {stText}\\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\\n类别：{catDisplay}{graceLine}{saveAccLine}\\n目标：{e.goal}\\n\\n{e.description}\\n\\n反馈包路径：\\n{e.folder}",$"Package ID: {e.id}\\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\\n{FeedbackStore.KindLabel(e.kind)} · {stText}\\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\\nCategory: {catDisplay}{graceLine}{saveAccLine}\\nGoal: {e.goal}\\n\\n{e.description}\\n\\nArchive path:\\n{e.folder}");portableWithdraw.Content=isW?UiI18n.T("取消撤回","Undo Withdraw"):UiI18n.T("撤回","Withdraw");portableWithdraw.IsEnabled=File.Exists(e.folder);'),
         ('}else{load.IsEnabled=false;withdraw.IsEnabled=false;accept.IsEnabled=false;}};',
          '}else{load.IsEnabled=false;withdraw.IsEnabled=false;accept.IsEnabled=false;portableWithdraw.IsEnabled=false;}};'),
-        ('var entry=await store.Save(SelectedKind(),description.Text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),Hud.Root,category.SelectedValue as string,prioCode);\n   var characterNote=UiI18n.T("角色存档：已请求保存（几秒后在“历史记录”可见）","Character save: requested (visible in History shortly)");try{FeedbackCharacter.MarkRequested(entry.folder);FeedbackCharacter.Request("--feedback-save",entry.id);}catch(Exception ex){characterNote=UiI18n.T("角色存档：未能请求存档工具（","Character save: failed to contact save tool (")+ex.Message+UiI18n.T("）",")");try{File.WriteAllText(Path.Combine(entry.folder,"character-save.json"),JsonSerializer.Serialize(new{state="failed",at=DateTimeOffset.Now,error=ex.Message}),new UTF8Encoding(false));}catch{}}status.Text=UiI18n.T("已提交到本地，编号 "+entry.id+"。\\n游戏截图："+(File.Exists(Path.Combine(entry.folder,"game.png"))?"已附带":"未取得，已保留原因")+"；攻略截图："+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"已附带":"未取得")+"。\\n"+characterNote+"。可以关闭页面继续游戏。","Saved locally as "+entry.id+".\\nGame screenshot: "+(File.Exists(Path.Combine(entry.folder,"game.png"))?"Attached":"Unavailable (reason logged)")+"; HUD screenshot: "+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"Attached":"Unavailable")+".\\n"+characterNote+". You may close this window and resume playing.");submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;category.IsEnabled=false;submit.Content=UiI18n.T("已提交","Submitted");Refresh();history.SelectedItem=store.List().FirstOrDefault(x=>x.id==entry.id);',
+        ('var entry=await store.Save(SelectedKind(),description.Text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),Hud.Root,category.SelectedValue as string,prioCode,SelectedNearestGrace(),wantSave);\n   var characterNote=wantSave?UiI18n.T("角色存档：已请求保存（几秒后在“历史记录”可见）","Character save: requested (visible in History shortly)"):UiI18n.T("角色存档：未勾选附带验收存档","Character save: not requested");if(wantSave){try{FeedbackCharacter.MarkRequested(entry.folder);FeedbackCharacter.Request("--feedback-save",entry.id);}catch(Exception ex){characterNote=UiI18n.T("角色存档：未能请求存档工具（","Character save: failed to contact save tool (")+ex.Message+UiI18n.T("）",")");try{File.WriteAllText(Path.Combine(entry.folder,"character-save.json"),JsonSerializer.Serialize(new{state="failed",at=DateTimeOffset.Now,error=ex.Message}),new UTF8Encoding(false));}catch{}}}status.Text=UiI18n.T("已提交到本地，编号 "+entry.id+"。\\n游戏截图："+(File.Exists(Path.Combine(entry.folder,"game.png"))?"已附带":"未取得，已保留原因")+"；攻略截图："+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"已附带":"未取得")+"。\\n"+characterNote+"。可以关闭页面继续游戏。","Saved locally as "+entry.id+".\\nGame screenshot: "+(File.Exists(Path.Combine(entry.folder,"game.png"))?"Attached":"Unavailable (reason logged)")+"; HUD screenshot: "+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"Attached":"Unavailable")+".\\n"+characterNote+". You may close this window and resume playing.");submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;saveAcceptance.IsEnabled=false;category.IsEnabled=false;submit.Content=UiI18n.T("已提交","Submitted");Refresh();history.SelectedItem=store.List().FirstOrDefault(x=>x.id==entry.id);',
          'var gameShot=await draft.gameCapture;\n'
          '   var selCatId=category.SelectedValue as string;\n'
-         '   var resolved=catalog.ResolveDraft(description.Text,selCatId);\n'
-         '   var pkg=PortableFeedback.ExportPackage(SelectedKind(),resolved.text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),resolved.category?.id,resolved.category?.label,prioCode,gameShot.image);\n'
-         '   status.Text=UiI18n.T($"已生成外部反馈包：{Path.GetFileName(pkg.ZipPath)}\\n存放位置：{pkg.ZipPath}\\n（已脱敏，不含存档与 SteamID；点击“打开用户反馈目录”即可将该 .wgfb.zip 发给我们）",$"Exported sanitized feedback package: {Path.GetFileName(pkg.ZipPath)}\\nSaved to: {pkg.ZipPath}\\n(No save files or SteamID included. Open user-feedback to share this .wgfb.zip file.)");\n'
-         '   submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;category.IsEnabled=false;submit.Content=UiI18n.T("已导出","Exported");Refresh();history.SelectedItem=PortableFeedback.ListPackages().FirstOrDefault(x=>x.id==pkg.PackageId);'),
+         '   var selGrace=SelectedNearestGrace();\n'
+         '   var draftText=description.Text.Trim();\n'
+         '   if(selGrace!=null){var gsum=FeedbackStore.FormatSuggestedGraceSummary(selGrace);draftText=draftText.Length==0?gsum:(draftText.Contains(selGrace.flag,StringComparison.Ordinal)?draftText:draftText+"\\n"+gsum);}\n'
+         '   var resolved=catalog.ResolveDraft(draftText,selCatId);\n'
+         '   var pkg=PortableFeedback.ExportPackage(SelectedKind(),resolved.text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),resolved.category?.id,resolved.category?.label,prioCode,gameShot.image,saveAcceptanceRequested:wantSave);\n'
+         '   var saveHint=wantSave?UiI18n.T("\\n本地 F11 验收存档：已请求保存（几秒后可在 F11 存档管理器查看；脱敏反馈包本身不含存档）。","\\nLocal F11 verification snapshot: requested (stored locally in F11 Save Manager; never included in .wgfb.zip)."):"";\n'
+         '   status.Text=UiI18n.T($"已生成外部反馈包：{Path.GetFileName(pkg.ZipPath)}\\n存放位置：{pkg.ZipPath}\\n（已脱敏，不含存档与 SteamID；点击“打开用户反馈目录”即可将该 .wgfb.zip 发给我们）{saveHint}",$"Exported sanitized feedback package: {Path.GetFileName(pkg.ZipPath)}\\nSaved to: {pkg.ZipPath}\\n(No save files or SteamID included. Open user-feedback to share this .wgfb.zip file.){saveHint}");\n'
+         '   submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;saveAcceptance.IsEnabled=false;category.IsEnabled=false;nearestGracePicker.IsEnabled=false;submit.Content=UiI18n.T("已导出","Exported");Refresh();history.SelectedItem=PortableFeedback.ListPackages().FirstOrDefault(x=>x.id==pkg.PackageId);'),
         ('void Refresh(){var selected=(history.SelectedItem as FeedbackEntry)?.id;var q=historySearch.Text.Trim();history.ItemsSource=store.List().Where(e=>q.Length==0||$"{e.id} {e.description} {e.goal} {e.status} {FeedbackStore.StatusLabel(e.status)} {FeedbackStore.KindLabel(e.kind)} {e.categoryLabel} {FeedbackCategories.EnglishLabel(e.categoryId,null,e.categoryLabel??"")} {e.priority} {FeedbackStore.PriorityLabel(e.priority)} {FeedbackStore.PlaythroughLabel(e.playthrough)}".Contains(q,StringComparison.OrdinalIgnoreCase)).ToList();if(selected!=null)history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(e=>e.id==selected);}',
          'void Refresh(){var selected=(history.SelectedItem as FeedbackEntry)?.id;var q=historySearch.Text.Trim();history.ItemsSource=PortableFeedback.ListPackages().Where(e=>q.Length==0||$"{e.id} {e.description} {e.goal} {e.status} {FeedbackStore.StatusLabel(e.status)} {FeedbackStore.KindLabel(e.kind)} {e.categoryLabel} {FeedbackCategories.EnglishLabel(e.categoryId,null,e.categoryLabel??"")} {e.priority} {FeedbackStore.PriorityLabel(e.priority)} {FeedbackStore.PlaythroughLabel(e.playthrough)}".Contains(q,StringComparison.OrdinalIgnoreCase)).ToList();if(selected!=null)history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(e=>e.id==selected);}'),
         ('Console.WriteLine("PASS English FeedbackWindow UI i18n checks (zero CJK across title, tabs, dropdowns, templates, buttons, tooltips, history detail, search, errors)");',
@@ -376,20 +380,27 @@ def _apply_portable_feedback_patches(hud):
     ])
 
 
+def _copy_hud_inputs(source, work, released_source):
+    """Preserve SDK-relative compile paths, including nested HUD and linked shared files."""
+    for folder in (source/"hud", source/"shared"):
+        for file in folder.rglob("*.cs"):
+            # Match the SDK's root output exclusions, just like hud_sources.
+            if file.relative_to(folder).parts[0].casefold() in {"bin","obj"}:
+                continue
+            target = work/file.relative_to(source)
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(released_source(file),target)
+    project = work/"hud/GuideTestHud.csproj"
+    shutil.copy2(released_source(source/"hud"/project.name),project)
+    return project
+
+
 def build(game, release, output, released_source=lambda p:p):
     source = game / "outputs/elden-guide-lab"
     with tempfile.TemporaryDirectory(prefix=".hud-build-", dir=release) as scratch:
         work = Path(scratch)
         hud = work / "hud"
-        hud.mkdir()
-        shared = work / "shared"
-        shared.mkdir()
-        for file in (source/"hud").glob("*.cs"):
-            shutil.copy2(released_source(file),hud/file.name)
-        project = hud/"GuideTestHud.csproj"
-        shutil.copy2(released_source(source/"hud"/project.name),project)
-        for file in ("DetectionLimits.cs","KnownBuilds.cs"):
-            shutil.copy2(released_source(source/"shared"/file),shared/file)
+        project = _copy_hud_inputs(source,work,released_source)
         shutil.copy2(release/"tools/PortableFeatures.cs",hud/"PortableFeatures.cs")
         shutil.copy2(release/"tools/PortableFeedback.cs",hud/"PortableFeedback.cs")
         shutil.copy2(release/"tools/PortableHudPosition.cs",hud/"PortableHudPosition.cs")
@@ -487,7 +498,8 @@ def build(game, release, output, released_source=lambda p:p):
         if "public void Prewarm(){" in navigator.read_text(encoding="utf-8-sig"):
             replace_once(navigator,"if(disposed||UiI18n.InSelfTest||Interlocked.CompareExchange(ref prewarmStarted,1,0)!=0)return;",
                          'if(!PortableFeatures.On("offline_nav_planner")||disposed||UiI18n.InSelfTest||Interlocked.CompareExchange(ref prewarmStarted,1,0)!=0)return;')
-        replace_once(navigator,'Path.Combine(Hud.Root,"../../work/offline-nav-tools/python313/python.exe")','Path.Combine(Hud.Root,"python313/python.exe")')
+        if "PythonRuntimeLocator.Check(" not in navigator.read_text(encoding="utf-8-sig"):
+            replace_once(navigator,'Path.Combine(Hud.Root,"../../work/offline-nav-tools/python313/python.exe")','Path.Combine(Hud.Root,"python313/python.exe")')
         replace_once(navigator,'process.StartInfo.ArgumentList.Add(Path.Combine(Hud.Root,"navigation/route_server.py"));',
                      'process.StartInfo.Environment["ERNAV_MODE"]=PortableFeatures.On("ernav_experimental",true)?"primary":"off";'
                      'process.StartInfo.Environment["ERNAV_ROOT"]=Path.Combine(Hud.Root,"ernav");'
@@ -526,7 +538,7 @@ def build(game, release, output, released_source=lambda p:p):
         # Hard pre-compile guard: zero residual dev-tree paths may survive in portable HUD sources!
         forbidden_dev_tokens = ("../elden-ground-guide/", "../../work/", "../elden-save-hotkeys/bin/")
         leaked_dev_paths = []
-        for cs_file in sorted(hud.glob("*.cs")):
+        for cs_file in sorted(hud.rglob("*.cs")):
             cs_txt = cs_file.read_text(encoding="utf-8-sig")
             for tok in forbidden_dev_tokens:
                 if tok in cs_txt:

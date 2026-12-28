@@ -92,6 +92,31 @@ def terminal_actions(t,trace,reverse=False):
   out.append(dict(id=t['id']+(':return' if reverse else ''),kind=kind,**{'from':a,'to':b}))
  return out
 
+def terminal_exit_anchor(t):
+ return t.get('exitAnchor') or t['anchor']
+
+def terminal_exit_trace(t,start):
+ if not t.get('exitPoints'):return terminal_trace(t,start,True)
+ points=list(t['exitPoints'])
+ choices=[]
+ for i,(a,b) in enumerate(zip(points,points[1:])):
+  a=np.asarray(a);d=np.asarray(b)-a;f=float(np.clip((start-a)@d/max(float(d@d),1e-9),0,1));q=a+f*d
+  choices.append((float(np.linalg.norm(start-q)),i,q.tolist()))
+ _,i,q=min(choices)
+ return [start.tolist(),q]+points[i+1:]
+
+def terminal_exit_actions(t,trace):
+ if not t.get('exitPoints'):return terminal_actions(t,trace,True)
+ points=list(t['exitPoints']);kinds=t.get('exitSegmentKinds',[t.get('returnKind',t['kind'])]*(len(points)-1));out=[]
+ for a,b in zip(trace,trace[1:]):
+  if math.dist(a,b)<.01:continue
+  kind=t.get('returnKind',t['kind'])
+  for i,(p,q) in enumerate(zip(points,points[1:])):
+   if math.dist(a,p)<.04 and math.dist(b,q)<.04:
+    kind=kinds[i];break
+  out.append(dict(id=t['id']+':exit',kind=kind,**{'from':a,'to':b}))
+ return out
+
 def normalize(mid,p):
  p=np.array(p,dtype=float)
  if mid.startswith(('m60_','m61_')):
@@ -474,8 +499,65 @@ class Graph:
   if part is not None:return dict(state='ready',partialRoute=True,remainingMeters=part,operation=f'导航只画到已验证通路的尽头，离目标还有约{round(part)}米；前方这段尚未验证，请朝目标方向自行前进。',points=compact,expanded=expanded,searchMode=mode,faces=len(chain),actions=actions,safetyVerified=False)
   return dict(state='ready',points=compact,expanded=expanded,searchMode=mode,coarseExpanded=coarse_expanded,faces=len(chain),actions=actions,snapStart=math.sqrt(a[0]),snapTarget=math.sqrt(b[0]),staticExposureCostEnabled=bool(np.any(self.exposure)),safetyVerified=False,groundCornersBefore=corners_before,groundCornersAfter=corners_after,smoothingMs=smoothing_ms)
 cache={}
+_LAST_ACTIVE_CLASSIC_KEY=None
 builder=None
 collision_refresher=None
+
+def _classic_apply_phase_and_reviewed(world,files,transforms,open_flags):
+ import slim_formats as _sf
+ _res_nm=lambda name:_sf.resolve_navmesh_file(ROOT/name)
+ phase_file=ROOT.parent/'guides/phase-navmesh.json'
+ if phase_file.exists():
+  variants=json.loads(phase_file.read_text(encoding='utf8'))['variants']
+  open_set=set(open_flags or ())
+  for variant in variants:
+   if variant['requiredOpenFlag'] not in open_set:continue
+   replacement=_res_nm(variant['cache'])
+   if any(_sf.navmesh_stem(f)==variant['map'] for f in files):
+    if replacement is None:return None
+    files=[replacement if _sf.navmesh_stem(f)==variant['map'] else f for f in files]
+ from reviewed_surfaces import files as reviewed_files
+ # Claude 2026-10-31 (AF13 孤立神授塔 m34_15): a map with no native navmesh archive (no enemies, so none was baked) but with
+ # source-reviewed floor patches plans on the patches alone; before this it returned cache_missing and the HUD drew nothing.
+ files=list(files)+reviewed_files(ROOT,{world,*transforms.keys(),*(m for g in SHARED_PATCH_FRAMES if world in g for m in g)},{_sf.navmesh_stem(f) for f in files})
+ return files
+
+def _classic_graph_key(world,files,transforms):
+ separation_file=ROOT/'surface-separations.json'
+ encounter_file=ROOT.parent/'guides/encounter-spawns.json'
+ norm_tf=tuple((str(k),tuple(float(x) for x in v)) for k,v in sorted(transforms.items()))
+ return (
+  tuple((str(f.resolve()),f.stat().st_mtime_ns) for f in files)
+  +(
+   ('verified-links',tuple((f.name,f.stat().st_mtime_ns) for f in sorted((ROOT/'verified-links').glob('*.json')))),
+   ('surface-separations',separation_file.stat().st_mtime_ns if separation_file.exists() else 0),
+   ('encounters',encounter_file.stat().st_mtime_ns if encounter_file.exists() else 0),
+   ('world',world),
+   ('transforms',norm_tf),
+  )
+ )
+
+def _classic_cache_touch(key):
+ val=cache.pop(key,None)
+ if val is not None:cache[key]=val
+ return val
+
+def _classic_cache_insert(key,val,*,is_prefetch=False,protect_key=None):
+ if cache.pop(key,None) is not None:
+  cache[key]=val
+  return True
+ while len(cache)>=2:
+  victim=None
+  for k_c in list(cache.keys()):
+   if protect_key is not None and k_c==protect_key:continue
+   victim=k_c
+   break
+  if victim is None:
+   if is_prefetch:return False
+   victim=next(iter(cache))
+  cache.pop(victim,None)
+ cache[key]=val
+ return True
 
 def requested_maps(world,start,target,req):
  # Prioritize both endpoints, then their neighbors and a bounded corridor.
@@ -537,7 +619,12 @@ def project_doors(req,world,transforms):
    result.append(item)
  return result
 
+def _check_preempt():
+ import planner_jobs as _pj_p
+ if _pj_p._cancel is not None and _pj_p._cancel.is_set():raise _pj_p.Superseded()
+
 def plan_once(req, native_gap_recovery=None):
+ global _LAST_ACTIVE_CLASSIC_KEY
  checkpoint()
  if (req.get("policy") or {}).get("mode","local")!="local":return dict(state="visit_navigation_unreleased",points=[])
  from indoor_transports import route as route_indoor_transport
@@ -636,48 +723,44 @@ def plan_once(req, native_gap_recovery=None):
  elif world!=tw and any(world in g and tw in g for g in CROSS_ONLY_FRAMES):files=[f for m in next(g for g in CROSS_ONLY_FRAMES if world in g and tw in g) if (f:=_res_nm(m+'.json')) is not None]
  elif any(world in g for g in SHARED_FRAMES):files=[f for g in SHARED_FRAMES if world in g for m in g if (f:=_res_nm(m+'.json')) is not None]
  else:files=[f] if (f:=_res_nm(world+'.json')) is not None else []
- phase_file=ROOT.parent/'guides/phase-navmesh.json'
- if phase_file.exists():
-  variants=json.loads(phase_file.read_text(encoding='utf8'))['variants']
-  for variant in variants:
-   if variant['requiredOpenFlag'] not in req.get('openEntranceFlags',[]):continue
-   replacement=_res_nm(variant['cache'])
-   if any(_sf.navmesh_stem(f)==variant['map'] for f in files):
-    if replacement is None:return dict(state='cache_missing',points=[])
-    files=[replacement if _sf.navmesh_stem(f)==variant['map'] else f for f in files]
- from reviewed_surfaces import files as reviewed_files
- # Claude 2026-10-31 (AF13 孤立神授塔 m34_15): a map with no native navmesh archive (no enemies, so none was baked) but with
- # source-reviewed floor patches plans on the patches alone; before this it returned cache_missing and the HUD drew nothing.
- files+=reviewed_files(ROOT,{world,*transforms.keys(),*(m for g in SHARED_PATCH_FRAMES if world in g for m in g)},{_sf.navmesh_stem(f) for f in files})
- if not files:return dict(state='cache_missing',points=[])
+ files=_classic_apply_phase_and_reviewed(world,files,transforms,req.get('openEntranceFlags',[]))
+ if files is None or not files:return dict(state='cache_missing',points=[])
  separation_file=ROOT/'surface-separations.json'
  encounter_file=ROOT.parent/'guides/encounter-spawns.json'
- key=tuple((str(f.resolve()),f.stat().st_mtime_ns) for f in files)+(('verified-links',tuple((f.name,f.stat().st_mtime_ns) for f in sorted((ROOT/'verified-links').glob('*.json')))),('surface-separations',separation_file.stat().st_mtime_ns if separation_file.exists() else 0),('encounters',encounter_file.stat().st_mtime_ns if encounter_file.exists() else 0))
+ key=_classic_graph_key(world,files,transforms)
  if key not in cache:
   checkpoint()
-  if len(cache)>=2:cache.pop(next(iter(cache)))
   disk=graph_location(ROOT,key,transforms);candidate=load_graph(disk,Graph)
+  _check_preempt()
   disk_hit=candidate is not None
   if candidate is None:
+   _check_preempt()
    candidate=build_graph(Graph,files,transforms,normalize,closest_tri)
    checkpoint()
    for mid,p in entrances:candidate.connect_entrance(mid,p)
    candidate.connect_recorded(world)
+   _check_preempt()
    if encounter_file.exists():
     encounters=json.loads(encounter_file.read_text(encoding='utf8'))
     expected=json.loads((ROOT/'source-manifest.json').read_text(encoding='utf8'))['exeHash']
     if encounters.get('exeHash','').lower()!=expected.lower():raise ValueError('Static encounter build mismatch')
     actors=[a for a in encounters['actors'] if a['map']==world]
     candidate.exposure=static_exposure(candidate.centers,actors)
+    _check_preempt()
    if separation_file.exists():
     separations=json.loads(separation_file.read_text(encoding='utf8'))
     expected=json.loads((ROOT/'source-manifest.json').read_text(encoding='utf8'))['exeHash']
     if separations['exeHash'].lower()!=expected.lower():raise ValueError('Wall separation build mismatch')
     candidate.separate_surfaces([r for r in separations['rules'] if r['map']==world])
+    _check_preempt()
    try:save_graph(disk,candidate)
    except OSError:pass # Disk full/read-only must not stop navigation.
+   _check_preempt()
   candidate.compiled_cache_hit=disk_hit
-  cache[key]=candidate
+  _classic_cache_insert(key,candidate,is_prefetch=False)
+ else:
+  _classic_cache_touch(key)
+ _LAST_ACTIVE_CLASSIC_KEY=key
  graph=cache[key];loaded=time.perf_counter();transitions=[];door_preview_transitions=[]
  if collision_refresher is not None:
   try:collision_refresher.request([f.stem for f in files])
@@ -918,15 +1001,15 @@ def plan_once(req, native_gap_recovery=None):
   if r is None and not exit_terminal and not terminal:r=authored_continuation(graph,start,target,req,transitions,doors)
   if r is None:r=None if exit_terminal or terminal else cyclic_continuation(graph,start,target,req,transitions,doors,cyclic_rows,world)
   if r is None and not exit_terminal and not terminal and start_hit is None:r=shaft_continuation(graph,start,target,req,transitions,doors,world,ROOT,normalize)
-  if r is None:r=route_tactically(graph,np.asarray(exit_terminal['anchor']) if exit_terminal else start,np.asarray(terminal['anchor']) if terminal else target,dict(req,map=world),transitions,doors,tactical)
+  if r is None:r=route_tactically(graph,np.asarray(terminal_exit_anchor(exit_terminal)) if exit_terminal else start,np.asarray(terminal['anchor']) if terminal else target,dict(req,map=world),transitions,doors,tactical)
   if native_gap_recovery is not None and not exit_terminal and not terminal and r.get('state')=='navmesh_disconnected':
    extra=native_gap_recovery(graph,dict(req,map=world,start=start.tolist(),target=target.tolist()),transitions)
    if extra:
     transitions=transitions+extra
     r=route_tactically(graph,start,target,dict(req,map=world),transitions,doors,tactical)
   if exit_terminal and r['state']=='ready':
-   trace=terminal_trace(exit_terminal,start,True);r['points']=trace+r['points'][1:]
-   r['actions'][0:0]=terminal_actions(exit_terminal,trace,True)
+   trace=terminal_exit_trace(exit_terminal,start);r['points']=trace+r['points'][1:]
+   r['actions'][0:0]=terminal_exit_actions(exit_terminal,trace)
  if terminal and r['state']=='ready' and math.dist(start,terminal['landing'])>=1.5 and not on_authored_beam(start,terminal):
   trace=terminal.get('points') or [terminal['anchor'],terminal['landing']];r['points'] += trace
   r['actions'] += terminal_actions(terminal,trace)
@@ -1598,10 +1681,63 @@ def _prewarm_offline_nav():
   if mode!='off':
    st=_load_overworld_static('m60')
    shards_ready=bool(st and st.get('shards') is not None)
+   _pj.checkpoint()
+   _load_overworld_static('m61')
   _pj.checkpoint()
   return {'state':'prewarmed','shardsReady':shards_ready,'elapsedSeconds':round(time.monotonic()-t0,3)}
  finally:
   _pj.set_stage('')
+
+def _prewarm_classic_dungeon(world,open_flags=()):
+ """Checkpoint-preemptible background warmup of Classic fallback dungeon graph into route_server.cache (zero route diff)."""
+ if not world or world.startswith(('m60_','m61_')):return 'skipped_overworld'
+ checkpoint()
+ import slim_formats as _sf
+ _res_nm=lambda name:_sf.resolve_navmesh_file(ROOT/name)
+ if any(world in g for g in SHARED_FRAMES):files=[f for g in SHARED_FRAMES if world in g for m in g if (f:=_res_nm(m+'.json')) is not None]
+ else:files=[f] if (f:=_res_nm(world+'.json')) is not None else []
+ transforms={}
+ files=_classic_apply_phase_and_reviewed(world,files,transforms,open_flags)
+ if files is None or not files:return 'cache_missing'
+ separation_file=ROOT/'surface-separations.json'
+ encounter_file=ROOT.parent/'guides/encounter-spawns.json'
+ key=_classic_graph_key(world,files,transforms)
+ checkpoint()
+ if key in cache:
+  _classic_cache_touch(key)
+  return 'already_cached'
+ checkpoint()
+ disk=graph_location(ROOT,key,transforms)
+ candidate=load_graph(disk,Graph)
+ checkpoint()
+ disk_hit=candidate is not None
+ if candidate is None:
+  checkpoint()
+  candidate=build_graph(Graph,files,transforms,normalize,closest_tri)
+  checkpoint()
+  candidate.connect_recorded(world)
+  checkpoint()
+  if encounter_file.exists():
+   encounters=json.loads(encounter_file.read_text(encoding='utf8'))
+   expected=json.loads((ROOT/'source-manifest.json').read_text(encoding='utf8'))['exeHash']
+   if encounters.get('exeHash','').lower()!=expected.lower():raise ValueError('Static encounter build mismatch')
+   actors=[a for a in encounters['actors'] if a['map']==world]
+   candidate.exposure=static_exposure(candidate.centers,actors)
+   checkpoint()
+  if separation_file.exists():
+   separations=json.loads(separation_file.read_text(encoding='utf8'))
+   expected=json.loads((ROOT/'source-manifest.json').read_text(encoding='utf8'))['exeHash']
+   if separations['exeHash'].lower()!=expected.lower():raise ValueError('Wall separation build mismatch')
+   candidate.separate_surfaces([r for r in separations['rules'] if r['map']==world])
+   checkpoint()
+  try:save_graph(disk,candidate)
+  except OSError:pass
+  checkpoint()
+ candidate.compiled_cache_hit=disk_hit
+ checkpoint()
+ if not _classic_cache_insert(key,candidate,is_prefetch=True,protect_key=_LAST_ACTIVE_CLASSIC_KEY):
+  return 'skipped_protected'
+ return 'loaded_disk' if disk_hit else 'built'
 
 def _prefetch_offline_nav(req):
  import planner_jobs as _pj
@@ -1615,10 +1751,22 @@ def _prefetch_offline_nav(req):
   elif req.get('map'):
    maps=[str(req['map']).strip()]
   cur_map=str(req.get('currentMap') or '').strip() or None
+  warm_classic=bool(req.get('warmClassic'))
+  open_flags=tuple(req.get('openEntranceFlags') or ())
   results=[]
   for mid in maps[:4]:
    _pj.checkpoint()
-   results.append(prefetch_map(mid,current_map=cur_map))
+   r=prefetch_map(mid,current_map=cur_map)
+   if warm_classic and mid and not mid.startswith(('m60_','m61_')):
+    _pj.checkpoint()
+    try:
+     r=dict(r,classicStatus=_prewarm_classic_dungeon(mid,open_flags=open_flags))
+    except MemoryError:
+     raise
+    except Exception as _ex:
+     if _ex.__class__.__name__ in ('Superseded','DeadlineExceeded'):raise
+     r=dict(r,classicStatus='error',classicError=f'{_ex.__class__.__name__}: {_ex}')
+   results.append(r)
   return {
    'state':'prefetched',
    'maps':[r.get('map') for r in results],

@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GuideTestHud;
@@ -60,23 +62,25 @@ static class DetectorResearch {
  }
  public static async Task Preflight(GoalPlan plan){
   if(plan.mode=="manual")throw new Exception("检测尚未准备好：未找到可用的自动验收条件，目标暂不下发。");
-  var psi=new ProcessStartInfo(Path.Combine(Hud.Root,"memory-bin/MemoryProbe.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
-  psi.ArgumentList.Add("--read-only");psi.ArgumentList.Add("--seconds");psi.ArgumentList.Add("1");
-  if(plan.mode==ShopStock.Mode){psi.ArgumentList.Add("--flags");psi.ArgumentList.Add(string.Join(",",ShopStock.Flags(plan.target)));}
-  else if(plan.mode is "flag_true" or "all_flags_true"){psi.ArgumentList.Add("--flags");psi.ArgumentList.Add(plan.target);}
-  using var process=Process.Start(psi)??throw new Exception("检测预检无法启动");
-  var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
-  try{await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));}catch{try{process.Kill();}catch{}throw;}
+  if(plan.mode==ShopStock.Mode)Watch(ShopStock.Flags(plan.target));
+  else if(plan.mode is "flag_true" or "all_flags_true")Watch(plan.target.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries));
   var samples=0;var correctBuild=false;
   var expectedHash=JsonNode.Parse(File.ReadAllText(Path.Combine(Data,"itemlot-detectors.json")))!["exeHash"]!.GetValue<string>();
-  foreach(var line in (await output).Split('\n',StringSplitOptions.RemoveEmptyEntries)){
+  using var cts=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+  using var pipe=new NamedPipeClientStream(".","EldenGuideTelemetry-v1",PipeDirection.In,PipeOptions.Asynchronous);
+  await pipe.ConnectAsync(5000,cts.Token);
+  using var reader=new StreamReader(pipe,Encoding.UTF8,false,65536,leaveOpen:true);
+  while(samples<3&&!cts.IsCancellationRequested){
+   var line=await reader.ReadLineAsync(cts.Token);
+   if(line==null)break;
+   if(line.Length==0)continue;
    using var doc=JsonDocument.Parse(line);var s=doc.RootElement;
    if(s.TryGetProperty("type",out var t)){
     if(t.GetString()=="attachment")correctBuild=s.GetProperty("exeHash").GetString()==expectedHash;
     if(t.GetString()=="sample"&&correctBuild&&DateTimeOffset.UtcNow-s.GetProperty("at").GetDateTimeOffset()<TimeSpan.FromSeconds(3)&&Acceptance.Known(plan,s))samples++;
    }
   }
-  if(process.ExitCode!=0||samples<3)throw new Exception("检测预检未通过：条件尚不能稳定读取。"+await error);
+  if(samples<3)throw new Exception("检测预检未通过：条件尚不能稳定读取。");
   File.AppendAllText(Path.Combine(Hud.Root,"detector-preflight.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,plan.mode,plan.target,samples,correctBuild,result="passed"})+Environment.NewLine);
  }
  public static void Tests(){

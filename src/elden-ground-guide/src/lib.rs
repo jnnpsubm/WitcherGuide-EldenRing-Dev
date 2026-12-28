@@ -15,8 +15,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 mod navigation;
 mod display_surface;
+mod route_visuals;
 mod dx12_renderer;
 mod hud_launcher;
+#[cfg(feature = "ngp-randomizer")]
+mod ngp_randomizer;
+mod memory_telemetry;
 
 const BUILD: &str = "1A3547101327F65D0C76DA2F9190AC0AA66871EA42BAE2AECC61E11A8B597891";
 // 2.7.2.0 (Steam 2026-10-20): bug-fix patch, data unchanged; RVAs via the vendored fromsoftware-rs bundle RVAS_2720.
@@ -65,6 +69,7 @@ pub struct Control {
     #[serde(default="arrow_count")]pub arrow_count:usize,
     #[serde(default)]pub path_dots:bool,
     #[serde(default="default_route_style")]pub route_style:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]pub route_visual_style:Option<String>,
     #[serde(default)]pub springs:Vec<Spring>,
     #[serde(default)]pub ladders:Vec<Ladder>,
     #[serde(default)]pub lifts:Vec<Lift>,
@@ -134,11 +139,14 @@ struct Status {
     dx12_installed:bool, dx12_active:bool, dx12_hook_mode:String, dx12_format:u32, dx12_color_mode:u32, dx12_grace_tris:usize, dx12_grace_tex_native:bool, dx12_present_us:f64, dx12_presents:u64, dx12_error:String,
     dx12_depth_mode:String, dx12_depth_active:bool, dx12_depth_active_res:String,
     dx12_depth_probe_tracked:usize, dx12_depth_probe_untracked_clears:u64, dx12_depth_probe_untracked_om_binds:u64, dx12_depth_probe_last_clear_depth:f32, dx12_depth_probe:Vec<dx12_renderer::DepthProbeEntry>,
+    randomizer_owner:String, randomizer_enabled:bool, randomizer_active:bool, randomizer_tier:String,
+    randomizer_patched_lots:usize, randomizer_enemy_slots:usize, randomizer_samples:Vec<String>,
+    randomizer_error:String, randomizer_ng_cycle:Option<u32>, randomizer_rules_path:String,
 }
 #[derive(Clone)]
 struct Anchor {map:String,block:[f32;3],direction:[f32;3],revision:u64,session:String}
 #[derive(Default)]
-struct Runtime {local_index:usize,local_revision:u64,local_identity:String,using_offline:bool,fine_search:bool,fine_goal:String,held_cues:Vec<([f32;3],[f32;3])>,held_at:Option<Instant>,held_origin:[f32;3],held_goal:String,was_airborne:bool,landing_until:Option<Instant>,walk_cache:HashMap<[i32;6],(bool,u64)>,air_failure:String,live_actions:HashMap<[i32;6],RouteAction>,offline_actions:Vec<RouteAction>,air_cache:HashMap<[i32;6],(bool,u64)>,anchor:Option<Anchor>, frames:u64, last:Option<Instant>, max_us:f64,route:Option<navigation::Search>,route_key:String,route_built:Option<Instant>,route_path:Vec<[f32;3]>,route_target:Option<[f32;3]>,route_expanded:usize,spring_work:Vec<(Spring,[f32;3])>,spring_links:Vec<navigation::Transition>,springs_prepared:bool,rejoin_suffixes:Vec<Vec<[f32;3]>>,player_trail:Vec<[f32;3]>,offline_revision:u64,blocked_frames:usize,loaded_signature:String,edge_cache:HashMap<[i32;6],(Option<[f32;3]>,u64)>}
+struct Runtime {local_index:usize,local_revision:u64,local_identity:String,using_offline:bool,fine_search:bool,fine_goal:String,held_cues:Vec<([f32;3],[f32;3])>,held_at:Option<Instant>,held_origin:[f32;3],held_goal:String,was_airborne:bool,landing_until:Option<Instant>,last_mount_offset:Option<[f32;3]>,walk_cache:HashMap<[i32;6],(bool,u64)>,air_failure:String,live_actions:HashMap<[i32;6],RouteAction>,offline_actions:Vec<RouteAction>,air_cache:HashMap<[i32;6],(bool,u64)>,anchor:Option<Anchor>, frames:u64, last:Option<Instant>, max_us:f64,route:Option<navigation::Search>,route_key:String,route_built:Option<Instant>,route_path:Vec<[f32;3]>,route_target:Option<[f32;3]>,route_expanded:usize,spring_work:Vec<(Spring,[f32;3])>,spring_links:Vec<navigation::Transition>,springs_prepared:bool,rejoin_suffixes:Vec<Vec<[f32;3]>>,player_trail:Vec<[f32;3]>,offline_revision:u64,blocked_frames:usize,loaded_signature:String,edge_cache:HashMap<[i32;6],(Option<[f32;3]>,u64)>,#[cfg(feature = "ngp-randomizer")] ngp_rand:Option<ngp_randomizer::NgpRandomizerRuntime>}
 
 fn log(path:&PathBuf,event:&str){let _=fs::OpenOptions::new().create(true).append(true).open(path.join("native-events.log")).and_then(|mut f|writeln!(f,"{} {}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),event));}
 fn publish(status:&Arc<Mutex<Status>>,value:Status){if let Ok(mut s)=status.try_lock(){*s=value;}}
@@ -427,9 +435,16 @@ enum GraceVariant {
  Ribbon,
  Particles,
  Starry,
+ Visual(route_visuals::Style),
 }
 fn is_grace_style(c:&Control)->bool{matches!(c.route_style.as_str(),"grace_guidance"|"grace_particles"|"starry_grace")}
+// A v45 HUD sends a legacy ribbon plus an optional, presentation-only style.
+fn visual_style(c: &Control) -> Option<route_visuals::Style> {
+ if c.route_style != "grace_guidance" { return None; }
+ route_visuals::Style::parse(c.route_visual_style.as_deref()?)
+}
 fn grace_variant_of(c:&Control)->GraceVariant{
+ if let Some(style) = visual_style(c) { return GraceVariant::Visual(style); }
  match c.route_style.as_str(){
   "grace_particles"=>GraceVariant::Particles,
   "starry_grace"=>GraceVariant::Starry,
@@ -464,6 +479,9 @@ fn world_route_arrow_colored(draw:&mut DrawSink,center:[f32;3],direction:[f32;3]
 // World-locks arc-length U from route start so waves and motes never slide when walking.
 struct GraceSpan {
  points: Vec<[f32; 3]>,
+ // Original sample indices of walk-gap and entrance edges. Keep one
+ // continuous light envelope, but never round across these anchors.
+ pins: Vec<usize>,
  u_offset: f32,
  non_rule: bool,
  smooth: bool,
@@ -579,6 +597,9 @@ fn sample_grace_frame(frames: &[([f32; 3], [f32; 3], [f32; 3], f32, f32, f32)], 
  Some((pos, dir, side, fade))
 }
 fn emit_grace_spans(draw: &mut DrawSink, spans: &[GraceSpan], scale: f32, variant: GraceVariant, s: &mut Status) {
+ if let (DrawSink::Dx(pkt), GraceVariant::Visual(style)) = (&mut *draw, variant) {
+  return route_visuals::emit(pkt, spans, scale, style, s);
+ }
  let particles_only = variant != GraceVariant::Ribbon;
  s.route_arrow_scale = scale;
  let ws = (scale / 0.75).clamp(0.75, 1.45);
@@ -912,21 +933,22 @@ fn traversal_display_path(c:&Control,kind:Option<&str>,a:[f32;3],b:[f32;3])->Opt
  let peak=if kind==Some("spring"){c.springs.iter().find(|spring|(spring.position[0]-a[0]).hypot(spring.position[2]-a[2])<1.&& (spring.position[1]-a[1]).abs()<3.).map(|spring|a[1]+spring.jump_parameter*0.8)}else{None};
  navigation::traversal_cue_path(kind.unwrap_or("drop"),a,b,peak)
 }
-fn push_grace_point(spans: &mut Vec<GraceSpan>, pt: [f32; 3], u_world: f32, non_rule: bool, smooth: bool) {
+fn push_grace_walk_point(spans: &mut Vec<GraceSpan>, pt: [f32; 3], u_world: f32, non_rule: bool, pin: bool) {
  if !finite(pt) { return; }
  if let Some(last) = spans.last_mut() {
-  if last.non_rule == non_rule && last.smooth == smooth {
+  if last.non_rule == non_rule && last.smooth {
    if let Some(&prev) = last.points.last() {
     let gap = length(sub(pt, prev));
-    if gap < 0.03 { return; }
     if gap < 3.6 {
-     last.points.push(pt);
+     if gap >= 0.03 { last.points.push(pt); }
+     let idx=last.points.len()-1;
+     if pin && last.pins.last()!=Some(&idx) { last.pins.push(idx); }
      return;
     }
    }
   }
  }
- spans.push(GraceSpan { points: vec![pt], u_offset: u_world, non_rule, smooth });
+ spans.push(GraceSpan { points: vec![pt], pins: if pin {vec![0]} else {vec![]}, u_offset: u_world, non_rule, smooth:true });
 }
 // Rendering only: no PlayerIns, Havok calls, support probes or competing search.
 fn draw_local_route(draw:&mut DrawSink,block:[f32;3],reference:[f32;3],c:&Control,r:&mut Runtime,s:&mut Status){
@@ -939,6 +961,7 @@ fn draw_local_route(draw:&mut DrawSink,block:[f32;3],reference:[f32;3],c:&Contro
  r.local_identity=identity;r.local_revision=route.revision;
  let Some((index,projected,_))=navigation::local_projection(&route.points,block,previous)else{s.route_state="pickup_within_reach".into();return;};r.local_index=index;
  let grace = is_grace_style(c);
+ let visual = visual_style(c).is_some();
  let mut count=0;let mut mark=0.45;let mut in_transport=false;
  let mut grace_spans:Vec<GraceSpan>=Vec::new();
  let mut u_world:f32 = if grace {
@@ -964,7 +987,7 @@ fn draw_local_route(draw:&mut DrawSink,block:[f32;3],reference:[f32;3],c:&Contro
      }
     }
     if seg_pts.len() >= 2 {
-     grace_spans.push(GraceSpan { points: seg_pts, u_offset: u_world, non_rule, smooth: false });
+     grace_spans.push(GraceSpan { points: seg_pts, pins:vec![], u_offset: u_world, non_rule, smooth: false });
     }
     u_world = seg_u;
    } else {
@@ -983,7 +1006,8 @@ fn draw_local_route(draw:&mut DrawSink,block:[f32;3],reference:[f32;3],c:&Contro
      if length(sub(p, block)) < navigation::ROUTE_PREVIEW {
       let lift = display_surface::walk_offset(c.water_surface_cues, &s.route_coordinate_map, p);
       if lift > 0.951 { s.water_display_arrow_count += 1; s.water_display_max_lift = s.water_display_max_lift.max(lift - 0.95); }
-      push_grace_point(&mut grace_spans, add(world_from_block(p, block, reference), [0., lift, 0.]), u_world, non_rule, true);
+      // Action boundaries (including walk gaps and entrances) stay pinned.
+      push_grace_walk_point(&mut grace_spans, add(world_from_block(p, block, reference), [0., lift, 0.]), u_world, non_rule, visual && action.is_some());
      }
      if grace_len > navigation::ROUTE_PREVIEW * 1.4 { break; }
     }
@@ -1026,7 +1050,7 @@ fn route_arrows(draw:&mut DrawSink,player:&PlayerIns,block:[f32;3],reference:[f3
                         let t = k as f32 / steps as f32;
                         let p = add(edge[0], d.map(|v| v * t));
                         if length(sub(p, block)) <= navigation::ROUTE_PREVIEW {
-                            push_grace_point(&mut spans, add(world_from_block(p, block, reference), [0., 0.95, 0.]), u_acc + len * t, true, true);
+                            push_grace_walk_point(&mut spans, add(world_from_block(p, block, reference), [0., 0.95, 0.]), u_acc + len * t, true, false);
                         }
                     }
                 }
@@ -1118,7 +1142,7 @@ fn route_arrows(draw:&mut DrawSink,player:&PlayerIns,block:[f32;3],reference:[f3
         if unsupported{r.was_airborne=true;}
         if is_grace_style(c) && r.held_cues.len() >= 2 {
             let pts: Vec<[f32; 3]> = r.held_cues.iter().take(c.arrow_count).map(|(p, _)| world_from_block(*p, block, reference)).collect();
-            emit_grace_spans(draw, &[GraceSpan { points: pts, u_offset: 0.0, non_rule: false, smooth: false }], c.arrow_scale / arrow_scale(), grace_variant_of(c), s);
+            emit_grace_spans(draw, &[GraceSpan { points: pts, pins:vec![], u_offset: 0.0, non_rule: false, smooth: false }], c.arrow_scale / arrow_scale(), grace_variant_of(c), s);
         } else {
             for (p,d) in r.held_cues.iter().take(c.arrow_count){world_route_arrow(draw,world_from_block(*p,block,reference),*d,c.arrow_scale/arrow_scale(),s);}
         }
@@ -1165,6 +1189,7 @@ fn route_arrows(draw:&mut DrawSink,player:&PlayerIns,block:[f32;3],reference:[f3
             // never aim straight from the player through the corner to a waypoint.
             if c.path_dots{
                 let grace = is_grace_style(c);
+                let visual = visual_style(c).is_some();
                 let mut count=0;let mut shown=vec![];let mut ground_mark=0.45_f32;
                 let mut grace_spans:Vec<GraceSpan>=Vec::new();let mut u_world=0.0_f32;
                 for pair in preview.windows(2){
@@ -1178,13 +1203,13 @@ fn route_arrows(draw:&mut DrawSink,player:&PlayerIns,block:[f32;3],reference:[f3
                         if let Some(air)=air{
                             if grace {
                                 let pts:Vec<[f32;3]>=air.iter().filter(|p|length(sub(**p,block))<navigation::ROUTE_PREVIEW).map(|p|add(world_from_block(*p,block,reference),[0.,0.75,0.])).collect();
-                                if pts.len()>=2{grace_spans.push(GraceSpan{points:pts,u_offset:u_world,non_rule:false,smooth:false});}
+                                if pts.len()>=2{grace_spans.push(GraceSpan{pins:vec![],points:pts,u_offset:u_world,non_rule:false,smooth:false});}
                             }
                             for (p,d) in navigation::air_arrow_samples(&air,c.arrow_count.saturating_sub(count)){if length(sub(p,block))<navigation::ROUTE_PREVIEW{if !grace{world_route_arrow(draw,add(world_from_block(p,block,reference),[0.,0.7,0.]),d,c.arrow_scale/arrow_scale(),s);}shown.push((add(p,[0.,0.7,0.]),d));count+=1;}}
                         } else {
                             if grace {
                                 let pts:Vec<[f32;3]>=pair.iter().filter(|p|length(sub(**p,block))<navigation::ROUTE_PREVIEW).map(|p|add(world_from_block(*p,block,reference),[0.,0.75,0.])).collect();
-                                if pts.len()>=2{grace_spans.push(GraceSpan{points:pts,u_offset:u_world,non_rule:false,smooth:false});}
+                                if pts.len()>=2{grace_spans.push(GraceSpan{pins:vec![],points:pts,u_offset:u_world,non_rule:false,smooth:false});}
                             }
                             for p in pair{if length(sub(*p,block))<navigation::ROUTE_PREVIEW&&count<c.arrow_count{if !grace{world_route_arrow(draw,add(world_from_block(*p,block,reference),[0.,0.7,0.]),delta,c.arrow_scale/arrow_scale(),s);}shown.push((add(*p,[0.,0.7,0.]),delta));count+=1;}}
                         }
@@ -1194,7 +1219,7 @@ fn route_arrows(draw:&mut DrawSink,player:&PlayerIns,block:[f32;3],reference:[f3
                         // baked polyline does not create a dense arrow at every node.
                         if grace {
                             let steps=((distance/1.5).ceil() as usize).max(1);
-                            for k in 0..=steps{let t=k as f32/steps as f32;let p=add(pair[0],delta.map(|x|x*t));if length(sub(p,block))<navigation::ROUTE_PREVIEW{push_grace_point(&mut grace_spans,add(world_from_block(p,block,reference),[0.,0.95,0.]),u_world+distance*t,false,true);}}
+                            for k in 0..=steps{let t=k as f32/steps as f32;let p=add(pair[0],delta.map(|x|x*t));if length(sub(p,block))<navigation::ROUTE_PREVIEW{push_grace_walk_point(&mut grace_spans,add(world_from_block(p,block,reference),[0.,0.95,0.]),u_world+distance*t,false,visual && kind.is_some());}}
                         }
                         while ground_mark<=distance&&count<c.arrow_count{let t=ground_mark/distance;let p=add(pair[0],delta.map(|x|x*t));if length(sub(p,block))<navigation::ROUTE_PREVIEW{if !grace{world_route_arrow(draw,add(world_from_block(p,block,reference),[0.,0.95,0.]),delta,c.arrow_scale/arrow_scale(),s);}shown.push((add(p,[0.,0.95,0.]),delta));count+=1;}ground_mark+=navigation::GROUND_ARROW_SPACING;}
                         ground_mark-=distance;
@@ -1251,9 +1276,28 @@ fn camera_view_proj() -> Option<([[f32; 4]; 4], [f32; 3], f32, f32)> {
     Some((vp, [m.3.0, m.3.1, m.3.2], n, f))
 }
 
+// Ticket ext-20261214-165217-346dcdfe: prevent 1-frame mount/jump pose or camera glitches from clearing DX12 overlay.
+const DEFAULT_MOUNT_OFFSET: [f32; 3] = [0.0, -1.42, 0.0];
+
+fn resolve_reference_pose(mounted: bool, pos: [f32; 3], mount_pos: [f32; 3], last_mount_offset: &mut Option<[f32; 3]>) -> Option<[f32; 3]> {
+    if !finite(pos) { return None; }
+    if !mounted { return Some(pos); }
+    if finite(mount_pos) && length(sub(mount_pos, pos)) <= 5.0 {
+        *last_mount_offset = Some(sub(mount_pos, pos));
+        return Some(mount_pos);
+    }
+    let offset = last_mount_offset.unwrap_or(DEFAULT_MOUNT_OFFSET);
+    let fallback = add(pos, offset);
+    if finite(fallback) && length(sub(fallback, pos)) <= 5.0 { Some(fallback) } else { None }
+}
+
+fn should_clear_dx12_on_non_dx_frame(state: &str) -> bool {
+    !matches!(state, "invalid_reference_pose" | "no_renderer" | "invalid_draw_buffer")
+}
+
 fn frame(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Status {
     let mut s = frame_inner(input, runtime);
-    if s.backend != "dx12_instanced" {
+    if s.backend != "dx12_instanced" && should_clear_dx12_on_non_dx_frame(&s.state) {
         dx12_renderer::publish_frame(dx12_renderer::FramePacket::default());
     }
     let dt = dx12_renderer::telemetry();
@@ -1275,6 +1319,25 @@ fn frame(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Status {
     s.dx12_depth_probe_untracked_om_binds = dt.depth_probe_untracked_om_binds;
     s.dx12_depth_probe_last_clear_depth = dt.depth_probe_last_clear_depth;
     s.dx12_depth_probe = dt.depth_probe;
+    #[cfg(feature = "ngp-randomizer")]
+    if !STOP.load(Ordering::Relaxed) {
+        if let Some(rand_rt) = runtime.ngp_rand.as_mut() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rand_rt.tick())).is_err() {
+                rand_rt.set_panic_error("ngp_randomizer tick panicked; navigation unaffected".into());
+            }
+            let rt = rand_rt.telemetry();
+            s.randomizer_owner = rt.owner;
+            s.randomizer_enabled = rt.enabled;
+            s.randomizer_active = rt.active;
+            s.randomizer_tier = rt.tier;
+            s.randomizer_patched_lots = rt.patched_lots;
+            s.randomizer_enemy_slots = rt.enemy_slots;
+            s.randomizer_samples = rt.samples;
+            s.randomizer_error = rt.error;
+            s.randomizer_ng_cycle = rt.ng_cycle;
+            s.randomizer_rules_path = rt.rules_path;
+        }
+    }
     s
 }
 
@@ -1284,7 +1347,7 @@ fn frame_inner(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Statu
     let now=Instant::now();if let Some(last)=runtime.last{s.frame_hz=1.0/now.duration_since(last).as_secs_f64().max(0.00001);}runtime.last=Some(now);
     let received=input.try_read().ok().and_then(|v|v.clone());
     let Some(received)=received else{s.state="no_producer".into();return s;};
-    let c=&received.control;s.sequence=c.sequence;s.mode=c.mode.clone();s.route_style=c.route_style.clone();
+    let c=&received.control;s.sequence=c.sequence;s.mode=c.mode.clone();s.route_style=visual_style(c).map_or_else(|| c.route_style.clone(), |style| style.id().to_owned());
     if received.at.elapsed()>Duration::from_millis(1500){s.state="producer_stale".into();return s;}
     if !c.enabled||c.mode=="off"||STOP.load(Ordering::Relaxed){s.state="disabled".into();return s;}
     let Ok(world)=(unsafe{WorldChrMan::instance()}) else{s.state="no_world".into();return s;};
@@ -1295,8 +1358,11 @@ fn frame_inner(input:&Arc<RwLock<Option<Received>>>,runtime:&mut Runtime)->Statu
     s.mounted=modules.ride.is_mounted;
     // PlayerIns.block_position tracks the mount while riding. The rider physics pose
     // sits at the animated saddle, so use the matching mount pose as the reference.
-    let reference=if s.mounted{arr(modules.ride.mount_data.mount_position)}else{pos};s.reference_havok=reference;
-    if !finite(reference)||length(sub(reference,pos))>5.0{s.state="invalid_reference_pose".into();return s;}
+    // During mount/jump transitions mount_position can briefly lag >5 m or become invalid;
+    // fall back to the cached saddle-to-mount offset instead of blinking out the trail.
+    let raw_mount=arr(modules.ride.mount_data.mount_position);
+    let Some(reference)=resolve_reference_pose(s.mounted,pos,raw_mount,&mut runtime.last_mount_offset)else{s.reference_havok=if s.mounted{raw_mount}else{pos};s.state="invalid_reference_pose".into();return s;};
+    s.reference_havok=reference;
     if !valid_map(&s.map)||!finite(pos)||!finite(block)||s.hp<=0||pos.into_iter().any(|v|v.abs()>100000.0){runtime.anchor=None;s.state="invalid_player".into();return s;}
     if let Ok(menu)=unsafe{CSMenuManImp::instance()}{
         let ptr=menu as *const CSMenuManImp as *const u8;
@@ -1453,6 +1519,9 @@ fn start(root:PathBuf) {
         |msg|log(&root,msg),
     )else{return;};
     let mut runtime=Runtime::default();
+    #[cfg(feature = "ngp-randomizer")]
+    { runtime.ngp_rand = Some(ngp_randomizer::NgpRandomizerRuntime::new(root.clone())); }
+    memory_telemetry::start(root.clone(), hash);
     let handle=task.run_recurring(move|_:&FD4TaskData|{
         let start=Instant::now();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||frame(&input,&mut runtime))){
@@ -1508,7 +1577,7 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
  #[test]fn block_lod_rebase_preserves_world_position_and_rejects_other_worlds(){let p=rebase([273.323,88.801,240.108],"m60_10_08_02","m60_43_34_00").unwrap();assert!((p[0]+110.677).abs()<0.001&&(p[2]-112.108).abs()<0.001);assert!(rebase([0.,0.,0.],"m60_43_34_00","m61_43_34_00").is_none());assert!(rebase([0.,0.,0.],"m31_00_00_00","m31_01_00_00").is_none());}
  #[test]fn overworld_tile_crossing_keeps_one_planning_point(){assert_eq!(rebase([127.,30.,0.],"m60_42_33_00","m60_00_00_00"),rebase([-129.,30.,0.],"m60_43_33_00","m60_00_00_00"));}
  #[test]fn marker_mesh_has_vertical_volume_not_a_flat_ring(){let c=[1.,2.,3.];let bottom=sphere_vertex(c,0.2,-std::f32::consts::FRAC_PI_2,0.);let top=sphere_vertex(c,0.2,std::f32::consts::FRAC_PI_2,0.);let side=sphere_vertex(c,0.2,0.,0.);assert!((top[1]-bottom[1]-0.4).abs()<0.001);assert!((side[0]-1.2).abs()<0.001);}
- #[test]fn controls_are_bounded(){let mut c=Control{local_navigation:false,water_surface_cues:false,trial_route:None,combat_hidden:false,dx12_instanced:true,schema:45,session:"test".into(),sequence:1,enabled:true,mode:"probe_ground".into(),anchor_revision:1,depth_mode:None,ray_filter:0,width:0.7,offset:0.03,yaw_offset:0.,ray_above:1.2,ray_below:3.,max_surface_delta:1.3,probe_base_y:0.,targets:vec![],annotations:vec![],arrow_scale:0.55,route_maps:vec![],arrow_count:10,path_dots:false,route_style:default_route_style(),springs:vec![],ladders:vec![],lifts:vec![],offline_route:None};assert!(c.valid());c.width=f32::NAN;assert!(!c.valid());c.width=0.7;c.targets=vec![Target{bounds:None,id:"x".into(),map:"m31_15_00_00".into(),position:[f32::INFINITY,0.,0.],kind:String::new()}];assert!(!c.valid());}
+ #[test]fn controls_are_bounded(){let mut c=Control{local_navigation:false,water_surface_cues:false,trial_route:None,combat_hidden:false,dx12_instanced:true,schema:45,session:"test".into(),sequence:1,enabled:true,mode:"probe_ground".into(),anchor_revision:1,depth_mode:None,ray_filter:0,width:0.7,offset:0.03,yaw_offset:0.,ray_above:1.2,ray_below:3.,max_surface_delta:1.3,probe_base_y:0.,targets:vec![],annotations:vec![],arrow_scale:0.55,route_maps:vec![],arrow_count:10,path_dots:false,route_style:default_route_style(),route_visual_style:None,springs:vec![],ladders:vec![],lifts:vec![],offline_route:None};assert!(c.valid());c.width=f32::NAN;assert!(!c.valid());c.width=0.7;c.targets=vec![Target{bounds:None,id:"x".into(),map:"m31_15_00_00".into(),position:[f32::INFINITY,0.,0.],kind:String::new()}];assert!(!c.valid());}
 }
 #[cfg(test)]mod non_rule_colour_tests{use super::*;
  #[test]fn route_action_reads_non_rule_flag_and_defaults_false(){
@@ -1520,7 +1589,7 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
  const MAP:&str="m32_02_00_00";
  fn rgba(v:F32Vector4)->[f32;4]{[v.0,v.1,v.2,v.3]}
  fn control(annotations:Vec<Annotation>,goal:Option<&str>)->Control{
-  let mut c=Control{local_navigation:true,water_surface_cues:true,trial_route:None,combat_hidden:false,dx12_instanced:true,schema:45,session:"test".into(),sequence:1,enabled:true,mode:"targets".into(),anchor_revision:1,depth_mode:None,ray_filter:94,width:0.7,offset:0.06,yaw_offset:0.,ray_above:1.2,ray_below:3.,max_surface_delta:1.3,probe_base_y:0.,targets:vec![],annotations,arrow_scale:0.4125,route_maps:vec![],arrow_count:256,path_dots:true,route_style:default_route_style(),springs:vec![],ladders:vec![],lifts:vec![],offline_route:None};
+  let mut c=Control{local_navigation:true,water_surface_cues:true,trial_route:None,combat_hidden:false,dx12_instanced:true,schema:45,session:"test".into(),sequence:1,enabled:true,mode:"targets".into(),anchor_revision:1,depth_mode:None,ray_filter:94,width:0.7,offset:0.06,yaw_offset:0.,ray_above:1.2,ray_below:3.,max_surface_delta:1.3,probe_base_y:0.,targets:vec![],annotations,arrow_scale:0.4125,route_maps:vec![],arrow_count:256,path_dots:true,route_style:default_route_style(),route_visual_style:None,springs:vec![],ladders:vec![],lifts:vec![],offline_route:None};
   if let Some(goal)=goal{c.targets=vec![Target{bounds:None,id:goal.into(),map:MAP.into(),position:[0.,0.,0.],kind:"item".into()}];}
   assert!(c.valid());c
  }
@@ -1649,8 +1718,8 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
   let mut pkt=dx12_renderer::FramePacket::default();
   let mut st=Status::default();
   let spans=vec![
-   GraceSpan{points:vec![[0.,1.,0.],[4.,1.,0.],[8.,1.,4.]],u_offset:10.0,non_rule:false,smooth:true},
-   GraceSpan{points:vec![[8.,1.,4.],[8.,12.,4.]],u_offset:20.0,non_rule:true,smooth:false},
+   GraceSpan{pins:vec![],points:vec![[0.,1.,0.],[4.,1.,0.],[8.,1.,4.]],u_offset:10.0,non_rule:false,smooth:true},
+   GraceSpan{pins:vec![],points:vec![[8.,1.,4.],[8.,12.,4.]],u_offset:20.0,non_rule:true,smooth:false},
   ];
   {let mut sink=DrawSink::Dx(&mut pkt);emit_grace_spans(&mut sink,&spans,0.75,GraceVariant::Ribbon,&mut st);}
   assert!(pkt.arrows.is_empty(),"grace mode must not emit cyan arrow instances");
@@ -1667,7 +1736,7 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
  #[test]fn grace_particles_mode_emits_zero_ribbons_and_three_particle_layers(){
   let mut pkt=dx12_renderer::FramePacket::default();
   let mut st=Status::default();
-  let spans=vec![GraceSpan{points:vec![[0.,1.,0.],[4.,1.,0.],[8.,1.,4.],[12.,1.,4.]],u_offset:0.0,non_rule:false,smooth:true}];
+  let spans=vec![GraceSpan{pins:vec![],points:vec![[0.,1.,0.],[4.,1.,0.],[8.,1.,4.],[12.,1.,4.]],u_offset:0.0,non_rule:false,smooth:true}];
   {let mut sink=DrawSink::Dx(&mut pkt);emit_grace_spans(&mut sink,&spans,0.75,GraceVariant::Particles,&mut st);}
   assert!(pkt.arrows.is_empty());
   assert_eq!(pkt.grace_tris.iter().filter(|v|v.uv[3]<0.5).count(),0,"grace_particles must emit 0 ribbon verts");
@@ -1695,8 +1764,8 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
   let mut pkt=dx12_renderer::FramePacket::default();
   let mut st=Status::default();
   let spans=vec![
-   GraceSpan{points:vec![[0.,1.,0.],[5.,1.,0.],[10.,1.,5.],[15.,1.,5.]],u_offset:0.0,non_rule:false,smooth:true},
-   GraceSpan{points:vec![[15.,1.,5.],[15.,9.,5.]],u_offset:20.0,non_rule:true,smooth:false},
+   GraceSpan{pins:vec![],points:vec![[0.,1.,0.],[5.,1.,0.],[10.,1.,5.],[15.,1.,5.]],u_offset:0.0,non_rule:false,smooth:true},
+   GraceSpan{pins:vec![],points:vec![[15.,1.,5.],[15.,9.,5.]],u_offset:20.0,non_rule:true,smooth:false},
   ];
   {let mut sink=DrawSink::Dx(&mut pkt);emit_grace_spans(&mut sink,&spans,0.75,GraceVariant::Starry,&mut st);}
   assert!(pkt.arrows.is_empty(),"starry_grace must not emit cyan arrow instances");
@@ -1724,6 +1793,39 @@ pub unsafe extern "system" fn DllMain(module:usize,reason:u32,_reserved:usize)->
    let a=normalize3(sub(w[1],w[0])).unwrap();
    let b=normalize3(sub(w[2],w[1])).unwrap();
    assert!(dot3(a,b)>0.70,"expected despiked smooth turn, got dot={}",dot3(a,b));
+  }
+ }
+ #[test]
+ fn new_styles_only_change_draw_packets() {
+  let pts=vec![[0.,0.,0.],[2.,0.,0.],[2.,0.,3.],[2.,4.,3.],[6.,4.,3.]];
+  let ladder=RouteAction{from:pts[2],to:pts[3],kind:"ladder".into(),non_rule:false};
+  let mut c=control(vec![],Some("g"));
+  c.targets[0].position=pts[4];
+  c.route_style="grace_guidance".into();
+  c.offline_route=Some(OfflineRoute{goal_id:"g".into(),map:MAP.into(),target:pts[4],points:pts.clone(),
+    revision:42,search_ms:1.75,actions:vec![ladder]});
+  let original=serde_json::to_value(&c.offline_route).unwrap();
+  let mut reference=None;
+  for (id,kind) in [("",0.),("grace_wind",9.),("moonwing",10.),("emberbloom",11.),
+                    ("erdtree_leaf",17.),("spirit_hoof",18.),("storm_hawk",19.),
+                    ("glint_spindle",23.),("spirit_jelly",24.),("magma_serpent",25.),
+                    ("gleam_scarab",26.),("ghost_skiff",27.),("eclipse_halo",28.),
+                    ("cloud_ray",35.),("mirror_rift",36.),("astral_river",37.),
+                    ("future_unknown",0.)] {
+   let mut wire=serde_json::to_value(&c).unwrap();
+   wire["routeVisualStyle"]=serde_json::json!(if id.is_empty(){None}else{Some(id)});
+   let decoded:Control=serde_json::from_value(wire).unwrap();
+   assert!(decoded.valid()&&is_grace_style(&decoded));
+   let mut pkt=dx12_renderer::FramePacket::default();
+   let mut rt=Runtime::default();
+   let mut st=Status{route_coordinate_map:MAP.into(),..Default::default()};
+   draw_local_route(&mut DrawSink::Dx(&mut pkt),[1.9,0.,0.5],[1.9,0.,0.5],&decoded,&mut rt,&mut st);
+   assert!(pkt.grace_tris.iter().any(|v|v.uv[3]==kind),"{id}");
+   assert_eq!(st.route_points,pts);
+   assert_eq!(serde_json::to_value(&decoded.offline_route).unwrap(),original);
+   assert!(st.action_hint.contains("梯子"));
+   let telemetry=(rt.local_index,rt.local_revision,st.route_state,st.route_target,st.action_hint);
+   if let Some(prior)=&reference {assert_eq!(prior,&telemetry);}else{reference=Some(telemetry);}
   }
  }
  #[test]fn draw_local_route_switches_cleanly_between_cyan_and_grace(){
@@ -1867,5 +1969,35 @@ mod startup_order_tests {
         assert!(!iat_body.contains("::instance"), "install_iat_early must never call ::instance()");
         assert!(!iat_body.contains("from_singleton"), "install_iat_early must never touch from_singleton");
         assert!(!iat_body.contains("FromStatic"), "install_iat_early must never touch FromStatic");
+    }
+
+    #[test]
+    fn mount_jump_pose_glitch_falls_back_instead_of_blinking_trail() {
+        let mut cached = None;
+        let pos = [10.0, 20.0, 30.0];
+        let good_mount = [10.0, 18.55, 30.0];
+        assert_eq!(resolve_reference_pose(true, pos, good_mount, &mut cached), Some(good_mount));
+        assert!(cached.is_some());
+        // Sudden 1-frame stale mount_position (>5 m away) or NaN during jump must reuse cached offset.
+        let jumped_pos = [10.5, 22.0, 30.5];
+        let stale_mount = [0.0, 0.0, 0.0];
+        let fb = resolve_reference_pose(true, jumped_pos, stale_mount, &mut cached).expect("fallback pose");
+        assert!((fb[0] - 10.5).abs() < 1e-4 && (fb[1] - 20.55).abs() < 1e-4 && (fb[2] - 30.5).abs() < 1e-4);
+        let nan_fb = resolve_reference_pose(true, jumped_pos, [f32::NAN, 0.0, 0.0], &mut cached).expect("nan fallback");
+        assert!((nan_fb[1] - 20.55).abs() < 1e-4);
+        // Unmounted returns player pos directly.
+        assert_eq!(resolve_reference_pose(false, jumped_pos, stale_mount, &mut cached), Some(jumped_pos));
+        // Non-finite player pos still rejects.
+        assert_eq!(resolve_reference_pose(true, [f32::NAN, 0.0, 0.0], good_mount, &mut cached), None);
+    }
+
+    #[test]
+    fn transient_non_dx_glitches_keep_last_dx12_packet_while_real_hides_clear() {
+        assert!(!should_clear_dx12_on_non_dx_frame("invalid_reference_pose"));
+        assert!(!should_clear_dx12_on_non_dx_frame("no_renderer"));
+        assert!(!should_clear_dx12_on_non_dx_frame("invalid_draw_buffer"));
+        for real_hide in ["disabled", "no_producer", "producer_stale", "no_world", "no_player", "invalid_player", "menu_or_loading", "combat_hidden"] {
+            assert!(should_clear_dx12_on_non_dx_frame(real_hide), "{real_hide} must clear DX12 overlay immediately");
+        }
     }
 }

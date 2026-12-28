@@ -92,7 +92,7 @@ sealed class AutoMonitor:IDisposable {
  // actor baseline (it used to, every few seconds on 2.7.2.0). Only "not a stable character" (title/loading/switch),
  // a process exit or a run of MaxFailures consecutive errors resets everything, as before.
  public const int MaxFailures=20,FlagEvery=4;int failures,samples;DateTime eacChecked;
- readonly Lazy<KillFlags.Catalog?> flags=new(()=>KillFlags.Catalog.Load(Path.Combine(Program.Root,"data","kill-flags.json")));
+ readonly Lazy<KillFlags.Catalog?> flags=new(()=>KillFlags.Catalog.Load(Program.DataFile("kill-flags.json")));
  public KillFlags.Catalog? Flags=>flags.Value;
  public bool Attached=>game!=null;
  public AutoMonitor(){Events.FlagName=id=>Flags?.Names.GetValueOrDefault(id);}

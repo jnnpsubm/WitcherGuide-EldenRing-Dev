@@ -295,6 +295,76 @@ static class GuideChoiceTests {
     }
     if(d.kind!="active"||d.step?.id!="g.step3")throw new Exception("f3e33be4 skip expected g.step3, got "+d.kind+"/"+d.step?.id);
    }
+   // 2026-12-10 Dragon Communion Priestess better-ending choice (dragon-priestess-concoction):
+   // (a) undecided pre-Bayle pauses choice_pending right after first-talk;
+   // (b) choosing concoction -> give-concoction (2049399722) -> post-Bayle florissax-dragonbolt (400702) -> florissax-ash (400700), excluding 400704;
+   // (c) choosing no-concoction -> skips give-concoction -> post-Bayle skips 400702/400700 and dispatches 400704;
+   // (d) Bayle already dead (2054390800=true) without feeding (2049399722=false) NEVER prompts choice_pending and directly dispatches 400704;
+   // (e) Thiollier dead/gone (4463=true) without concoction (400630=false) marks give-concoction unavailable via requires without prompting.
+   {
+    var dpGroup=new GuideChoice("dragon-priestess-concoction","龙飨大祭坛：夜晚喂休里耶的秘药（龙娘存活结局），还是不喂秘药","击败贝勒前决定",new(){
+     new("concoction","夜晚喂休里耶的秘药","龙娘存活更好结局","2049399722",new[]{"2049399722","400702","400700"}),
+     new("no-concoction","不喂秘药","女巫心脏＋花岩槌","400704")
+    });
+    var mP03=new GuideModule("dlc.zy.p03.a","p03",new[]{"m61_48_43_00"},true,"",new(){
+     S("npc.thiollier.concoction","400630") with{unavailableIf=new[]{"4463"}}
+    });
+    var mP08=new GuideModule("dlc.zy.p08.a","p08",new[]{"m61_49_39_00"},true,"",new(){
+     S("npc.dragon-priestess.first-talk","2049399728") with{unavailableIf=new[]{"2054390800"}},
+     S("npc.dragon-priestess.give-concoction","2049399722") with{requires=new[]{"npc.dragon-priestess.first-talk","npc.thiollier.concoction"},choice=new("dragon-priestess-concoction","concoction"),unavailableIf=new[]{"2054390800"}},
+     S("native.pickup.2049387020","2049387020")
+    });
+    var mP11c=new GuideModule("dlc.zy.p11.c","p11c",new[]{"m61_54_39_00"},true,"",new(){S("boss.2054390800","2054390800")});
+    var mP11d=new GuideModule("dlc.zy.p11.d","p11d",new[]{"m61_49_39_00"},true,"",new(){
+     S("npc.dragon-priestess.florissax-dragonbolt","400702") with{requires=new[]{"boss.2054390800","npc.dragon-priestess.give-concoction"},choice=new("dragon-priestess-concoction","concoction"),unavailableWhenAll=new[]{"2054390800","!2049399722"}},
+     S("npc.dragon-priestess.florissax-ash","400700") with{requires=new[]{"npc.dragon-priestess.florissax-dragonbolt"},choice=new("dragon-priestess-concoction","concoction"),unavailableWhenAll=new[]{"2054390800","!2049399722"}},
+     S("native.pickup.400704","400704") with{requires=new[]{"boss.2054390800","npc.dragon-priestess.first-talk"},unavailableIf=new[]{"2049399722"}}
+    });
+    var mAfter=new GuideModule("dlc.after","after",new[]{"m61_49_39_00"},true,"",new(){S("dlc.after.next","999999")});
+    var dpLib=new GuideLibrary(1,"dp",new(){new("dp","dp","","","",new[]{"dlc.zy.p03.a","dlc.zy.p08.a","dlc.zy.p11.c","dlc.zy.p11.d","dlc.after"})},new(){mP03,mP08,mP11c,mP11d,mAfter},choices:new(){dpGroup});
+    JsonElement DpSample(bool f400630=true,bool f4463=false,bool fFirst=true,bool fFed=false,bool f2020=false,bool fBayle=false,bool f400702=false,bool f400700=false,bool f400704=false){
+     var fl=new Dictionary<string,bool>{
+      {"400630",f400630},{"4463",f4463},{"2049399728",fFirst},{"2049399722",fFed},
+      {"2049387020",f2020},{"2054390800",fBayle},{"400702",f400702},{"400700",f400700},{"400704",f400704},{"999999",false}
+     };
+     return JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(tick++*200),hp=100,map="m61_49_39_00",flags=fl});
+    }
+    // (a)+(b) Concoction branch end-to-end
+    var gCon=new FixedGuide(dpLib,Path.Combine(temp,"dp-concoction.json"));gCon.Initialize(0,"m61_49_39_00",null);gCon.SelectModule("dlc.zy.p08.a");
+    d=Feed(gCon,()=>DpSample());
+    if(d.kind!="choice_pending"||gCon.PendingChoice?.id!="dragon-priestess-concoction")throw new Exception("dp (a): expected dragon-priestess-concoction choice_pending, got "+d.kind+"/"+d.step?.id);
+    if(!gCon.Choose("dragon-priestess-concoction","concoction",0))throw new Exception("dp (b): Choose(concoction) failed");
+    d=Feed(gCon,()=>DpSample());
+    if(d.kind!="active"||d.step?.id!="npc.dragon-priestess.give-concoction"||Hud.ResolveVisibleChoiceGroup(gCon,d.step,false)?.id!="dragon-priestess-concoction")throw new Exception("dp (b): expected give-concoction with switchable radios, got "+d.kind+"/"+d.step?.id);
+    // Feeding locks choice, hides switchable radios, advances to 2049387020
+    d=Feed(gCon,()=>DpSample(fFed:true));
+    if(d.kind!="active"||d.step?.id!="native.pickup.2049387020"||gCon.ChoiceDecidedByFlag("dragon-priestess-concoction")!="concoction"||Hud.ResolveVisibleChoiceGroup(gCon,d.step,false)!=null)throw new Exception("dp (b): feeding 2049399722 did not lock concoction & advance: "+d.kind+"/"+d.step?.id);
+    // Post-Bayle: 400702 -> 400700 -> advances cleanly into dlc.after.next (400704 excluded, zero stall!)
+    d=Feed(gCon,()=>DpSample(fFed:true,f2020:true,fBayle:true));
+    if(d.kind!="active"||d.step?.id!="npc.dragon-priestess.florissax-dragonbolt")throw new Exception("dp (b): post-Bayle expected florissax-dragonbolt, got "+d.kind+"/"+d.step?.id);
+    d=Feed(gCon,()=>DpSample(fFed:true,f2020:true,fBayle:true,f400702:true));
+    if(d.kind!="active"||d.step?.id!="npc.dragon-priestess.florissax-ash")throw new Exception("dp (b): post-400702 expected florissax-ash, got "+d.kind+"/"+d.step?.id);
+    d=Feed(gCon,()=>DpSample(fFed:true,f2020:true,fBayle:true,f400702:true,f400700:true));
+    if(d.kind!="active"||d.step?.id!="dlc.after.next")throw new Exception("dp (b): post-400700 did not advance cleanly to dlc.after.next (400704 leaked): "+d.kind+"/"+d.step?.id);
+    // (c) No-concoction branch end-to-end
+    var gNo=new FixedGuide(dpLib,Path.Combine(temp,"dp-no-concoction.json"));gNo.Initialize(0,"m61_49_39_00",null);gNo.SelectModule("dlc.zy.p08.a");
+    d=Feed(gNo,()=>DpSample());
+    if(!gNo.Choose("dragon-priestess-concoction","no-concoction",0))throw new Exception("dp (c): Choose(no-concoction) failed");
+    d=Feed(gNo,()=>DpSample());
+    if(d.kind!="active"||d.step?.id!="native.pickup.2049387020")throw new Exception("dp (c): no-concoction did not skip give-concoction: "+d.kind+"/"+d.step?.id);
+    d=Feed(gNo,()=>DpSample(f2020:true,fBayle:true));
+    if(d.kind!="active"||d.step?.id!="native.pickup.400704")throw new Exception("dp (c): post-Bayle no-concoction expected 400704, got "+d.kind+"/"+d.step?.id);
+    d=Feed(gNo,()=>DpSample(f2020:true,fBayle:true,f400704:true));
+    if(d.kind!="active"||d.step?.id!="dlc.after.next"||gNo.ChoiceDecidedByFlag("dragon-priestess-concoction")!="no-concoction")throw new Exception("dp (c): 400704 did not lock no-concoction & advance: "+d.kind+"/"+d.step?.id);
+    // (d) Post-Bayle existing save (undecided, Bayle dead, never fed): zero bogus prompt, directly dispatches 400704
+    var gLate=new FixedGuide(dpLib,Path.Combine(temp,"dp-late.json"));gLate.Initialize(0,"m61_49_39_00",null);gLate.SelectModule("dlc.zy.p11.d");
+    d=Feed(gLate,()=>DpSample(f2020:true,fBayle:true,fFed:false));
+    if(d.kind!="active"||d.step?.id!="native.pickup.400704"||gLate.PendingChoice!=null)throw new Exception("dp (d): post-Bayle undecided save did not dispatch 400704 directly: "+d.kind+"/"+d.step?.id);
+    // (e) Thiollier dead/gone (4463=true) without concoction: give-concoction unavailable via requires, advances to 2049387020 without prompting
+    var gMiss=new FixedGuide(dpLib,Path.Combine(temp,"dp-thiollier-dead.json"));gMiss.Initialize(0,"m61_49_39_00",null);gMiss.SelectModule("dlc.zy.p08.a");
+    d=Feed(gMiss,()=>DpSample(f400630:false,f4463:true));
+    if(d.kind!="active"||d.step?.id!="native.pickup.2049387020"||gMiss.PendingChoice!=null)throw new Exception("dp (e): missed Thiollier still prompted or blocked: "+d.kind+"/"+d.step?.id);
+   }
    // Library validation.
    void Bad(GuideLibrary bad,string what){try{FixedGuide.Validate(bad);}catch(Exception){return;}throw new Exception("Library validation accepted "+what);}
    Bad(L(new(){S("pre","1")},new(){potGroup with{defaultOptionBelowMinClearCount=null}}),"minClearCount without defaultOptionBelowMinClearCount");

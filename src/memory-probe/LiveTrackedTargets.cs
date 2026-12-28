@@ -401,6 +401,106 @@ sealed class LiveTrackedTargets {
   var s7Dead=ObserveNode(Read,world,node,"m60_49_54_00",pBlock,pHavok);
   if(s7Dead.state!="dead"||s7Dead.entityId!=1249540300u)throw new Exception("CSChrDataModule killed enemy (hp=0) not reported dead");
 
-  Console.WriteLine("7 live tracked target reader, HP state, and identity checks passed");
+  // 8. DumpNearbyEntities enumerates loaded ChrSets, sorts by distance, and respects maxRadius & maxCount
+  mem=new(baseline);
+  I64(mod1+ModulesDataOffset,data1);I64(data1+DataOwnerOffset,chr1);
+  I32Put(data1+DataHpOffset,850);I32Put(data1+DataMaxHpOffset,1200);
+  var dumpAll=DumpNearbyEntities(Read,world,"m60_49_54_00",pBlock,pHavok,200f,64,"req-1");
+  if(dumpAll.entities.Length!=2||dumpAll.entities[0].entityId!=1249540300u||dumpAll.entities[0].hp!=850||dumpAll.entities[0].maxHp!=1200||dumpAll.entities[1].entityId!=1249540301u)
+   throw new Exception("DumpNearbyEntities failed to enumerate/sort both mock entities");
+  var dumpOne=DumpNearbyEntities(Read,world,"m60_49_54_00",pBlock,pHavok,200f,1,"req-2");
+  if(dumpOne.entities.Length!=1||!dumpOne.truncated)throw new Exception("DumpNearbyEntities maxCount/truncated check failed");
+  var dumpTight=DumpNearbyEntities(Read,world,"m60_49_54_00",pBlock,pHavok,47f,64,"req-3");
+  if(dumpTight.entities.Length!=1||dumpTight.entities[0].entityId!=1249540300u)throw new Exception("DumpNearbyEntities radius filter failed");
+
+  Console.WriteLine("7 live tracked target reader, HP state, identity checks + DumpNearbyEntities checks passed");
+ }
+
+ internal sealed record NearbyEntity(uint entityId,int npcId,int? hp,int? maxHp,bool isDead,byte loadStatus,string map,float[] worldPos,float distanceM);
+ internal sealed record NearbyEntitiesDump(string schema,string? id,DateTimeOffset at,string map,float[] playerWorld,float radius,int scanned,bool truncated,NearbyEntity[] entities);
+
+ static void CollectChrSetEntries(Func<long,int,byte[]> read,long chrSet,List<long> entries,HashSet<long> seenEntries){
+  if(!Pointer(chrSet))return;
+  var mapBase=chrSet+ChrSetEntityMapOffset;
+  var head=P(read,mapBase+0x08);
+  if(!Pointer(head))return;
+  var size=U64(read,mapBase+0x10);
+  if(size==0||size>50000)return;
+  var root=P(read,head+0x08);
+  if(!Pointer(root)||root==head)return;
+  var stack=new Stack<long>();
+  var seenNodes=new HashSet<long>();
+  stack.Push(root);
+  while(stack.Count>0&&seenNodes.Count<50000&&entries.Count<100000){
+   var cur=stack.Pop();
+   if(!Pointer(cur)||cur==head||!seenNodes.Add(cur))continue;
+   byte[] node;
+   try{node=read(cur,0x30);}catch{continue;}
+   if(node[0x19]!=0)continue;
+   var entry=BitConverter.ToInt64(node,0x28);
+   if(Pointer(entry)&&seenEntries.Add(entry))entries.Add(entry);
+   var left=BitConverter.ToInt64(node,0x00);
+   var right=BitConverter.ToInt64(node,0x10);
+   if(Pointer(right)&&right!=head)stack.Push(right);
+   if(Pointer(left)&&left!=head)stack.Push(left);
+  }
+ }
+
+ internal static NearbyEntitiesDump DumpNearbyEntities(Func<long,int,byte[]> read,long worldChrMan,string currentMap,float[] playerBlock,float[] playerReferenceHavok,float maxRadius=200f,int maxCount=64,string? requestId=null){
+  maxRadius=float.IsFinite(maxRadius)?Math.Clamp(maxRadius,10f,500f):200f;
+  maxCount=Math.Clamp(maxCount,1,256);
+  var pWorld=ToWorld(currentMap,playerBlock);
+  var entryPtrs=new List<long>();
+  var seenEntries=new HashSet<long>();
+  var visitedSets=new HashSet<long>();
+  var openSet=worldChrMan+OpenFieldChrSetOffset;
+  if(visitedSets.Add(openSet))try{CollectChrSetEntries(read,openSet,entryPtrs,seenEntries);}catch{}
+  try{
+   var count=Math.Min(U32(read,worldChrMan+ChrSetHolderCountOffset),(uint)MaxChrSets);
+   if(count>0){
+    var ptrBytes=read(worldChrMan+ChrSetsOffset,(int)count*8);
+    for(int i=0;i<count;i++){
+     var chrSet=BitConverter.ToInt64(ptrBytes,i*8);
+     if(!Pointer(chrSet)||!visitedSets.Add(chrSet))continue;
+     try{CollectChrSetEntries(read,chrSet,entryPtrs,seenEntries);}catch{}
+    }
+   }
+  }catch{}
+  var seenChr=new HashSet<long>();
+  var found=new List<NearbyEntity>();
+  int scanned=0;
+  foreach(var entry in entryPtrs){
+   scanned++;
+   try{
+    var eb=read(entry,0x10);
+    var chr=BitConverter.ToInt64(eb,0);
+    var loadStatus=eb[8];
+    if(!Pointer(chr)||loadStatus==0||loadStatus>4||!seenChr.Add(chr))continue;
+    var eid=U32(read,chr+ChrInsEventEntityIdOffset);
+    var npcId=I32(read,chr+ChrInsNpcIdOffset);
+    if(npcId<0||npcId>99999999)continue;
+    var modules=P(read,chr+ChrInsModulesOffset);
+    if(!Pointer(modules))continue;
+    int? hp=null,maxHp=null;bool isDead=false;
+    var dataMod=P(read,modules+ModulesDataOffset);
+    if(Pointer(dataMod)&&P(read,dataMod+DataOwnerOffset)==chr){
+     var h=I32(read,dataMod+DataHpOffset);var mh=I32(read,dataMod+DataMaxHpOffset);
+     if(mh>=0&&mh<=5_000_000&&h>=-1_000_000&&h<=mh+100_000){hp=h;maxHp=mh;isDead=mh>0&&h<=0;}
+    }
+    var physics=P(read,modules+ModulesPhysicsOffset);
+    if(!Pointer(physics)||P(read,physics+PhysicsOwnerOffset)!=chr)continue;
+    var havok=Vec(read(physics+PhysicsPositionOffset,12));
+    var ec=read(entry,0x10);
+    if(BitConverter.ToInt64(ec,0)!=chr||ec[8]!=loadStatus||U32(read,chr+ChrInsEventEntityIdOffset)!=eid||P(read,chr+ChrInsModulesOffset)!=modules||P(read,modules+ModulesPhysicsOffset)!=physics||P(read,physics+PhysicsOwnerOffset)!=chr)continue;
+    var wp=ConvertHavokToWorld(currentMap,playerBlock,playerReferenceHavok,havok);
+    float dx=wp[0]-pWorld[0],dy=wp[1]-pWorld[1],dz=wp[2]-pWorld[2];
+    float dist=MathF.Sqrt(dx*dx+dy*dy+dz*dz);
+    if(!float.IsFinite(dist)||dist>maxRadius)continue;
+    found.Add(new NearbyEntity(eid,npcId,hp,maxHp,isDead,loadStatus,currentMap,new[]{MathF.Round(wp[0],2),MathF.Round(wp[1],2),MathF.Round(wp[2],2)},MathF.Round(dist,2)));
+   }catch{}
+  }
+  var ordered=found.OrderBy(e=>e.distanceM).ToArray();
+  bool truncated=ordered.Length>maxCount;
+  return new NearbyEntitiesDump("nearby-entities/v1",requestId,DateTimeOffset.UtcNow,currentMap,new[]{MathF.Round(pWorld[0],2),MathF.Round(pWorld[1],2),MathF.Round(pWorld[2],2)},maxRadius,scanned,truncated,truncated?ordered[..maxCount]:ordered);
  }
 }

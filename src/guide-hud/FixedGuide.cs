@@ -20,7 +20,7 @@ sealed record GuideLibrary(int schemaVersion,string defaultGuideId,List<GuidePro
 sealed record StepChoice(string group,string option);
 sealed record ChoiceOption(string id,string title,string summary,string decidedByFlag,string[]? decidedByAnyFlags=null);
 sealed record GuideChoice(string id,string title,string warning,List<ChoiceOption> options,int? minClearCount=null,string? defaultOptionBelowMinClearCount=null);
-sealed record FixedProgress(string guideId,string moduleId,int? slot,string? preferredStep,List<string>? pendingReviews=null,string? returnAfterStep=null,string? returnToModule=null,List<string>? storyAcknowledgements=null,string? returnToStep=null,List<string>? deferredVisitModules=null,List<string>? manualSkips=null,List<string>? observedArrivals=null,List<string>? appliedRelocations=null,Dictionary<string,string>? choices=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? activeCollectionCatchUp=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? clearCount=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? disabledCategories=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? releasedRevisits=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? moduleConfirmedDone=null);
+sealed record FixedProgress(string guideId,string moduleId,int? slot,string? preferredStep,List<string>? pendingReviews=null,string? returnAfterStep=null,string? returnToModule=null,List<string>? storyAcknowledgements=null,string? returnToStep=null,List<string>? deferredVisitModules=null,List<string>? manualSkips=null,List<string>? observedArrivals=null,List<string>? appliedRelocations=null,Dictionary<string,string>? choices=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? activeCollectionCatchUp=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? clearCount=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? disabledCategories=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? releasedRevisits=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] List<string>? moduleConfirmedDone=null,[property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? preferredStepOrderHash=null);
 // fb 20261014-131739: a module moved later in the guide order must not leave saved progress parked at its new (later) position.
 sealed record ModuleRelocation(string id,string moduleId,string resumeAt);
 sealed record FixedDecision(string kind,GuideStep? step,int completed,int total,int unresolved,List<GuideStep> next,string message);
@@ -50,6 +50,23 @@ sealed partial class FixedGuide {
  internal IReadOnlyDictionary<string,GuideStep> StepsById=>stepsById;
  internal IReadOnlySet<string> ProfileModuleSet=>profileModuleSets[progress.guideId];
  internal bool IsManuallySkipped(string stepId)=>progress.manualSkips is {Count:>0} skips&&skips.Contains(stepId);
+ // Ticket 5f4dcec8: verify whether a completed TodoEntry still matches the currently loaded save (same-slot snapshot rollback protection)
+ internal bool? LiveCompletionState(GuideStep step,JsonElement sample){
+  if(IsManuallySkipped(step.id))return true;
+  if(stable.TryGetValue(step.id,out var settled))return settled;
+  if(step.plan!=null&&step.detectorReady&&sample.ValueKind==JsonValueKind.Object&&Acceptance.Known(step.plan,sample))
+   return Acceptance.Matches(step.plan,sample);
+  return null;
+ }
+ internal bool IsStrictlyFutureModuleStep(GuideStep step){
+  if(!stepOwnerById.TryGetValue(step.id,out var owner))return false;
+  var ownerIdx=ProfileModuleIndex(owner.id);
+  var curIdx=ProfileModuleIndex(Module.id);
+  if(ownerIdx<0||curIdx<0||ownerIdx<=curIdx)return false;
+  if(progress.returnToModule is string retMod&&ProfileModuleIndex(retMod) is int retIdx&&retIdx>=ownerIdx)return false;
+  if(step.trackAcrossChapters)return false;
+  return true;
+ }
  int ProfileModuleIndex(string moduleId)=>profileModuleIndices[progress.guideId].TryGetValue(moduleId,out var idx)?idx:-1;
  bool ProfileContainsModule(string moduleId)=>profileModuleSets[progress.guideId].Contains(moduleId);
  public GuideProfile Profile=>guidesById[progress.guideId];
@@ -64,6 +81,14 @@ sealed partial class FixedGuide {
  readonly HashSet<string> sessionConfirmedCompleted=new();   // R219 Ticket 560db0db: survives >3s Reset() across death/save-reload screens so flag rollbacks clear stale preferredStep
  readonly Dictionary<string,string> revisitHold=new();   // due revisit step -> module the player was working in when it became due
  readonly HashSet<string> executionGoals=new();
+ string? sessionOverrideStepId;
+ public string? SessionOverrideStepId=>sessionOverrideStepId;
+ public bool SetSessionOverride(string? stepId){
+  if(string.IsNullOrEmpty(stepId)){sessionOverrideStepId=null;return true;}
+  if(!stepsById.TryGetValue(stepId,out var st)||!PublishedDefinition(st))return false;
+  sessionOverrideStepId=stepId;
+  return true;
+ }
  public GuideStep? LastDispatchedStep=>lastDispatchedStep;
  GuideStep? lastDispatchedStep;
  public static bool IsRemoteWorld(JsonElement sample)=>sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("session",out var ses)&&ses.ValueKind==JsonValueKind.Object&&ses.TryGetProperty("remote",out var rem)&&rem.ValueKind==JsonValueKind.True;
@@ -112,9 +137,9 @@ sealed partial class FixedGuide {
    completedPoolOrderByGuide[g.id]=poolOrder;
   }
   var profile=guidesById[library.defaultGuideId];progress=new(profile.id,profile.modules[0],null,null);
-  if(file!=null)try{var saved=JsonSerializer.Deserialize<FixedProgress>(File.ReadAllText(file));if(saved!=null){var relocated=Relocate(saved);if(library.guides.Any(x=>x.id==relocated.guideId&&x.modules.Contains(relocated.moduleId)))progress=relocated;}}catch{}
-  if(file!=null)try{var savedSlots=JsonSerializer.Deserialize<Dictionary<int,FixedProgress>>(File.ReadAllText(file+".slots.json"));if(savedSlots!=null)foreach(var pair in savedSlots)if(pair.Key is >=0 and <=9&&pair.Value.slot==pair.Key){var relocated=Relocate(pair.Value);if(library.guides.Any(g=>g.id==relocated.guideId&&g.modules.Contains(relocated.moduleId)))slotProgress[pair.Key]=relocated;}}catch{}
-  if(progress.slot is int migrated){if(slotProgress.TryGetValue(migrated,out var own))progress=own;else slotProgress[migrated]=progress;}progress=Relocate(progress);foreach(var k in slotProgress.Keys.ToList())slotProgress[k]=Relocate(slotProgress[k]);
+  if(file!=null)try{var saved=JsonSerializer.Deserialize<FixedProgress>(File.ReadAllText(file));if(saved!=null){var relocated=Relocate(saved);if(library.guides.Any(x=>x.id==relocated.guideId&&x.modules.Contains(relocated.moduleId)))progress=ReconcilePreferredStepOrder(relocated);}}catch{}
+  if(file!=null)try{var savedSlots=JsonSerializer.Deserialize<Dictionary<int,FixedProgress>>(File.ReadAllText(file+".slots.json"));if(savedSlots!=null)foreach(var pair in savedSlots)if(pair.Key is >=0 and <=9&&pair.Value.slot==pair.Key){var relocated=Relocate(pair.Value);if(library.guides.Any(g=>g.id==relocated.guideId&&g.modules.Contains(relocated.moduleId)))slotProgress[pair.Key]=ReconcilePreferredStepOrder(relocated);}}catch{}
+  if(progress.slot is int migrated){if(slotProgress.TryGetValue(migrated,out var own))progress=own;else slotProgress[migrated]=progress;}progress=ReconcilePreferredStepOrder(Relocate(progress));foreach(var k in slotProgress.Keys.ToList())slotProgress[k]=ReconcilePreferredStepOrder(Relocate(slotProgress[k]));
   InitCollectionFilter(file!=null?Path.GetDirectoryName(file):null,collectionCatalogOverride,defaultDisabledCategories);
  }
  // Claude 2026-11-03 (Codex ACC-C30 URGENT 19:42Z): saved records are relocated BEFORE the membership check, so a record parked on a module
@@ -123,7 +148,16 @@ sealed partial class FixedGuide {
  // Claude 2026-11-03 (ticket 20261103-134537): a relocation also ends a catch-up / revisit in progress (slot 3 was taken from inside the
  // catacomb to the forge; relocated back, a kept returnToModule would have blocked every later catch-up for good).
  // Progress saved before a relocation existed and parked on the moved module resumes at the module that now follows its old position. Applied once per record; Save() marks records so a later legitimate arrival is never moved back.
- FixedProgress Relocate(FixedProgress p){foreach(var r in Library.relocations??new()){if(p.appliedRelocations?.Contains(r.id)??false)continue;var g=Library.guides.SingleOrDefault(x=>x.id==p.guideId);if(p.moduleId==r.moduleId&&g!=null&&g.modules.Contains(r.resumeAt))p=p with{moduleId=r.resumeAt,preferredStep=null,returnToModule=null,returnAfterStep=null,returnToStep=null,moduleConfirmedDone=null};p=p with{appliedRelocations=(p.appliedRelocations??new()).Append(r.id).ToList()};}return p;}
+ // User 2026-12-22: saved progress binds to completed steps, not an uncompleted goal pinned under an older module order.
+ // Drop preferredStep on load whenever its module order hash is missing (legacy pre-v0.2.34 save/snapshot) or differs from current library.json.
+ static string ModuleOrderHash(GuideModule m)=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(m.id+"\n"+string.Join("\n",m.steps.Select(s=>s.id))))).Substring(0,16).ToLowerInvariant();
+ FixedProgress ReconcilePreferredStepOrder(FixedProgress p){
+  if(p.preferredStep==null)return p.preferredStepOrderHash==null?p:p with{preferredStepOrderHash=null};
+  if(!modulesById.TryGetValue(p.moduleId,out var mod))return p with{preferredStep=null,preferredStepOrderHash=null};
+  var hash=ModuleOrderHash(mod);
+  return string.Equals(p.preferredStepOrderHash,hash,StringComparison.Ordinal)?p:p with{preferredStep=null,preferredStepOrderHash=null};
+ }
+ FixedProgress Relocate(FixedProgress p){foreach(var r in Library.relocations??new()){if(p.appliedRelocations?.Contains(r.id)??false)continue;var g=Library.guides.SingleOrDefault(x=>x.id==p.guideId);if(p.moduleId==r.moduleId&&g!=null&&g.modules.Contains(r.resumeAt))p=p with{moduleId=r.resumeAt,preferredStep=null,preferredStepOrderHash=null,returnToModule=null,returnAfterStep=null,returnToStep=null,moduleConfirmedDone=null};p=p with{appliedRelocations=(p.appliedRelocations??new()).Append(r.id).ToList()};}return p;}
  public static GuideLibrary Load()=>JsonSerializer.Deserialize<GuideLibrary>(File.ReadAllText(Path.Combine(Hud.Root,"data/guides/library.json")))??throw new Exception("固定攻略库为空");
  public static void Validate(GuideLibrary l){
   if(l.schemaVersion!=1||l.guides.Count==0||l.modules.Count==0)throw new Exception("攻略库格式错误");
@@ -185,7 +219,7 @@ sealed partial class FixedGuide {
   if(initialized&&progress.slot==slot)return;
   var switched=progress.slot!=slot;
   if(switched){
-   revisitHold.Clear();sessionConfirmedCompleted.Clear();freshCharSamples=0;
+   revisitHold.Clear();sessionConfirmedCompleted.Clear();sessionOverrideStepId=null;freshCharSamples=0;
    if(progress.slot is int prior){slotProgress[prior]=progress;Save();}
    if(slotProgress.TryGetValue(current,out var own))progress=own;
    else{var profile=Library.guides.Single(p=>p.id==Library.defaultGuideId);progress=new(profile.id,profile.modules[0],current,null);ApplyDefaultDisabledIfUnset();}
@@ -198,7 +232,7 @@ sealed partial class FixedGuide {
   if(progress.slot is not int current)return false;
   if(file!=null)File.WriteAllText(file+".reset-"+DateTime.UtcNow.ToString("yyyyMMddHHmmssfff")+".json",JsonSerializer.Serialize(progress));
   DoorTopology.ClearSlot(current);
-  revisitHold.Clear();
+  revisitHold.Clear();sessionOverrideStepId=null;
   var targetProfile=guideIdOverride!=null?Library.guides.Single(g=>g.id==guideIdOverride):Profile;
   progress=new(targetProfile.id,targetProfile.modules[0],current,null,clearCount:clearCountOverride??progress.clearCount,disabledCategories:progress.disabledCategories);RebuildCategoryProtection();initialized=true;ResetDetectedSession();NewlyCompleted.Clear();Save();return true;
  }
@@ -264,6 +298,7 @@ sealed partial class FixedGuide {
   var pending=new Stack<GuideStep>();
   var modSet=profileModuleSets[progress.guideId];
   foreach(var c in EligibleCollectionCatchUps())foreach(var id in c.stepIds)pending.Push(stepsById[id]);
+  if(sessionOverrideStepId is string ovWatchId&&stepsById.TryGetValue(ovWatchId,out var ovWatchStep))pending.Push(ovWatchStep);
   foreach(var s in phasedSteps)pending.Push(s);
   foreach(var m in WindowModules())foreach(var s in m.steps)pending.Push(s);
   foreach(var s in trackedStepsByGuide[progress.guideId])pending.Push(s);
@@ -289,11 +324,31 @@ sealed partial class FixedGuide {
  public string ReturnHint=>progress.returnToModule!=null&&ProfileContainsModule(progress.returnToModule)?"完成当前回访后，恢复："+modulesById[progress.returnToModule].title:"";
  public void ScheduleReturn(string afterStep,string moduleId,string? returnStep=null){if(!Profile.modules.Contains(moduleId)||!Module.steps.Any(s=>s.id==afterStep))throw new Exception("回访计划引用无效");progress=progress with{returnAfterStep=afterStep,returnToModule=moduleId,returnToStep=returnStep};Save();}
  public bool BloodstainViewed=>stable.GetValueOrDefault("story:rogier-bloodstain");
+ public bool RogierMargitSummonStuck=>stable.GetValueOrDefault("story:rogier-margit-summon-stuck");
  public static IEnumerable<string> GuardFlags(GuideStep s)=>(s.unavailableIf??Array.Empty<string>()).Concat(s.unavailableUnless??Array.Empty<string>()).Concat(s.phaseFlags??Array.Empty<string>()).Concat(s.phaseAnyFlags??Array.Empty<string>()).Concat(s.revisitWhenFlags??Array.Empty<string>()).Concat((s.unavailableWhenAll??Array.Empty<string>()).Select(x=>x.TrimStart('!')));
- public IEnumerable<string> WatchIds()=>Relevant().Where(x=>x.plan!=null&&x.detectorReady).SelectMany(s=>Flags(s.plan).Concat((s.navigation??Array.Empty<GuideNavigationGrace>()).Select(n=>n.flag)).Concat(NearestGraceAdvice.Flags(s)).Concat(GuardFlags(s))).Concat(Module.id=="stormveil.basement"?new[]{"10000764"}:Array.Empty<string>()).Concat(new[]{"60210","101"}).Concat(ChoiceFlags()).Distinct();
+ public IEnumerable<string> WatchIds()=>Relevant().Where(x=>x.plan!=null&&x.detectorReady).SelectMany(s=>Flags(s.plan).Concat((s.navigation??Array.Empty<GuideNavigationGrace>()).Select(n=>n.flag)).Concat(NearestGraceAdvice.Flags(s)).Concat(GuardFlags(s))).Concat(Module.id=="stormveil.basement"?new[]{"10000764"}:Array.Empty<string>()).Concat(Module.id=="stormveil.missed-collection"?new[]{"10002164"}:Array.Empty<string>()).Concat(new[]{"60210","101"}).Concat(ChoiceFlags()).Distinct();
  bool ConjunctionUnavailable(GuideStep s)=>s.unavailableWhenAll is {Length:>0}&&s.unavailableWhenAll.All(condition=>stable.TryGetValue("guard:"+condition.TrimStart('!'),out var value)&&value==!condition.StartsWith('!'));
  public bool IsNgPlusExcluded(GuideStep s)=>s.maxClearCount is int maxCc&&progress.clearCount is int curCc&&curCc>maxCc;
  public int CurrentModuleNgPlusSkippedCount=>Module.steps.Count(s=>PublishedDefinition(s)&&!IsDone(s)&&IsNgPlusExcluded(s));
+ public (int completed,int total) OverallCycleProgress(){
+  var curIdx=ProfileModuleIndex(Module.id);
+  var seen=new HashSet<string>(StringComparer.Ordinal);
+  int completed=0,total=0;
+  var mods=Profile.modules;
+  for(int i=0;i<mods.Length;i++){
+   var mod=modulesById[mods[i]];
+   bool isPast=curIdx>=0&&i<curIdx;
+   foreach(var s in mod.steps){
+    if(!seen.Add(s.id))continue;
+    if(!PublishedDefinition(s))continue;
+    if(IsManuallySkipped(s.id)||IsCascadeSkipped(s)||IsCategoryFiltered(s)||IsNgPlusExcluded(s)||ChoiceExcluded(s))continue;
+    total++;
+    if(IsDetected(s)||(isPast&&!IsUnavailable(s)))completed++;
+   }
+  }
+  if(completed>total)completed=total;
+  return (completed,total);
+ }
  bool OwnGuardUnavailable(GuideStep s){
   if(s.buildWeaponBaseId!=null&&stable.TryGetValue("build:"+s.id,out var equipped)&&!equipped)return true;
   if(s.unavailableUnless is {Length:>0} uu){for(var i=0;i<uu.Length;i++)if(stable.TryGetValue("guard:"+uu[i],out var available)&&!available)return true;}
@@ -351,7 +406,30 @@ sealed partial class FixedGuide {
   if(s.unavailableWhenAll is {Length:>0} uw){for(var i=0;i<uw.Length;i++)if(!stable.ContainsKey("guard:"+uw[i].TrimStart('!')))return false;}
   return true;
  }
- public GuideStep[] Unavailable=>Module.steps.Where(s=>IsUnavailable(s)&&!IsCategoryFiltered(s)&&!IsNgPlusExcluded(s)).ToArray();
+  public GuideStep[] Unavailable=>Module.steps.Where(s=>IsUnavailable(s)&&!IsCategoryFiltered(s)&&!IsNgPlusExcluded(s)).ToArray();
+  /// <summary>
+  /// R234 (Ticket 2bb3104e): Returns active step followed by upcoming pending steps from the current module
+  /// and rolling into the next module in the active profile so cross-map dungeon prefetch warms up early.
+  /// </summary>
+  public GuideStep[] UpcomingPrefetchSteps(GuideStep? active,int maxCount=5){
+   var list=new List<GuideStep>(maxCount);
+   var seen=new HashSet<string>(StringComparer.Ordinal);
+   // R235 (Ticket efe11772): Always keep the active step at index 0 even if instructionOnly==true
+   // (e.g. story.godrick.roderika-at-roundtable resolves its live 3D target via RoderikaRoundtableApproach).
+   if(active!=null&&maxCount>0&&seen.Add(active.id))list.Add(active);
+   void AddStep(GuideStep? s){if(s==null||s.instructionOnly||list.Count>=maxCount||!seen.Add(s.id))return;list.Add(s);}
+   foreach(var s in Module.steps){if(list.Count>=maxCount)break;if(PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))AddStep(s);}
+   if(list.Count<maxCount){
+    var idx=ProfileModuleIndex(Module.id);
+    if(idx>=0){
+     for(var i=idx+1;i<Profile.modules.Length&&list.Count<maxCount;i++){
+      if(!modulesById.TryGetValue(Profile.modules[i],out var nextMod))continue;
+      foreach(var s in nextMod.steps){if(list.Count>=maxCount)break;if(PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s))AddStep(s);}
+     }
+    }
+   }
+   return list.ToArray();
+  }
  public static string[] Flags(GoalPlan? p)=>p?.mode==ShopStock.Mode?ShopStock.Flags(p.target):p?.mode=="region_arrival"?ArrivalRegions.Flags(p.target):p?.mode is "geometry_true" or "all_geometry_true"?p.target.Split(',').Select(id=>"geo|"+id).ToArray():p?.mode is "flag_true" or "flag_false" or "all_flags_true" or "any_flags_true"?p.target.Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries):Array.Empty<string>();
  public void Reset(){samples.Clear();stable.Clear();lastSample=default;readSince=default;readModule=null;sectionSeen.Clear();}
  DateTimeOffset readSince;
@@ -401,10 +479,41 @@ sealed partial class FixedGuide {
  }
  bool PhaseDeferred(GuideStep step)=>PhaseKnown(step)&&!PhaseActive(step);
  bool IsDetected(GuideStep step)=>stable.TryGetValue(step.id,out var v)&&v&&PhaseActive(step);
- bool IsDone(GuideStep step)=>IsDetected(step)||(progress.manualSkips is {Count:>0} skips&&skips.Contains(step.id));
+ // Ticket ext-20261214-000101-b073c313: manually skipping a prerequisite cascades to downstream `requires` dependents
+ // without marking them detected or satisfying PrerequisitesMet/guardUnlocks/irreversibleCheckpoint; Undo restores the chain.
+ bool IsCascadeSkipped(GuideStep step){
+  if(IsDetected(step)||IsManuallySkipped(step.id)||progress.manualSkips is not {Count:>0})return false;
+  if(step.guardUnlocks is {Length:>0}||visits.PrerequisiteIds(step.id).Length>0)return false;
+  var seen=new HashSet<string>();
+  bool HasSkippedReq(GuideStep cur){
+   if(cur.guardUnlocks is {Length:>0}||visits.PrerequisiteIds(cur.id).Length>0)return false;
+   for(var i=0;i<cur.requires.Length;i++){
+    var rid=cur.requires[i];if(!seen.Add(rid))continue;
+    var r=stepsById[rid];if(IsDetected(r))continue;
+    if(IsManuallySkipped(r.id)||HasSkippedReq(r))return true;
+   }
+   return false;
+  }
+  return HasSkippedReq(step);
+ }
+ bool IsDone(GuideStep step)=>IsDetected(step)||IsManuallySkipped(step.id)||IsCascadeSkipped(step);
  // A known unavailable phase deliberately has no completion sample. It is
  // deferred, not unread and not completed; keep its guards watched for revisit.
  bool VisitResolved(GuideStep s)=>PublishedDefinition(s)&&GuardsKnown(s)&&(IsUnavailable(s)||PhaseDeferred(s)||(stable.ContainsKey(s.id)&&IsDone(s)));
+ public GuideStep[] CascadeDependents(string stepId){
+  if(!stepsById.TryGetValue(stepId,out var root)||IsDetected(root))return Array.Empty<GuideStep>();
+  var found=new List<GuideStep>();var visited=new HashSet<string>{stepId};
+  var q=new Queue<string>();q.Enqueue(stepId);
+  while(q.Count>0){
+   var cur=q.Dequeue();
+   foreach(var s in stepsById.Values){
+    if(!PublishedDefinition(s)||IsDetected(s)||IsManuallySkipped(s.id)||visited.Contains(s.id))continue;
+    if(s.guardUnlocks is {Length:>0}||visits.PrerequisiteIds(s.id).Length>0)continue;
+    if(s.requires.Contains(cur)){visited.Add(s.id);found.Add(s);q.Enqueue(s.id);}
+   }
+  }
+  return found.ToArray();
+ }
  public GuideStep[] ManualSkipped=>progress.manualSkips is not {Count:>0}?Array.Empty<GuideStep>():progress.manualSkips.Where(stepsById.ContainsKey).Select(id=>stepsById[id]).ToArray();
  public bool SkipManually(string id,int expectedSlot){
   if(!initialized||progress.slot!=expectedSlot||DateTimeOffset.UtcNow-lastSample>TimeSpan.FromSeconds(3))return false;
@@ -444,7 +553,7 @@ sealed partial class FixedGuide {
    if(ChosenOption(pc.group)==null)return new("choice_pending",null,done,Module.steps.Count,1,new(){parent},"请先选择："+pg.title);
   }
   var all=stepsById;var chain=new HashSet<string>();
-  FixedDecision Block(string kind,string detail,List<GuideStep>? retained=null)=>new(kind,null,done,Module.steps.Count,1,retained??new(){parent},detail+"；保留原目标“"+parent.title+"”及已完成记录。");
+  FixedDecision Block(string kind,string detail,List<GuideStep>? retained=null)=>new(kind,null,done,Module.steps.Count,1,retained??new(){parent},detail+"。");
   FixedDecision? Resolve(string id,List<GuideStep> following){
    if(!chain.Add(id))return Block("prerequisites_pending","前置依赖出现循环，停止下发");
    try{
@@ -454,11 +563,11 @@ sealed partial class FixedGuide {
     if(!GuardsKnown(step)||!PhaseKnown(step))return Block("waiting","正在读取前置目标“"+step.title+"”的剧情状态");
     if(!PhaseActive(step))return Block("prerequisites_pending","前置目标“"+step.title+"”尚未进入可执行剧情阶段");
     if((IsUnavailable(step)||OwnGuardUnavailable(step))&&!GuardUnlockable(step))return Block("prerequisites_pending","前置目标“"+step.title+"”受当前剧情状态限制");
-    if(!stable.ContainsKey(step.id))return Block("waiting","正在读取前置目标“"+step.title+"”的真实状态");
+    if(!stable.ContainsKey(step.id))return Block("waiting","正在读取前置目标“"+step.title+"”的状态");
     foreach(var child in step.requires.Concat(visits.PrerequisiteIds(step.id)).Distinct()){
      var nested=Resolve(child,new[]{step}.Concat(following).ToList());if(nested!=null)return nested;
     }
-    if(IsUnavailable(step)||OwnGuardUnavailable(step))return AwaitingGuardRefresh(step)?Block("prerequisites_pending","前置目标“"+step.title+"”的解锁步骤已按真实旗标完成，正在等待原生状态迁移；完成本次访问后换区或重载刷新，再返回重逢点",new[]{step}.Concat(following).DistinctBy(s=>s.id).Take(5).ToList()):Block("prerequisites_pending","前置目标“"+step.title+"”受当前剧情状态限制");
+    if(IsUnavailable(step)||OwnGuardUnavailable(step))return AwaitingGuardRefresh(step)?Block("prerequisites_pending","前置目标“"+step.title+"”的前置条件已满足，请先完成当前区域访问，再换区或重载刷新后返回继续",new[]{step}.Concat(following).DistinctBy(s=>s.id).Take(5).ToList()):Block("prerequisites_pending","前置目标“"+step.title+"”受当前剧情状态限制");
     if(!PrerequisitesMet(step))return Block("prerequisites_pending","前置目标“"+step.title+"”仍有剧情条件待满足");
     if(!EquipmentReadiness.Met(step.equipmentRequirement,snapshot))return Block("equipment_pending","前置目标“"+step.title+"”的装备要求尚未满足");
     if(!IrreversibleChecks.Cleared(step.irreversibleCheckpoint,x=>IsDetected(all[x])))return Block("irreversible_pending","前置目标“"+step.title+"”的不可逆检查尚未通过");
@@ -466,11 +575,11 @@ sealed partial class FixedGuide {
    }finally{chain.Remove(id);}
   }
   foreach(var id in visits.PrerequisiteIds(parent.id)){
-   if(!GuardsKnown(parent)||!PhaseKnown(parent))return Block("waiting","正在读取原目标“"+parent.title+"”的剧情状态");
-   if(!PhaseActive(parent))return Block("prerequisites_pending","原目标“"+parent.title+"”尚未进入可执行剧情阶段");
+   if(!GuardsKnown(parent)||!PhaseKnown(parent))return Block("waiting","正在读取“"+parent.title+"”的剧情状态");
+   if(!PhaseActive(parent))return Block("prerequisites_pending","“"+parent.title+"”尚未进入可执行的剧情阶段");
    var result=Resolve(id,new(){parent});if(result!=null)return result;
   }
-  if(AwaitingGuardRefresh(parent))return Block("prerequisites_pending","原目标“"+parent.title+"”的解锁步骤已按真实旗标完成，正在等待原生状态迁移；完成本次访问后换区或重载刷新，再返回重逢点");
+  if(AwaitingGuardRefresh(parent))return Block("prerequisites_pending","“"+parent.title+"”的前置条件已满足，请先完成当前区域访问，再换区或重载刷新后返回继续");
   return null;
  }
  // Catch-up groups reuse the normal atomic steps. Chapter, pinned goal and
@@ -526,12 +635,13 @@ sealed partial class FixedGuide {
    return new("remote_world",kept,Module.steps.Count(IsDone),Module.steps.Count,0,new(),"当前处于入侵/协助世界，已暂停导航与旗标判定，返回本世界后自动恢复。");
   }
   if(!snapshot.TryGetProperty("hp",out var hp)||hp.GetInt32()<=0)return new("waiting",null,0,Module.steps.Count,0,new(),"角色死亡或加载中，暂不推进");
-  if(snapshot.TryGetProperty("flags",out var storyFlags)&&storyFlags.TryGetProperty("10000764",out var viewed)&&viewed.ValueKind is JsonValueKind.True or JsonValueKind.False){var key="story:rogier-bloodstain";var value=viewed.GetBoolean();var prior=samples.GetValueOrDefault(key);var count=prior.count>0&&prior.value==value?prior.count+1:1;samples[key]=(value,count);if(count>=3)stable[key]=value;}else {stable.Remove("story:rogier-bloodstain");samples.Remove("story:rogier-bloodstain");}
+  if(SampleFlags.TryGetFlagBool(snapshot,"10000764",out var viewedVal)){var key="story:rogier-bloodstain";var prior=samples.GetValueOrDefault(key);var count=prior.count>0&&prior.value==viewedVal?prior.count+1:1;samples[key]=(viewedVal,count);if(count>=3)stable[key]=viewedVal;}else {stable.Remove("story:rogier-bloodstain");samples.Remove("story:rogier-bloodstain");}
+  if(SampleFlags.TryGetFlagBool(snapshot,"10002164",out var summonedVal)){var key="story:rogier-margit-summon-stuck";var prior=samples.GetValueOrDefault(key);var count=prior.count>0&&prior.value==summonedVal?prior.count+1:1;samples[key]=(summonedVal,count);if(count>=3)stable[key]=summonedVal;}else {stable.Remove("story:rogier-margit-summon-stuck");samples.Remove("story:rogier-margit-summon-stuck");}
   var knownBefore=stable.Keys.ToHashSet();var completedBefore=Completed.Select(s=>s.id).ToHashSet();var rollback=false;
   foreach(var id in Relevant().SelectMany(GuardFlags).Concat(ChoiceFlags()).Distinct()){
    var key="guard:"+id;
-   if(!snapshot.TryGetProperty("flags",out var guardFlags)||!guardFlags.TryGetProperty(id,out var flag)||flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)){samples.Remove(key);stable.Remove(key);continue;}
-   var value=flag.GetBoolean();var old=samples.GetValueOrDefault(key);var count=old.count>0&&old.value==value?old.count+1:1;samples[key]=(value,count);if(count>=3)stable[key]=value;
+   if(!SampleFlags.TryGetFlagBool(snapshot,id,out var value)){samples.Remove(key);stable.Remove(key);continue;}
+   var old=samples.GetValueOrDefault(key);var count=old.count>0&&old.value==value?old.count+1:1;samples[key]=(value,count);if(count>=3)stable[key]=value;
   }
   foreach(var step in Relevant().Where(s=>s.buildWeaponBaseId!=null)){
    var key="build:"+step.id;var value=EquipmentReadiness.BuildEquipped(step.buildWeaponBaseId!.Value,snapshot);
@@ -574,12 +684,47 @@ sealed partial class FixedGuide {
    var keptRev=progress.releasedRevisits.Where(id=>stepsById.TryGetValue(id,out var st)&&!IsDone(st)&&!IsUnavailable(st)).ToList();
    if(keptRev.Count!=progress.releasedRevisits.Count){prunedRevisits=keptRev.Count>0?keptRev:null;revisitsDirty=true;}
   }
-  if(rollback||modDoneDirty||revisitsDirty){progress=progress with{preferredStep=rollback?null:progress.preferredStep,moduleConfirmedDone=modDoneSet.Count>0?modDoneSet.ToList():null,releasedRevisits=prunedRevisits};Save();}
+  List<string>? prunedSkips=progress.manualSkips;
+  bool skipsDirty=false;
+  string? resurfaceMod=null;string? resurfaceStep=null;
+  if(progress.manualSkips is {Count:>0}){
+   var guardUnlockSuppliers=stepsById.Values.SelectMany(s=>s.guardUnlocks??Array.Empty<GuardUnlock>()).SelectMany(g=>g.bySteps).ToHashSet();
+   var clearedSkips=progress.manualSkips.Where(id=>!guardUnlockSuppliers.Contains(id)&&stepsById.TryGetValue(id,out var st)&&IsDetected(st)&&stepsById.Values.Any(d=>PublishedDefinition(d)&&!IsDone(d)&&d.requires.Contains(id)&&(d.guardUnlocks is not {Length:>0})&&visits.PrerequisiteIds(d.id).Length==0)).ToList();
+   if(clearedSkips.Count>0){
+    var clearedSet=clearedSkips.ToHashSet();
+    prunedSkips=progress.manualSkips.Where(id=>!clearedSet.Contains(id)).ToList();
+    skipsDirty=true;
+    var curIdx=ProfileModuleIndex(progress.moduleId);
+    var bestIdx=curIdx;
+    foreach(var s in stepsById.Values){
+     if(!PublishedDefinition(s)||IsDone(s)||IsUnavailable(s)||PhaseDeferred(s)||!PrerequisitesMet(s))continue;
+     if(!s.requires.Any(clearedSet.Contains))continue;
+     var sIdx=ProfileModuleIndex(stepOwnerById[s.id].id);
+     if(sIdx>=0&&sIdx<bestIdx){bestIdx=sIdx;resurfaceMod=stepOwnerById[s.id].id;resurfaceStep=s.id;}
+    }
+   }
+  }
+  if(rollback||modDoneDirty||revisitsDirty||skipsDirty){
+   var nextMod=resurfaceMod??progress.moduleId;
+   var nextPref=resurfaceStep??(rollback?null:progress.preferredStep);
+   progress=progress with{moduleId=nextMod,preferredStep=nextPref,moduleConfirmedDone=modDoneSet.Count>0?modDoneSet.ToList():null,releasedRevisits=prunedRevisits,manualSkips=prunedSkips};
+   Save();
+  }
   // Every assignment keeps the pinned goal inside the current module. A pin outside it was saved under an older library in which the
   // goal has since moved to another module (TRI-001: Harp Bow 580320 moved behind the Shaded Castle visit); drop it so the moved goal
   // waits for its new place instead of pre-empting this chapter. Completion records and manual skips are untouched.
   if(progress.preferredStep is string pin&&!modStepIds.Contains(pin)){progress=progress with{preferredStep=null};Save();}
   NewlyCompleted.AddRange(Completed.Where(s=>knownBefore.Contains(s.id)&&!completedBefore.Contains(s.id)));
+  if(sessionOverrideStepId is string ovId){
+   if(!stepsById.TryGetValue(ovId,out var ovStep)||IsDone(ovStep)||IsUnavailable(ovStep)||!PublishedDefinition(ovStep)){
+    sessionOverrideStepId=null;
+   }else{
+    var ovOwner=stepOwnerById[ovStep.id];
+    var ovCross=ovOwner.id!=Module.id;
+    var ovNext=Module.steps.Where(s=>s.id!=ovStep.id&&PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s)).Take(5).ToList();
+    return new("active",ovStep,Module.steps.Count(IsDone),Module.steps.Count,0,ovNext,ovCross?$"临时插队（跨模块：{ovOwner.title}）· 完成后自动回到原目标":"临时插队 · 完成后自动回到原目标");
+   }
+  }
   var isolatedCollectionBusy=Module.isolatedVisit&&Module.steps.DistinctBy(s=>s.collectionVisit is string cv?"visit:"+cv:"step:"+s.id).SelectMany(CollectionVisitSteps).DistinctBy(s=>s.id).Any(s=>PublishedDefinition(s)&&!IsDetected(s)&&!IsUnavailable(s));
   var localBusy=isolatedCollectionBusy||Module.orderedCollection&&SectionBusy(Module)||visits.For(Module.id) is VisitPlan localVisit&&(Module.steps.Any(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&PrerequisitesMet(s)&&GuardsKnown(s)&&EquipmentReadiness.Met(s.equipmentRequirement,snapshot)&&IrreversibleChecks.Cleared(s.irreversibleCheckpoint,id=>IsDetected(stepsById[id])))||!VisitPlans.AtExit(localVisit,snapshot));
   var collectionCatchUp=CollectionCatchUpDecision(snapshot);if(collectionCatchUp!=null)return collectionCatchUp;
@@ -620,7 +765,7 @@ sealed partial class FixedGuide {
    foreach(var id in insertion.stepIds){
     var earlier=stepsById[id];
     if(!PublishedDefinition(earlier)||IsDone(earlier)||IsUnavailable(earlier)||!PrerequisitesMet(earlier))continue;
-    if(!stable.ContainsKey(id)||!GuardsKnown(earlier)||!PhaseKnown(earlier))return new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){earlier},"正在核对调整到前面的收集项，保留原目标等待真实状态。");
+    if(!stable.ContainsKey(id)||!GuardsKnown(earlier)||!PhaseKnown(earlier))return new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){earlier},"正在读取前面顺路收集项的状态，请稍候。");
     return new("active",earlier,Module.steps.Count(IsDone),Module.steps.Count,0,new(),"先完成本段调整到前面的收集，完成后接续原目标。");
    }
   }
@@ -630,6 +775,9 @@ sealed partial class FixedGuide {
   }
   var pinned=progress.preferredStep!=null&&stepsById.TryGetValue(progress.preferredStep,out var pinnedStep)?pinnedStep:null;
   if(pinned!=null&&PublishedDefinition(pinned)&&!IsDone(pinned)&&!IsUnavailable(pinned)&&!PhaseDeferred(pinned)&&PrerequisitesMet(pinned)&&EquipmentReadiness.Met(pinned.equipmentRequirement,snapshot)&&!OrderedEarlierPending(pinned)){
+   if((pinned.id is "story.blaidd-howl" or "story.finger-snap" or "story.blaidd-first") &&
+      (!GuardsKnown(pinned)||!stable.ContainsKey(pinned.id)))
+    return new("waiting",null,Module.steps.Count(IsDone),Module.steps.Count,0,new(){pinned},UiI18n.T("正在核对布莱泽的当前阶段与雾林目标。","Checking Blaidd's current quest stage and Mistwood steps."));
    var following=WindowModules().SelectMany(m=>m.steps).SkipWhile(s=>s.id!=pinned.id).Skip(1).Where(s=>PublishedDefinition(s)&&!IsDone(s)&&!IsUnavailable(s)&&!PhaseDeferred(s)).Take(5).ToList();
    return new("active",pinned,Module.steps.Count(IsDone),Module.steps.Count,0,following,stable.ContainsKey(pinned.id)?"保持当前目标，完成后接续":"目标暂未加载，保留原导航等待检测恢复");
   }
@@ -783,7 +931,7 @@ sealed partial class FixedGuide {
    return result;
   }
  }
- void Save(){progress=progress with{appliedRelocations=(progress.appliedRelocations??new()).Concat((Library.relocations??new()).Select(r=>r.id)).Distinct().ToList()};if(progress.slot is int slot)slotProgress[slot]=progress;if(file==null)return;var slotsTemp=file+".slots.tmp";File.WriteAllText(slotsTemp,JsonSerializer.Serialize(slotProgress,new JsonSerializerOptions{WriteIndented=true}));File.Move(slotsTemp,file+".slots.json",true);var temp=file+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(progress,new JsonSerializerOptions{WriteIndented=true}));File.Move(temp,file,true);}
+ void Save(){var orderHash=progress.preferredStep!=null&&modulesById.TryGetValue(progress.moduleId,out var pm)?ModuleOrderHash(pm):null;progress=progress with{preferredStepOrderHash=orderHash,appliedRelocations=(progress.appliedRelocations??new()).Concat((Library.relocations??new()).Select(r=>r.id)).Distinct().ToList()};if(progress.slot is int slot)slotProgress[slot]=progress;if(file==null)return;var slotsTemp=file+".slots.tmp";File.WriteAllText(slotsTemp,JsonSerializer.Serialize(slotProgress,new JsonSerializerOptions{WriteIndented=true}));File.Move(slotsTemp,file+".slots.json",true);var temp=file+".tmp";File.WriteAllText(temp,JsonSerializer.Serialize(progress,new JsonSerializerOptions{WriteIndented=true}));File.Move(temp,file,true);}
  public static void GuardUnlockTests(){
   GuideStep S(string id,string flag,string status="ready")=>new(id,id,new(id,"flag_true",flag,"fixture",""),status,true,status=="ready",true,new[]{"fixture"},Array.Empty<string>());
   var stamp=DateTimeOffset.UtcNow;
@@ -867,7 +1015,7 @@ sealed partial class FixedGuide {
    if(visible.Length!=35||visible[0].id!="collection-34"||!GuideMapOverlay.TargetIds(visible).Contains("collection-34"))throw new Exception("Large collection lost its active map point behind the 24-point cap");
   }
  }
- public static void Tests(){GuideChoiceTests.Tests();VisitPlans.Tests();EquipmentReadiness.Tests();IrreversibleChecks.Tests();MechanismRevision.Tests();NearestGraceAdvice.Tests();
+ public static void Tests(){GuideChoiceTests.Tests();VisitPlans.Tests();EquipmentReadiness.Tests();IrreversibleChecks.Tests();MechanismRevision.Tests();NearestGraceAdvice.Tests();HudHotkeys.Tests();LegacyLinkWatchpoints.Tests();
   GuideStep S(string id,string flag,string status="ready")=>new(id,id,new(id,"flag_true",flag,"fixture",""),status,true,status=="ready",true,new[]{"fixture"},Array.Empty<string>());
   var common=new GuideModule("shared","共享",new[]{"map"},true,"",new(){S("a","1"),S("b","2")});
   var branch=new GuideModule("stars","菈妮",Array.Empty<string>(),false,"待核对",new(){S("c","3","draft")});
@@ -1152,6 +1300,33 @@ sealed partial class FixedGuide {
    captured["flags"]!["11109625"]=true;
    for(int i=16;i<24;i++){var at=stamp.AddSeconds(180).AddMilliseconds(i*200);captured["at"]=at;d=stalled.Evaluate(JsonSerializer.SerializeToElement(captured),at);}
    if(d.kind!="prerequisites_pending")throw new Exception("Inactive future D dialogue masked known missing Fia prerequisites as unread: "+d.kind);
+   // Ticket 20261213-224841-91aac22e: after handing Weathered Dagger to D (11109625=true) while Roundtable has not yet reloaded
+   // (Event_4139 RestartOnRest has not yet set 4043/4126), deeproot.high-roots must hold at prerequisites_pending awaiting refresh
+   // instead of jumping ahead to deeproot.12030800 (Fia's Champions) before Fia leaves Roundtable.
+   var hr=new FixedGuide(shipped);hr.Initialize(0,"m11_10_00_00",null);hr.SelectModule("deeproot.high-roots");
+   var hrFlags=shipped.modules.SelectMany(m=>m.steps).SelectMany(s=>Flags(s.plan).Concat(GuardFlags(s))).Where(x=>!x.StartsWith("geo|")).Distinct().ToDictionary(x=>x,x=>false);
+   var hrGeo=shipped.modules.Single(m=>m.id=="deeproot.high-roots").steps.Where(s=>s.plan?.mode=="geometry_true").ToDictionary(s=>s.plan!.target,s=>true);
+   foreach(var s in shipped.modules.Single(m=>m.id=="deeproot.high-roots").steps.TakeWhile(s=>s.id!="revisit.fia-weathered-dagger"))foreach(var fl in Flags(s.plan).Where(x=>!x.StartsWith("geo|")))hrFlags[fl]=true;
+   hrFlags["4125"]=true;hrFlags["400331"]=true;hrFlags["400332"]=true;hrFlags["11109625"]=false;hrFlags["4043"]=false;hrFlags["400349"]=false;
+   for(int i=0;i<6;i++){var at=stamp.AddSeconds(195).AddMilliseconds(i*200);d=hr.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m11_10_00_00",flags=hrFlags,geometry=hrGeo}),at);}
+   if(d.step?.id!="revisit.fia-dagger")throw new Exception("deeproot.high-roots did not dispatch revisit.fia-dagger: "+d.kind+" "+d.step?.id);
+   hrFlags["11109625"]=true;
+   for(int i=6;i<14;i++){var at=stamp.AddSeconds(195).AddMilliseconds(i*200);d=hr.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m11_10_00_00",flags=hrFlags,geometry=hrGeo}),at);if(d.step?.id=="deeproot.12030800")throw new Exception("Post-dagger transition flashed Fia's Champions on tick "+i);}
+   if(d.kind!="prerequisites_pending"||d.step!=null||!d.message.Contains("重载刷新"))throw new Exception("Post-dagger Roundtable refresh wait jumped ahead: "+d.kind+" "+d.step?.id+" "+d.message);
+   hrFlags["4043"]=true;hrFlags["4126"]=true;hrFlags["4125"]=false;
+   for(int i=14;i<22;i++){var at=stamp.AddSeconds(195).AddMilliseconds(i*200);d=hr.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m11_10_00_00",flags=hrFlags,geometry=hrGeo}),at);}
+   if(d.step?.id!="revisit.d-remains")throw new Exception("Refreshed Roundtable did not dispatch revisit.d-remains: "+d.kind+" "+d.step?.id);
+   hrFlags["400349"]=true;
+   for(int i=22;i<28;i++){var at=stamp.AddSeconds(195).AddMilliseconds(i*200);d=hr.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m11_10_00_00",flags=hrFlags,geometry=hrGeo}),at);}
+   if(d.step?.id!="revisit.fia-roundtable-farewell")throw new Exception("After D remains did not dispatch Fia farewell: "+d.kind+" "+d.step?.id);
+   hrFlags["11109015"]=true;
+   for(int i=28;i<34;i++){var at=stamp.AddSeconds(195).AddMilliseconds(i*200);d=hr.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m11_10_00_00",flags=hrFlags,geometry=hrGeo}),at);}
+   if(d.step?.id!="deeproot.12030800")throw new Exception("After Fia farewell did not dispatch Fia's Champions: "+d.kind+" "+d.step?.id);
+   // Skipping Roundtable Fia (e.g. post-Erdtree 4125=false, 400331=false, 11109625=false, 4043=true) must still reach deeproot.12030800 cleanly.
+   var hrSkip=new FixedGuide(shipped);hrSkip.Initialize(0,"m12_03_00_00",null);hrSkip.SelectModule("deeproot.high-roots");
+   var skipFlags=new Dictionary<string,bool>(hrFlags){["4125"]=false,["400331"]=false,["11109625"]=false,["4043"]=true,["4126"]=false,["400349"]=false,["11109015"]=false};
+   for(int i=0;i<8;i++){var at=stamp.AddSeconds(205).AddMilliseconds(i*200);d=hrSkip.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m12_03_00_00",flags=skipFlags,geometry=hrGeo}),at);}
+   if(d.step?.id!="deeproot.12030800")throw new Exception("Skipped Roundtable Fia stalled before Fia's Champions: "+d.kind+" "+d.step?.id);
   }
   if(shipped.modules.Any(m=>m.id=="liurnia.academy-gate")){
    if(shipped.modules.Single(m=>m.id=="liurnia.academy").catchUpOutsideMaps is {Length:>0}){
@@ -1205,15 +1380,17 @@ sealed partial class FixedGuide {
   var windmill=new FixedGuide(shipped);windmill.Initialize(0,"m60_42_54_00",null);windmill.SelectModule(windmillModId);
   var windmillFlags=shipped.modules.SelectMany(m=>m.steps).SelectMany(s=>Flags(s.plan).Concat(GuardFlags(s))).Where(id=>!id.StartsWith("geo|")).Distinct().ToDictionary(id=>id,id=>true);
   var windmillGeo=shipped.modules.SelectMany(m=>m.steps).SelectMany(s=>Flags(s.plan)).Where(id=>id.StartsWith("geo|")).Distinct().ToDictionary(id=>id[4..],id=>true);
-  foreach(var f in new[]{"1038519257","530325","76313","1042559205","1042547000","1042547400"})windmillFlags[f]=false;
-  for(int i=0;i<30&&d.step?.id!="altus.south-windmill.1042547000";i++){var at=stamp.AddMilliseconds(i*200);d=windmill.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=windmillFlags,geometry=windmillGeo}),at);}
-  if(d.step?.id!="altus.south-windmill.1042547000"||windmill.Completed.Any(s=>s.id=="altus.windmill.530325"))throw new Exception("Deferred Windmill boss blocked continuation or was falsely completed: got "+windmill.Module.id+" / "+d.step?.id);
   var profOrder=shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules;
-  var sweepIds=new[]{"altus.south-windmill","altus.battleground-approach","altus.highway-watchtower","altus.hermit-merchant"}.Where(id=>Array.IndexOf(profOrder,id)>=0).OrderBy(id=>Array.IndexOf(profOrder,id)).ToArray();
-  if(sweepIds.Length==4&&sweepIds.All(id=>shipped.modules.Any(m=>m.id==id))){
+  var southIdx=Array.IndexOf(profOrder,"altus.south-windmill");
+  var southWindmillFirst=profOrder.Skip(southIdx).Select(id=>shipped.modules.Single(m=>m.id==id)).SelectMany(m=>m.steps).First(s=>s.status=="ready");
+  foreach(var f in new[]{"1038519257","530325","76313","1042559205"}.Concat(Flags(southWindmillFirst.plan)))if(!f.StartsWith("geo|"))windmillFlags[f]=false;
+  for(int i=0;i<30&&d.step?.id!=southWindmillFirst.id;i++){var at=stamp.AddMilliseconds(i*200);d=windmill.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=windmillFlags,geometry=windmillGeo}),at);}
+  if(d.step?.id!=southWindmillFirst.id||windmill.Completed.Any(s=>s.id=="altus.windmill.530325"))throw new Exception("Deferred Windmill boss blocked continuation or was falsely completed: got "+windmill.Module.id+" / "+d.step?.id);
+  var sweepIds=new[]{"altus.battleground-approach","altus.highway-watchtower","altus.hermit-merchant"}.Where(id=>Array.IndexOf(profOrder,id)>=0).OrderBy(id=>Array.IndexOf(profOrder,id)).ToArray();
+  if(sweepIds.Length==3&&sweepIds.All(id=>shipped.modules.Any(m=>m.id==id))){
    var sweep=sweepIds.SelectMany(id=>shipped.modules.Single(m=>m.id==id).steps).Where(s=>s.status=="ready").ToArray();
    var sweepGuide=new FixedGuide(shipped);sweepGuide.Initialize(0,"m60_42_54_00",null);sweepGuide.SelectModule(sweepIds[0]);
-   var sweepFlags=new Dictionary<string,bool>(windmillFlags);foreach(var step in sweep)foreach(var flag in Flags(step.plan))if(!flag.StartsWith("geo|"))sweepFlags[flag]=false;
+   var sweepFlags=new Dictionary<string,bool>(windmillFlags);foreach(var f in Flags(southWindmillFirst.plan))if(!f.StartsWith("geo|"))sweepFlags[f]=true;foreach(var step in sweep)foreach(var flag in Flags(step.plan))if(!flag.StartsWith("geo|"))sweepFlags[flag]=false;
    // The fixture represents Melina still accompanying the player before the capital.
    // Supply every guard explicitly; missing guards must keep runtime state unknown.
    foreach(var step in sweep.Where(s=>s.id.StartsWith("melina."))){foreach(var f in GuardFlags(step))sweepFlags[f]=false;foreach(var f in step.unavailableUnless??Array.Empty<string>())sweepFlags[f]=true;}
@@ -1248,10 +1425,8 @@ sealed partial class FixedGuide {
    foreach(var f in new[]{"110","35009360","11009260"})taskFlags[f]=false;
    var taskGuide=new FixedGuide(shipped);taskGuide.Initialize(0,"m60_43_50_00",null);taskGuide.SelectModule("outskirts.south-church");int taskTick=0;FixedDecision taskDecision=null!;
    void FeedTask(int count){for(int j=0;j<count;j++){var at=stamp.AddSeconds(300).AddMilliseconds(taskTick++*200);taskDecision=taskGuide.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m60_43_50_00",position=new{x=-110,y=910,z=-55},flags=taskFlags,geometry=taskGeo}),at);}}
-   FeedTask(6);taskFlags["60846"]=true;for(int w=0;w<80&&taskDecision.step?.id!="outskirts.1042527000";w++)FeedTask(1);if(taskDecision.step?.id!="outskirts.1042527000")throw new Exception("First capital ledge was not dispatched: "+taskGuide.Module.id+" / "+taskDecision.step?.id);
-   taskFlags["1042527000"]=true;for(int w=0;w<80&&taskDecision.step?.id!="outskirts.1045527000";w++)FeedTask(1);if(taskDecision.step?.id!="outskirts.1045527000")throw new Exception("Second capital ledge did not resume automatically: "+taskGuide.Module.id+" / "+taskDecision.step?.id);
-   // User 2026-10-26: the empty Liurnia hub no longer parks the guide; resuming it may continue straight past it, never back into the detour.
-   taskFlags["1045527000"]=true;for(int w=0;w<40&&Array.IndexOf(shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules,taskGuide.Module.id)<Array.IndexOf(shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules,"liurnia.completion-return");w++)FeedTask(1);{var prof=shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules;if(Array.IndexOf(prof,taskGuide.Module.id)<Array.IndexOf(prof,"liurnia.completion-return")||taskDecision.step?.id is "outskirts.1045527000" or "outskirts.1042527000")throw new Exception("Capital ledge detour failed to resume Liurnia hub: "+taskGuide.Module.id);}
+   FeedTask(6);taskFlags["60846"]=true;for(int w=0;w<80&&taskDecision.step?.id!="outskirts.1045527000";w++)FeedTask(1);if(taskDecision.step?.id!="outskirts.1045527000")throw new Exception("First capital ledge was not dispatched: "+taskGuide.Module.id+" / "+taskDecision.step?.id);
+   taskFlags["1045527000"]=true;for(int w=0;w<40&&Array.IndexOf(shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules,taskGuide.Module.id)<Array.IndexOf(shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules,"liurnia.completion-return");w++)FeedTask(1);{var prof=shipped.guides.Single(g=>g.id==shipped.defaultGuideId).modules;if(Array.IndexOf(prof,taskGuide.Module.id)<Array.IndexOf(prof,"liurnia.completion-return")||taskDecision.step?.id is "outskirts.1045527000")throw new Exception("Capital ledge detour failed to resume Liurnia hub: "+taskGuide.Module.id);}
    taskFlags["60846"]=false;taskFlags["400130"]=false;taskFlags["4103"]=false;taskFlags["1051587800"]=false;taskFlags["1036419209"]=false;taskFlags["400410"]=false;
    taskGuide=new FixedGuide(shipped);taskGuide.Initialize(0,"m60_43_50_00",null);taskGuide.SelectModule("outskirts.south-church");FeedTask(6);if(taskDecision.step?.id!="outskirts.60846")throw new Exception("Latenna revisit activated before right medallion");
    // Claude 2026-10-27 (user 22:0x): the Latenna revisit waits until the section the player is in is collected, then comes next.
@@ -1279,6 +1454,12 @@ sealed partial class FixedGuide {
   for(int i=0;i<6;i++){var at=stamp.AddMilliseconds(i*200);blood.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=new Dictionary<string,bool>{{"10000764",i>=3}}}),at);if(i<5&&blood.BloodstainViewed)throw new Exception("Bloodstain confirmed before stable playback completion");}
   if(!blood.BloodstainViewed)throw new Exception("Bloodstain completion not detected");
   blood.Initialize(1,"m10_00_00_00",null);if(blood.BloodstainViewed)throw new Exception("Bloodstain state leaked across characters");
+  var rogCheck=new FixedGuide(shipped);rogCheck.Initialize(0,"m10_00_00_00",null);rogCheck.SelectModule("stormveil.missed-collection");
+  if(!rogCheck.WatchIds().Contains("10002164"))throw new Exception("Rogier Margit summon flag 10002164 not watched in stormveil.missed-collection");
+  for(int i=0;i<6;i++){var at=stamp.AddSeconds(5).AddMilliseconds(i*200);rogCheck.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=new Dictionary<string,bool>{{"10002164",i>=3}}}),at);if(i<5&&rogCheck.RogierMargitSummonStuck)throw new Exception("Rogier summon-stuck fired before 3 stable samples");}
+  if(!rogCheck.RogierMargitSummonStuck)throw new Exception("Rogier Margit summon-stuck flag 10002164 not detected");
+  for(int i=6;i<9;i++){var at=stamp.AddSeconds(5).AddMilliseconds(i*200);rogCheck.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,flags=new Dictionary<string,bool>{{"10002164",false}}}),at);}
+  if(rogCheck.RogierMargitSummonStuck)throw new Exception("Rogier summon-stuck flag 10002164 did not clear after reload");
   var buildStep=S("build-upgrade","1") with{plan=new("强化猎犬长牙","weapon_upgrade","8030000:3","fixture",""),buildWeaponBaseId=8030000};
   var buildModule=common with{steps=new(){buildStep,S("build-next","2") with{storyRequires=new[]{buildStep.id}}}};var buildGuide=new FixedGuide(l with{modules=new(){buildModule,branch}});buildGuide.Initialize(0,"map",null);
   for(int i=0;i<3;i++){var at=stamp.AddSeconds(20).AddMilliseconds(i*200);d=buildGuide.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,preparation=new{known=true,equipmentIds=new uint[]{10000004}},flags=new Dictionary<string,bool>{{"2",false}}}),at);}
@@ -1333,6 +1514,25 @@ sealed partial class FixedGuide {
    var manualGate=new FixedGuide(l with{modules=new(){common with{steps=new(){S("a","1"),S("b","2") with{irreversibleCheckpoint=new("world",true,new[]{"a"},"warning")}}},branch}});manualGate.Initialize(0,"map",null);
    for(int i=0;i<3;i++)manualGate.Evaluate(Sample(i,false,false),stamp.AddMilliseconds(i*200));manualGate.SkipManually("a",0);
    d=manualGate.Evaluate(Sample(3,false,false),stamp.AddMilliseconds(600));if(d.kind!="irreversible_pending")throw new Exception("Manual skip bypassed irreversible detection");
+   // Ticket ext-20261214-000101-b073c313: skipping prerequisite 'a' cascades to downstream requires chain 'b'->'c' instead of deadlocking in prerequisites_pending,
+   // keeps Completed empty & PrerequisitesMet false, and restores the full chain when UndoManualSkip('a') is invoked.
+   {var stepA=S("a","1");var stepB=S("b","2") with{requires=new[]{"a"}};var stepC=S("c","3") with{requires=new[]{"b"}};var stepNext=S("d","4");
+    var mChain=new GuideModule("chain","链条",new[]{"map"},true,"",new(){stepA,stepB,stepC});
+    var mNext=new GuideModule("after","后续",new[]{"map"},true,"",new(){stepNext});
+    var chainLib=new GuideLibrary(1,"ranni",new(){new("ranni","群星","群星时代","全收集","",new[]{"chain","after"})},new(){mChain,mNext});
+    var cg=new FixedGuide(chainLib,Path.Combine(temp,"cascade-skip.json"));cg.Initialize(0,"map",null);
+    JsonElement ChainSample(int idx,bool fa,bool fb=false,bool fc=false,bool fd=false)=>JsonSerializer.SerializeToElement(new{at=stamp.AddMilliseconds(idx*200),hp=100,maxHp=100,saveSlot=0,map="map",position=new{x=0,y=0,z=0},flags=new Dictionary<string,bool>{{"1",fa},{"2",fb},{"3",fc},{"4",fd}}});
+    for(int i=0;i<3;i++)d=cg.Evaluate(ChainSample(i,false),stamp.AddMilliseconds(i*200));
+    if(d.step?.id!="a")throw new Exception("Cascade skip fixture did not start on 'a': "+d.step?.id);
+    if(!cg.SkipManually("a",0))throw new Exception("Cascade skip fixture failed to skip 'a'");
+    for(int i=3;i<6;i++)d=cg.Evaluate(ChainSample(i,false),stamp.AddMilliseconds(i*200));
+    if(d.step?.id!="d"||d.kind!="active")throw new Exception("Manual skip of prerequisite deadlocked instead of cascading to downstream requires: "+d.kind+"/"+d.step?.id);
+    if(cg.Completed.Any()||cg.PrerequisitesMet(stepB)||cg.PrerequisitesMet(stepC))throw new Exception("Cascade skip forged completion or satisfied PrerequisitesMet");
+    if(!cg.UndoManualSkip("a",0))throw new Exception("Cascade skip fixture UndoManualSkip failed");
+    for(int i=6;i<9;i++)d=cg.Evaluate(ChainSample(i,false),stamp.AddMilliseconds(i*200));
+    if(d.step?.id!="a"||cg.Module.id!="chain")throw new Exception("UndoManualSkip did not restore cascaded chain: "+cg.Module.id+"/"+d.step?.id);
+    for(int i=9;i<12;i++)d=cg.Evaluate(ChainSample(i,true),stamp.AddMilliseconds(i*200));
+    if(d.step?.id!="b")throw new Exception("Completing 'a' after undo did not advance to 'b': "+d.step?.id);}
    manual.Initialize(0,"map",null);manual.ResetCurrentSlot();if(manual.ManualSkipped.Any())throw new Exception("New journey retained manual skips");
 
     {var prof=l.guides.Single(g=>g.id==l.defaultGuideId);var first=prof.modules[0];var moved=prof.modules[^1];var rl=l with{relocations=new(){new("t-move",moved,first)}};var rf=Path.Combine(temp,"reloc.json");
@@ -1417,19 +1617,30 @@ sealed partial class FixedGuide {
     foreach(var s in shipped.modules.Single(m=>m.id=="shared.stormfoot").steps)foreach(var fl in Flags(s.plan)){if(fl.StartsWith("geo|"))sfGeo[fl[4..]]=true;else sfFlags[fl]=true;}
     FixedDecision sfd=null!;for(int i=0;i<12;i++){var at=ngT.AddMilliseconds(nt++*200);sfd=shipNg.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m30_02_00_00",position=new{x=0,y=0,z=0},flags=sfFlags,geometry=sfGeo}),at);}
     if(shipNg.Module.id!="shared.groveside"||sfd.step?.id!="grove.grace")throw new Exception("Shipped NG+ guide did not advance stormfoot -> groveside(grove.grace): "+shipNg.Module.id+" / "+sfd.step?.id);
-    // 5) Ticket 20261123-142824-9b9b6133: ordered visit containing PhaseDeferred steps (stormveil.side-path with Gostoc stalker talk-1/talk-2)
-    // must dispatch subsequent ready steps (native.pickup.10007110) instead of deadlocking in prerequisites_pending, and must preempt when 10009510 turns on.
-    var sv=new FixedGuide(shipped);sv.Initialize(0,"m10_00_00_00",null);sv.Select("age-of-stars-ng-plus");sv.SelectModule("stormveil.side-path");
+    // 5) Ticket 20261123-142824-9b9b6133 + 20261215-223313-7b0d269e + #507/#508 (Spot 2+3 optimal plan): ordered visits containing PhaseDeferred steps
+    // (stormveil.rampart with Gostoc Spot 2 talk-1/talk-2 [10009511], and stormveil.armory with Gostoc Spot 3 stalker-3 [10009512])
+    // must dispatch subsequent ready steps instead of deadlocking in prerequisites_pending, and must preempt when their phase flag turns on.
+    var sv=new FixedGuide(shipped);sv.Initialize(0,"m10_00_00_00",null);sv.Select("age-of-stars-ng-plus");sv.SelectModule("stormveil.rampart");
     var svFlags=shipped.modules.SelectMany(m=>m.steps).SelectMany(s=>Flags(s.plan).Concat(GuardFlags(s))).Where(id=>!id.StartsWith("geo|")).Distinct().ToDictionary(id=>id,id=>false);
-    svFlags["10000850"]=true;svFlags["10009351"]=true;
-    FixedDecision svd=null!;for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-119.75f,y=21.53f,z=15.38f},flags=svFlags}),at);}
-    if(svd.kind!="active"||svd.step?.id!="native.pickup.10007110")throw new Exception("Ordered visit stormveil.side-path deadlocked behind PhaseDeferred Gostoc stalker: "+svd.kind+" / "+svd.step?.id+" / "+svd.message);
-    svFlags["10009510"]=true;
-    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-189.5f,y=37.4f,z=-30.3f},flags=svFlags}),at);}
-    if(svd.kind!="active"||svd.step?.id!="story.gostoc.stalker.talk-1")throw new Exception("Active Gostoc stalker phase 10009510 did not preempt ordered stormveil.side-path: "+svd.kind+" / "+svd.step?.id);
+    svFlags["10000850"]=true;svFlags["71004"]=true;svFlags["10007500"]=true;svFlags["10007160"]=true;svFlags["10007270"]=true;svFlags["10007250"]=true;svFlags["10007220"]=true;svFlags["10009351"]=true;
+    FixedDecision svd=null!;for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-229.0f,y=73.9f,z=57.9f},flags=svFlags}),at);}
+    if(svd.kind!="active"||svd.step?.id!="native.pickup.10007035")throw new Exception("Ordered visit stormveil.rampart deadlocked behind PhaseDeferred Gostoc Spot 2: "+svd.kind+" / "+svd.step?.id+" / "+svd.message);
+    svFlags["10009511"]=true;
+    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-229.0f,y=73.9f,z=57.9f},flags=svFlags}),at);}
+    if(svd.kind!="active"||svd.step?.id!="story.gostoc.stalker.talk-1")throw new Exception("Active Gostoc stalker phase 10009511 did not preempt ordered stormveil.rampart: "+svd.kind+" / "+svd.step?.id);
     svFlags["10009360"]=true;svFlags["10009368"]=true;
-    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-189.5f,y=37.4f,z=-30.3f},flags=svFlags}),at);}
-    if(svd.kind!="active"||svd.step?.id!="native.pickup.10007110")throw new Exception("Completed Gostoc stalker talks did not resume native.pickup.10007110: "+svd.kind+" / "+svd.step?.id);
+    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svd=sv.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-229.0f,y=73.9f,z=57.9f},flags=svFlags}),at);}
+    if(svd.kind!="active"||svd.step?.id!="native.pickup.10007035")throw new Exception("Completed Gostoc Spot 2 talks did not resume native.pickup.10007035: "+svd.kind+" / "+svd.step?.id);
+    var sva=new FixedGuide(shipped);sva.Initialize(0,"m10_00_00_00",null);sva.Select("age-of-stars-ng-plus");sva.SelectModule("stormveil.armory");
+    var svaFlags=new Dictionary<string,bool>(svFlags){["71005"]=true,["10000570"]=true,["10000514"]=true};
+    FixedDecision svad=null!;for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svad=sva.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-230.7f,y=67.4f,z=93.9f},flags=svaFlags}),at);}
+    if(svad.kind!="active"||svad.step?.id!="native.pickup.10007015")throw new Exception("Ordered visit stormveil.armory deadlocked behind PhaseDeferred Gostoc Spot 3: "+svad.kind+" / "+svad.step?.id+" / "+svad.message);
+    svaFlags["10009512"]=true;
+    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svad=sva.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-230.7f,y=67.4f,z=93.9f},flags=svaFlags}),at);}
+    if(svad.kind!="active"||svad.step?.id!="story.gostoc.stalker-3")throw new Exception("Active Gostoc stalker phase 10009512 did not preempt ordered stormveil.armory: "+svad.kind+" / "+svad.step?.id);
+    svaFlags["10009362"]=true;
+    for(int i=0;i<8;i++){var at=ngT.AddMilliseconds(nt++*200);svad=sva.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m10_00_00_00",position=new{x=-230.7f,y=67.4f,z=93.9f},flags=svaFlags}),at);}
+    if(svad.kind!="active"||svad.step?.id!="native.pickup.10007015")throw new Exception("Completed Gostoc Spot 3 talk did not resume native.pickup.10007015: "+svad.kind+" / "+svad.step?.id);
     // 6) Ticket 20261127-213512-320a6bc2: brand-new character overwriting an existing save slot resets to birth.chapel, while Four Belfries return does not.
     var staleSlot=new FixedGuide(shipped);staleSlot.Initialize(0,"m10_01_00_00",null);staleSlot.SelectModule("liurnia.sweep.76207");
     if(!staleSlot.WatchIds().Contains("60210")||!staleSlot.WatchIds().Contains("101"))throw new Exception("Fresh character sentinel flags 60210/101 missing from WatchIds");
@@ -1596,6 +1807,33 @@ sealed partial class FixedGuide {
    }finally{try{File.Delete(tmpRbFile);File.Delete(tmpRbFile+".slots.json");}catch{}}
   }
   {
+   // 2026-12-22: stale preferredStep from legacy save (no order hash) or reordered module clears on load while preserving completed steps.
+   var tmpOrdFile=Path.Combine(Path.GetTempPath(),"ord-pin-"+Guid.NewGuid().ToString("N")+".json");
+   try{
+    var oldMod=new GuideModule("cloister","cloister",new[]{"m12_01_00_00"},true,"",new(){S("grace","100"),S("bell9","103"),S("seed","101")});
+    var oldLib=new GuideLibrary(1,"ol",new(){new("ol","ol","","","",new[]{"cloister"})},new(){oldMod});
+    var newMod=new GuideModule("cloister","cloister",new[]{"m12_01_00_00"},true,"",new(){S("grace","100"),S("seed","101"),S("bell9","103")});
+    var newLib=new GuideLibrary(1,"ol",new(){new("ol","ol","","","",new[]{"cloister"})},new(){newMod});
+    var tOrd=DateTimeOffset.UtcNow;
+    // (a) Legacy save without preferredStepOrderHash
+    File.WriteAllText(tmpOrdFile,JsonSerializer.Serialize(new FixedProgress("ol","cloister",0,"bell9",moduleConfirmedDone:new(){"grace"})));
+    var gLegacy=new FixedGuide(newLib,tmpOrdFile);gLegacy.Initialize(0,"m12_01_00_00",null);
+    if(gLegacy.progress.preferredStep!=null||!(gLegacy.progress.moduleConfirmedDone?.Contains("grace")??false))throw new Exception("Legacy preferredStep was not cleared or completed steps were lost");
+    FixedDecision dOrd=null!;
+    for(int i=0;i<4;i++){var at=tOrd.AddMilliseconds(i*200);dOrd=gLegacy.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m12_01_00_00",flags=new Dictionary<string,bool>{{"100",true},{"101",false},{"103",false}}}),at);}
+    if(dOrd.step?.id!="seed")throw new Exception("Legacy reload did not dispatch reordered earlier step: "+dOrd.step?.id);
+    // (b) Reordered module after save stamped old order hash
+    var gOld=new FixedGuide(oldLib,tmpOrdFile);gOld.Initialize(0,"m12_01_00_00",null);
+    gOld.progress=gOld.progress with{preferredStep="bell9",moduleConfirmedDone=new(){"grace"}};gOld.Save();
+    var gReord=new FixedGuide(newLib,tmpOrdFile);gReord.Initialize(0,"m12_01_00_00",null);
+    if(gReord.progress.preferredStep!=null||!(gReord.progress.moduleConfirmedDone?.Contains("grace")??false))throw new Exception("Reordered module kept stale preferredStep or lost completed steps");
+    // (c) Same module order keeps anti-jitter preferredStep
+    gReord.progress=gReord.progress with{preferredStep="bell9",moduleConfirmedDone=new(){"grace"}};gReord.Save();
+    var gSame=new FixedGuide(newLib,tmpOrdFile);gSame.Initialize(0,"m12_01_00_00",null);
+    if(gSame.progress.preferredStep!="bell9")throw new Exception("Same-order reload dropped valid anti-jitter preferredStep");
+   }finally{try{File.Delete(tmpOrdFile);File.Delete(tmpOrdFile+".slots.json");}catch{}}
+  }
+  {
    // R219 Tickets 797df5fd/3c69025b/e3334512/ddd1c58a: shipped Lush Forest consolidation & Corhyn bridge nearestGrace = 76304 (穿林大桥).
    if(File.Exists(Path.Combine(Hud.Root,"data/guides/library.json"))){
     var shipped219=Load();
@@ -1603,8 +1841,12 @@ sealed partial class FixedGuide {
     var m76306=shipped219.modules.Single(m=>m.id=="altus.sweep.76306");
     if(!m76304.steps.Any(s=>s.id=="native.pickup.540308")||m76304.steps.Any(s=>s.id=="native.pickup.1039537030"))
      throw new Exception("R219 T6-8 altus.sweep.76304 step set mismatch");
-    if(!m76306.orderedCollection||!m76306.steps.Any(s=>s.id=="native.pickup.1039537030")||!m76306.steps.Any(s=>s.id=="native.pickup.1039537070"))
-     throw new Exception("R219 T6-8 altus.sweep.76306 Lush Forest consolidation mismatch");
+    if(!m76306.orderedCollection)
+     throw new Exception("R219 T6-8 altus.sweep.76306 orderedCollection mismatch");
+    // v0.2.22 tickets fb40def9/8fb5168a/644b537a: 1039537070/1039537030/1039537010 moved into altus.writheblood before boss.1040530800
+    var wbIds=shipped219.modules.Single(m=>m.id=="altus.writheblood").steps.Select(s=>s.id).ToList();
+    if(wbIds.IndexOf("native.pickup.1039537070")<0||wbIds.IndexOf("native.pickup.1039537030")<0||wbIds.IndexOf("native.pickup.1039537010")<0||wbIds.IndexOf("native.pickup.1039537010")>=wbIds.IndexOf("boss.1040530800"))
+     throw new Exception("v0.2.22 writheblood pickups (1039537070/30/10) must precede boss.1040530800");
     var corhynStep=shipped219.modules.Single(m=>m.id=="altus.corhyn-reunion").steps.Single(s=>s.id=="altus.corhyn.bridge-reunion");
     using var gSample=JsonDocument.Parse("{\"flags\":{\"76304\":true,\"76306\":true}}");
     var ngPick=NearestGraceAdvice.Pick(corhynStep,gSample.RootElement);
@@ -1648,8 +1890,9 @@ sealed partial class FixedGuide {
     }
     if(mIds.IndexOf("story.patches.manor-first-talk")<=mIds.IndexOf("native.pickup.16007020"))
      throw new Exception("R222 b9b1fa00/30cb7ae9 story.patches.manor-first-talk must follow native.pickup.16007020");
-    if(!(mIds.IndexOf("native.pickup.16007120")<mIds.IndexOf("native.pickup.16007050")&&mIds.IndexOf("native.pickup.16007050")<mIds.IndexOf("native.pickup.540590")&&mIds.IndexOf("native.pickup.540590")<mIds.IndexOf("native.pickup.16007060")&&mIds.IndexOf("native.pickup.16007060")<mIds.IndexOf("native.pickup.16007380")))
-     throw new Exception("R222 01cc48c0 Prison Town rooftops not ordered top-to-bottom");
+    // v0.2.22 tickets 4c4ab800/67cfe0d1: 16007060 & 16007160 moved before 540590
+    if(!(mIds.IndexOf("native.pickup.16007120")<mIds.IndexOf("native.pickup.16007050")&&mIds.IndexOf("native.pickup.16007050")<mIds.IndexOf("native.pickup.16007060")&&mIds.IndexOf("native.pickup.16007060")<mIds.IndexOf("native.pickup.16007160")&&mIds.IndexOf("native.pickup.16007160")<mIds.IndexOf("native.pickup.540590")&&mIds.IndexOf("native.pickup.540590")<mIds.IndexOf("native.pickup.16007380")))
+     throw new Exception("R222/v0.2.22 4c4ab800+67cfe0d1 Prison Town rooftops order mismatch");
     if(mIds.IndexOf("native.pickup.16007350")>=mIds.IndexOf("native.pickup.16007360"))
      throw new Exception("R222 d2133b97 16007350 must precede 16007360");
     if(mIds.IndexOf("native.pickup.16007490")>=mIds.IndexOf("native.pickup.540592"))
@@ -1658,12 +1901,15 @@ sealed partial class FixedGuide {
     var evIds=shipped222.modules.Single(m=>m.id=="event.revisits").steps.Select(s=>s.id).ToList();
     if(!(evIds.IndexOf("revisit.diallos-jarburg")>=0&&evIds.IndexOf("revisit.diallos-jarburg")<evIds.IndexOf("revisit.diallos-jarburg.jarbairn")&&evIds.IndexOf("revisit.diallos-jarburg.jarbairn")<evIds.IndexOf("revisit.diallos-jarburg.grace-reload")&&evIds.IndexOf("revisit.diallos-jarburg.grace-reload")<evIds.IndexOf("revisit.diallos-jarburg.wounded")&&evIds.IndexOf("revisit.diallos-jarburg.wounded")<evIds.IndexOf("revisit.diallos-remains")))
      throw new Exception("R226 #1 revisit.diallos-jarburg 4-step atomic split order invalid");
+    // v0.2.36 Snowfield reorder (183751->205531, keeping Night's Cavalry): 1248550800 & 1048557900 sit at head of snowfield.ad3-tower, 1048577800 in snowfield.sweep.76551
+    var ad3Ids=shipped222.modules.Single(m=>m.id=="snowfield.ad3-tower").steps.Select(s=>s.id).ToList();
     var snowIds=shipped222.modules.Single(m=>m.id=="snowfield.sweep.76551").steps.Select(s=>s.id).ToList();
-    if(snowIds.IndexOf("native.pickup.1048577800")<0||snowIds.IndexOf("native.pickup.1048577800")>=snowIds.IndexOf("native.pickup.1048557900"))
-     throw new Exception("R226 #3 1048577800 (Golden Seed) must precede 1048557900 in snowfield.sweep.76551");
-    var forlornIds=shipped222.modules.Single(m=>m.id=="missing.cave-of-the-forlorn").steps.Select(s=>s.id).ToList();
-    if(forlornIds.IndexOf("native.pickup.1050577300")>=forlornIds.IndexOf("native.pickup.1050567300"))
-     throw new Exception("R226 #5 1050577300 must precede 1050567300 in missing.cave-of-the-forlorn");
+    if(ad3Ids.IndexOf("boss.1248550800")!=0||ad3Ids.IndexOf("native.pickup.1048557900")!=1||snowIds.IndexOf("native.pickup.1048577800")<0)
+     throw new Exception("v0.2.36 Snowfield Night's Cavalry / Golden Seed placement invalid");
+    // v0.2.36 Snowfield reorder (183751->205531): 1050577300 still precedes 1050567300, now in snowfield.ad5-ruins
+    var forlornIds=shipped222.modules.Single(m=>m.id=="snowfield.ad5-ruins").steps.Select(s=>s.id).ToList();
+    if(forlornIds.IndexOf("native.pickup.1050577300")<0||forlornIds.IndexOf("native.pickup.1050577300")>=forlornIds.IndexOf("native.pickup.1050567300"))
+     throw new Exception("R226 #5 / v0.2.36 1050577300 must precede 1050567300 in snowfield.ad5-ruins");
     foreach(var gProf in shipped222.guides){
      var gm=gProf.modules.ToList();
      if(gm.IndexOf("varre.questline")<0||gm.IndexOf("varre.questline")>=gm.IndexOf("mohgwyn.ae1-blood-pool"))
@@ -1672,14 +1918,159 @@ sealed partial class FixedGuide {
     var af6Ids=shipped222.modules.Single(m=>m.id=="haligtree.af6-rampart-1").steps.Select(s=>s.id).ToList();
     if(af6Ids.IndexOf("native.pickup.15007540")>=af6Ids.IndexOf("native.pickup.15007530"))
      throw new Exception("R226 #7 15007540 must precede 15007530 in haligtree.af6-rampart-1");
+    // v0.2.36 tickets 181644+181735: native.grace.76510 moved to snowfield.sweep.m30_20[0], retaining 76509 prereq; ag.burn-erdtree uses nearestGrace 76510
     var burnMod=shipped222.modules.Single(m=>m.id=="ag.burn-erdtree");
-    var step76510=burnMod.steps.Single(s=>s.id=="native.grace.76510");
-    if(!step76510.requires.Contains("native.grace.76509"))
-     throw new Exception("R226 #8 P1 native.grace.76510 must require native.grace.76509");
+    var m3020Mod=shipped222.modules.Single(m=>m.id=="snowfield.sweep.m30_20");
+    var step76510=m3020Mod.steps.Single(s=>s.id=="native.grace.76510");
+    if(m3020Mod.steps.IndexOf(step76510)!=0||!step76510.requires.Contains("native.grace.76509"))
+     throw new Exception("v0.2.36 native.grace.76510 must lead snowfield.sweep.m30_20 and require native.grace.76509");
     if(!burnMod.steps.Any(s=>s.id=="ag.burn-erdtree.accept-frenzied"&&s.choice?.group=="burn-erdtree-flame"))
      throw new Exception("R226 #9 ag.burn-erdtree missing burn-erdtree-flame choice step");
+    // 2026-12-10 Dragon Communion Priestess better-ending branch
+    var dpChoice=shipped222.choices?.SingleOrDefault(c=>c.id=="dragon-priestess-concoction");
+    if(dpChoice==null||!dpChoice.options.Any(o=>o.id=="concoction"&&o.decidedByFlag=="2049399722")||!dpChoice.options.Any(o=>o.id=="no-concoction"&&o.decidedByFlag=="400704"))
+     throw new Exception("dragon-priestess-concoction choice missing or malformed in shipped library");
+    var p08Ids=shipped222.modules.Single(m=>m.id=="dlc.zy.p08.a").steps.Select(s=>s.id).ToList();
+    if(p08Ids.IndexOf("npc.dragon-priestess.give-concoction")!=p08Ids.IndexOf("npc.dragon-priestess.first-talk")+1)
+     throw new Exception("npc.dragon-priestess.give-concoction must immediately follow first-talk in dlc.zy.p08.a");
+    var p11dIds=shipped222.modules.Single(m=>m.id=="dlc.zy.p11.d").steps.Select(s=>s.id).ToList();
+    if(!(p11dIds.IndexOf("native.pickup.400712")<p11dIds.IndexOf("npc.dragon-priestess.florissax-dragonbolt")&&p11dIds.IndexOf("npc.dragon-priestess.florissax-dragonbolt")<p11dIds.IndexOf("npc.dragon-priestess.florissax-ash")&&p11dIds.IndexOf("npc.dragon-priestess.florissax-ash")<p11dIds.IndexOf("native.pickup.400704")))
+     throw new Exception("dlc.zy.p11.d Florissax survival steps order invalid");
+    // R234 (2026-12-12): 8 route/order P2s, UpcomingPrefetchSteps cross-module lookahead, and end-of-run Bell Bearings check
+    var groveStep=shipped222.modules.SelectMany(m=>m.steps).Single(s=>s.id=="grove.grace");
+    var groveNgFlag=groveStep.backfill is JsonElement gbf&&gbf.TryGetProperty("nearestGrace",out var gng)&&gng.TryGetProperty("flag",out var gfl)?gfl.GetString():null;
+    if(groveNgFlag!="76100")throw new Exception("R234 51ff03f1 grove.grace nearestGrace must be 76100 (Church of Elleh), got "+groveNgFlag);
+    var alexIds=shipped222.modules.Single(m=>m.id=="limgrave.alexander-first").steps.Select(s=>s.id).ToList();
+    if(alexIds.IndexOf("native.pickup.1042387020")<0||alexIds.IndexOf("native.pickup.1042387020")>=alexIds.IndexOf("native.grace.76118"))
+     throw new Exception("R234 b52314c4 1042387020 must precede native.grace.76118 in limgrave.alexander-first");
+    var impIds=shipped222.modules.Single(m=>m.id=="regional.impaler").steps.Select(s=>s.id).ToList();
+    if(!(impIds.IndexOf("geometry.regional.impaler.10901.point.3")<impIds.IndexOf("native.pickup.30017020")&&impIds.IndexOf("native.pickup.30017020")<impIds.IndexOf("geometry.regional.impaler.10900.point.3")&&impIds.IndexOf("geometry.regional.impaler.10900.point.3")<impIds.IndexOf("native.pickup.30017010")&&impIds.IndexOf("native.pickup.30017010")<impIds.IndexOf("geometry.regional.impaler.10900.point.2")))
+     throw new Exception("R234 e3e56476/3c134528/6e9b1be5 regional.impaler lower floor order invalid");
+    var weep58Ids=shipped222.modules.Single(m=>m.id=="regional.weeping.76158").steps.Select(s=>s.id).ToList();
+    if(weep58Ids.IndexOf("native.pickup.1043317350")<0||weep58Ids.IndexOf("native.pickup.1043317350")>=weep58Ids.IndexOf("native.pickup.1043317910"))
+     throw new Exception("R234 f774d549 1043317350 must precede 1043317910 in regional.weeping.76158");
+    var morneIds=shipped222.modules.Single(m=>m.id=="shared.morne-tunnel").steps.Select(s=>s.id).ToList();
+    if(morneIds.IndexOf("morne.boluses")<0||morneIds.IndexOf("morne.boluses")>=morneIds.IndexOf("geometry.shared.morne-tunnel.10100.point.6"))
+     throw new Exception("R234 d76210cb morne.boluses must precede 10100.point.6 in shared.morne-tunnel");
+    var ngEndMod=shipped222.modules.Single(m=>m.id=="ng-end.remembrance-duplication");
+    var bbStep=ngEndMod.steps.LastOrDefault();
+    if(bbStep==null||bbStep.id!="ng-end.bell-bearings.offer-all"||bbStep.plan?.mode!=BellBearingsHeld.Mode)
+     throw new Exception("R234 c6692df8 ng-end.bell-bearings.offer-all missing from end of ng-end.remembrance-duplication");
+    // R234 2bb3104e: UpcomingPrefetchSteps spills across module boundary into next module
+    var pfGuide=new FixedGuide(shipped222,Path.Combine(Hud.Root,"unused-prefetch-test.json"),VisitPlans.Load(shipped222,Hud.Root));
+    pfGuide.Select("age-of-stars-completionist");
+    var margitModId=pfGuide.Profile.modules.FirstOrDefault(mid=>mid=="limgrave.stormhill-margit")??pfGuide.Profile.modules[0];
+    pfGuide.SelectModule(margitModId);
+    var lastOfMod=pfGuide.Module.steps.Last(s=>s.status=="ready");
+    var pfUpcoming=pfGuide.UpcomingPrefetchSteps(lastOfMod,5);
+    if(pfUpcoming.Length<2||pfUpcoming[0].id!=lastOfMod.id)
+     throw new Exception("R234 2bb3104e UpcomingPrefetchSteps failed to include cross-module upcoming steps");
+    // R235 (Ticket efe11772): instructionOnly active step with live phase target (story.godrick.roderika-at-roundtable) must stay at index 0
+    var rodStep=shipped222.modules.SelectMany(m=>m.steps).Single(s=>s.id=="story.godrick.roderika-at-roundtable");
+    pfGuide.SelectModule("stormveil.godrick");
+    var rodUpcoming=pfGuide.UpcomingPrefetchSteps(rodStep,5);
+    if(rodUpcoming.Length<1||rodUpcoming[0].id!=rodStep.id)
+     throw new Exception("R235 efe11772 UpcomingPrefetchSteps dropped instructionOnly active Roderika step");
+    // R235 (243d345f, 2b51566d, 12687393) order locks
+    var cbIds=shipped222.modules.Single(m=>m.id=="liurnia.cliffbottom").steps.Select(s=>s.id).ToList();
+    if(cbIds.IndexOf("native.pickup.1039417020")<0||cbIds.IndexOf("native.pickup.1039417020")>=cbIds.IndexOf("liurnia.cliffbottom.outer-door"))
+     throw new Exception("R235 243d345f 1039417020 must precede liurnia.cliffbottom.outer-door");
+    if(cbIds.IndexOf("liurnia.cliffbottom.30067030")<0||cbIds.IndexOf("liurnia.cliffbottom.30067030")>=cbIds.IndexOf("liurnia.cliffbottom.30060540"))
+     throw new Exception("R235 2b51566d 30067030 must precede liurnia.cliffbottom.30060540");
+    var l76244Ids=shipped222.modules.Single(m=>m.id=="liurnia.sweep.76244").steps.Select(s=>s.id).ToList();
+    if(l76244Ids.IndexOf("native.grace.76244")!=0||l76244Ids.IndexOf("native.grace.76244")>=l76244Ids.IndexOf("native.pickup.1040407000"))
+     throw new Exception("R235 12687393 native.grace.76244 must be first in liurnia.sweep.76244 before 1040407000");
+    // Wave 5/6 regression locks (5f4dcec8, aa6530f8, cd457203, 69efa257)
+    var c76401Ids=shipped222.modules.Single(m=>m.id=="caelid.sweep.76401").steps.Select(s=>s.id).ToList();
+    if(c76401Ids.IndexOf("boss.1047400800")<0||c76401Ids.IndexOf("boss.1047400800")>=c76401Ids.IndexOf("native.pickup.65100"))
+     throw new Exception("aa6530f8 boss.1047400800 must precede native.pickup.65100 in caelid.sweep.76401");
+    if(c76401Ids.IndexOf("native.pickup.1046397000")!=0||c76401Ids.IndexOf("native.pickup.1046397020")>=c76401Ids.IndexOf("native.pickup.1047407020"))
+     throw new Exception("cd457203 coffin pickups must precede 1047407020 in caelid.sweep.76401");
+    var c76410Ids=shipped222.modules.Single(m=>m.id=="caelid.sweep.76410-canyon").steps.Select(s=>s.id).ToList();
+    if(c76410Ids.IndexOf("native.pickup.1048397050")!=0||c76410Ids.IndexOf("native.pickup.1048397050")>=c76410Ids.IndexOf("native.pickup.1048407060"))
+     throw new Exception("69efa257 1048397050 must precede 1048407060 in caelid.sweep.76410-canyon");
+    // 5f4dcec8: completed-todo display & live-save watch filter must hide stale future-chapter entries on same-slot save rollback
+    pfGuide.SelectModule(pfGuide.Profile.modules[0]);
+    var acadDone=new TodoEntry("t1","学院失色3",true,"detected","liurnia.academy.14007200");
+    var acadStep=shipped222.modules.SelectMany(m=>m.steps).Single(s=>s.id=="liurnia.academy.14007200");
+    var acadFlag=Flags(acadStep.plan)[0];
+    if(!Hud.RecentCompletedTodoWatchIds(shipped222,new[]{acadDone}).Contains(acadFlag))
+     throw new Exception("5f4dcec8 RecentCompletedTodoWatchIds missed last completed todo flag");
+    var emptySnap=JsonSerializer.SerializeToElement(new{flags=new Dictionary<string,bool>()});
+    var falseSnap=JsonSerializer.SerializeToElement(new{flags=new Dictionary<string,bool>{{acadFlag,false}}});
+    var trueSnap=JsonSerializer.SerializeToElement(new{flags=new Dictionary<string,bool>{{acadFlag,true}}});
+    if(Hud.IsDisplayableCompletedTodo(pfGuide,acadDone,emptySnap)||Hud.IsDisplayableCompletedTodo(pfGuide,acadDone,falseSnap)||!Hud.IsDisplayableCompletedTodo(pfGuide,acadDone,trueSnap))
+     throw new Exception("5f4dcec8 IsDisplayableCompletedTodo failed rollback/future/live-true checks");
+    // 2026-12-15 Mistwood 3-step stage guard & rollback checks (Codex mistwood.patch)
+    var expectedMistPhases=Enumerable.Range(3607,11).Select(x=>x.ToString()).ToArray();
+    foreach(var midKey in new[]{"story.blaidd-howl","story.finger-snap","story.blaidd-first"}){
+     var ms=shipped222.modules.SelectMany(m=>m.steps).Single(s=>s.id==midKey);
+     if(ms.unavailableIf==null||!expectedMistPhases.SequenceEqual(ms.unavailableIf))
+      throw new Exception("mistwood.patch unavailableIf 3607..3617 mismatch on "+midKey);
+    }
+    var afterStep=shipped222.modules.SelectMany(m=>m.steps).Single(s=>s.id=="story.blaidd-after");
+    if(afterStep.unavailableIf!=null&&afterStep.unavailableIf.Contains("3607"))
+     throw new Exception("mistwood.patch must keep 3607 valid on story.blaidd-after");
+    var mistLib=new GuideLibrary(1,"mist-test",new(){new("mist-test","Mist","none","none","desc",new[]{"m.mist"})},new(){new("m.mist","Mistwood",new[]{"m60_45_37_00"},true,"ok",new(){
+     S("story.blaidd-howl","1045379206") with{unavailableIf=expectedMistPhases,unavailableReason="later"},
+     S("story.blaidd-after","1043359210") with{unavailableIf=Enumerable.Range(3608,10).Select(x=>x.ToString()).ToArray(),unavailableReason="later"}
+    })});
+    var mistTemp=Path.Combine(Path.GetTempPath(),"elden-mistwood-test-"+Guid.NewGuid().ToString("N")+".json");
+    try{
+     var mg=new FixedGuide(mistLib,mistTemp,new VisitPlans(Array.Empty<VisitPlan>()));
+     mg.Initialize(1,"m60_45_37_00",null);
+     var mt0=DateTimeOffset.UtcNow;var mtick=0;
+     FixedDecision FeedMist(Dictionary<string,bool> fl,int count){
+      FixedDecision res=default!;
+      for(var k=0;k<count;k++){
+       var at=mt0.AddMilliseconds(mtick++*200);
+       res=mg.Evaluate(JsonSerializer.SerializeToElement(new{at,hp=100,map="m60_45_37_00",flags=fl}),at);
+      }
+      return res;
+     }
+     // 1) Initial active story.blaidd-howl when all guards are stably false -> becomes pinned preferredStep
+     var f3605=expectedMistPhases.ToDictionary(k=>k,_=>false);
+     f3605["1045379206"]=false;f3605["1043359210"]=false;
+     var dInit=FeedMist(f3605,6);
+     if(dInit.kind!="active"||dInit.step?.id!="story.blaidd-howl")
+      throw new Exception($"mistwood init expected active story.blaidd-howl, got {dInit.kind}/{dInit.step?.id}");
+     // 2) Reload/reset with pinned story.blaidd-howl while guards are unknown -> MUST wait (Codex mistwood.patch waiting guard)
+     mg.Reset();
+     var dUnk=FeedMist(new Dictionary<string,bool>{{"1045379206",false}},1);
+     if(dUnk.kind!="waiting")
+      throw new Exception($"mistwood pinned howl should wait while guards unknown, got {dUnk.kind}/{dUnk.step?.id}");
+     // 3) Stage 3607: story.blaidd-howl becomes unavailable (NOT done, NOT manually skipped), while story.blaidd-after stays active!
+     var f3607=expectedMistPhases.ToDictionary(k=>k,k=>k=="3607");
+     f3607["1045379206"]=false;f3607["1043359210"]=false;
+     var d3607=FeedMist(f3607,8);
+     if(d3607.kind!="active"||d3607.step?.id!="story.blaidd-after"||mg.IsManuallySkipped("story.blaidd-howl"))
+      throw new Exception($"mistwood 3607 expected active story.blaidd-after without manualSkip, got {d3607.kind}/{d3607.step?.id}");
+     // 4) Stage rollback 3607 -> 3605 (all 3607..3617 false): story.blaidd-howl is NOT falsely done/permanently missed;
+     // once pinned story.blaidd-after finishes (or module is re-selected), story.blaidd-howl cleanly becomes active again (never stores max stage)
+     var f3605DoneAfter=new Dictionary<string,bool>(f3605){["1043359210"]=true};
+     var d3605=FeedMist(f3605DoneAfter,8);
+     if(d3605.kind!="active"||d3605.step?.id!="story.blaidd-howl")
+      throw new Exception($"mistwood rollback to 3605 should restore story.blaidd-howl, got {d3605.kind}/{d3605.step?.id}");
+    }finally{try{File.Delete(mistTemp);File.Delete(mistTemp+".slots.json");}catch{}}
    }
   }
-  File.WriteAllText(Path.Combine(Hud.Root,"fixed-guide-tests.json"),"{\"passed\":75,\"failed\":0}");
+  // v0.2.34 tickets #03 (revisit.iji-remains) & #55 (revisit.patches-magma-whip): live grace-reload guidance
+  {
+   using var ijiNeed=JsonDocument.Parse("{\"flags\":{\"1034499242\":true,\"1034495002\":false,\"400240\":false,\"400241\":false}}");
+   var ip=NpcGraceReloadApproach.Resolve(NpcGraceReloadApproach.GoalIjiRemains,ijiNeed.RootElement);
+   if(ip==null||ip.GraceFlag!="76213"||NpcGraceReloadApproach.Target(ip).map!="m60_08_12_02")
+    throw new Exception("v0.2.34 #03 revisit.iji-remains should redirect to grace 76213 while 1034495002=false");
+   using var ijiDone=JsonDocument.Parse("{\"flags\":{\"1034499242\":true,\"1034495002\":true,\"400240\":false,\"400241\":false}}");
+   if(NpcGraceReloadApproach.Resolve(NpcGraceReloadApproach.GoalIjiRemains,ijiDone.RootElement)!=null)
+    throw new Exception("v0.2.34 #03 revisit.iji-remains must clear reload redirect once 1034495002=true");
+   using var patNeed=JsonDocument.Parse("{\"flags\":{\"16009358\":true,\"16002721\":true,\"16009366\":false,\"16009367\":false,\"400182\":false}}");
+   var pp=NpcGraceReloadApproach.Resolve(NpcGraceReloadApproach.GoalPatchesMagmaWhip,patNeed.RootElement);
+   if(pp==null||pp.GraceFlag!="71602"||NpcGraceReloadApproach.Target(pp).map!="m16_00_00_00")
+    throw new Exception("v0.2.34 #55 revisit.patches-magma-whip should redirect to grace 71602 while 16009366=false");
+   using var patReady=JsonDocument.Parse("{\"flags\":{\"16009358\":true,\"16002721\":true,\"16009366\":true,\"16009367\":false,\"400182\":false}}");
+   if(NpcGraceReloadApproach.Resolve(NpcGraceReloadApproach.GoalPatchesMagmaWhip,patReady.RootElement)!=null)
+    throw new Exception("v0.2.34 #55 revisit.patches-magma-whip must clear reload redirect once 16009366=true");
+  }
+  File.WriteAllText(Path.Combine(Hud.Root,"fixed-guide-tests.json"),"{\"passed\":81,\"failed\":0}");
  }
 }

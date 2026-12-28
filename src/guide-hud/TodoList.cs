@@ -46,6 +46,12 @@ sealed class TodoList {
   var insert=Current is {Done:false}?Items.Count-1:Items.Count;
   Items.Insert(insert,item with{Done=true,CompletionSource=preexisting?"detected_preexisting":"detected",StepId=stepId??item.StepId});Save();
  }
+ public int PruneStaleDone(Func<TodoEntry,bool> shouldRemove){
+  if(Items.Count==0)return 0;
+  var removed=Items.RemoveAll(x=>x.Done&&shouldRemove(x));
+  if(removed>0)Save();
+  return removed;
+ }
  public void ResetCurrentSlot(string reason="reset"){
   if(file!=null&&File.Exists(file)&&Items.Count>0){
    try{
@@ -79,6 +85,13 @@ sealed class TodoList {
   shared.RecordDetectedCompletion("按已核对的原生目标拾取或触发本项，以游戏内真实完成状态为准。",false,"liurnia.academy.540272");
   var sharedDone=shared.Items.Where(x=>x.Done).ToArray();
   if(sharedDone.Length!=2||sharedDone[^1].StepId!="liurnia.academy.540272")throw new Exception("Shared-instruction step completion was shadowed by earlier step");
-  File.WriteAllText(Path.Combine(Hud.Root,"todo-tests.json"),"{\"passed\":10,\"failed\":0}");
+  // Ticket 5f4dcec8: PruneStaleDone removes rolled-back / uncompleted steps after loading an earlier save on the same slot
+  var rolled=new TodoList(null);rolled.UseSlot(1);
+  rolled.RecordDetectedCompletion("绝路地下墓地｜墓地铃兰【２】",false,"limgrave.deathtouched.1");
+  rolled.RecordDetectedCompletion("雷亚卢卡利亚魔法学院｜失色锻造石【３】",false,"liurnia.academy.14007200");
+  rolled.SetCurrent("绝路地下墓地｜墓地铃兰【３】",false,"limgrave.deathtouched.2");
+  var pruned=rolled.PruneStaleDone(e=>e.StepId=="liurnia.academy.14007200");
+  if(pruned!=1||rolled.Items.Where(x=>x.Done).Select(x=>x.StepId).Single()!="limgrave.deathtouched.1"||rolled.Current?.StepId!="limgrave.deathtouched.2")throw new Exception("PruneStaleDone failed to remove rolled-back completion or touched active item");
+  File.WriteAllText(Path.Combine(Hud.Root,"todo-tests.json"),"{\"passed\":11,\"failed\":0}");
  }
 }

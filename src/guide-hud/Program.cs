@@ -1,10 +1,13 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -40,12 +43,12 @@ static class Program {
   if(args.Contains("--map-view-probe")){try{using var reader=new MapViewMemory();File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,view=reader.ReadView()}));}catch(Exception ex){File.WriteAllText(Path.Combine(Environment.CurrentDirectory,"work/map-view-probe.json"),JsonSerializer.Serialize(new{error=ex.Message}));}return;}
   if(args.Contains("--test-goods-held")){GoodsHeld.Tests();return;}
 if(args.Contains("--verify-i18n")){var rootAt=Array.IndexOf(args,"--data-root");var dataRoot=rootAt>=0?Path.GetFullPath(args[rootAt+1]):Hud.Root;Environment.ExitCode=UiI18n.VerifyI18n(dataRoot);return;}
-  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PortableHudPosition.Tests();HudUiPerf.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();Hud.HeaderLayoutTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();return;}
+  if(args.Contains("--self-test")){UiI18n.InSelfTest=true;PythonRuntimeLocator.Tests();NgpRandomizerBridge.Tests();PortableHudPosition.Tests();Hud.StepSaveNotifier.Tests();HudUiPerf.Tests();UiI18n.Tests();GoodsHeld.Tests();NpcSummonSigns.Tests();GuideChoiceTests.Tests();LiveTrackedTargetTracker.Tests();AtomicPrerequisiteTests.Run();RenderGate.Tests();AcademyGateApproach.Tests();TrajectoryTests.Run();GodrickStory.Tests();RoderikaRoundtableApproach.Tests();JarburgDiallosApproach.Tests();GreatJarTrialApproach.Tests();Hud.BossDetailsTests();RouteStability.Tests();MenuVisibility.Tests();OfflineNavigator.Tests();ArrivalRegions.Tests();NearbyCollectibles.Tests();Route.Tests();ChatGoal.Tests();Acceptance.Tests();Learning.Tests();TodoList.Tests();DetectorResearch.Tests();GoalBuffer.Tests();AreaChecklist.Tests();DialogueGroups.Tests();PlanQuality.Tests();ModelJson.Tests();FixedGuide.Tests();GuideMapOverlay.Tests();MapRouteOverlayTests.Tests();RoutePlaybackTests.Tests();ReferenceLibrary.Tests();WorldMarkerBridge.Tests();Hud.ContentReloadTests();Hud.ReleaseVersionBadgeTests();Hud.HeaderLayoutTests();PreparationAdvisor.Tests();FeedbackWindow.EnglishUiTests();StoryIndexBrowser.Tests();DetectorIntegrity.Tests();HoverProbeTests.Tests();return;}
   if(args.Contains("--research-current")){var current=new ChatGoal();current.Refresh();if(!current.HasGoal)throw new Exception("No current goal");var context=DetectorResearch.Prepare(current.Text);File.WriteAllText(Path.Combine(Hud.Root,"current-detector-research.json"),context);return;}
   try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_process_started",value=new{pid=Environment.ProcessId,args}})+Environment.NewLine);}catch{} // Claude 2026-10-21: trace silent start failures
   using var mutex=new System.Threading.Mutex(true,"Local\\EldenGuideTestHud",out var first);if(!first&&waitingPrev){for(var w=0;w<25&&!first;w++){System.Threading.Thread.Sleep(200);try{first=mutex.WaitOne(0,false);}catch(System.Threading.AbandonedMutexException){first=true;}}}
   if(!first){try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_second_instance_refused",value=new{pid=Environment.ProcessId}})+Environment.NewLine);}catch{}}if(!first){System.Windows.MessageBox.Show(UiI18n.T("已有一个指引 HUD 在运行（同一时间只允许一个，避免重复读取游戏和重复加载组件）。\n请先关闭正在运行的 HUD，再打开这一份。","Another GuideTestHud instance is already running.\nPlease close it before opening a new one."),"GuideTestHud",System.Windows.MessageBoxButton.OK,System.Windows.MessageBoxImage.Information);return;}
-  RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;Forms.WindowsFormsSynchronizationContext.AutoInstall=false;
+  RenderOptions.ProcessRenderMode=string.Equals(Environment.GetEnvironmentVariable("WITCHERGUIDE_HUD_SOFTWARE_RENDER"),"1",StringComparison.Ordinal)?RenderMode.SoftwareOnly:RenderMode.Default;Forms.WindowsFormsSynchronizationContext.AutoInstall=false;
   // Claude 2026-10-21 20:00: a start-up exception (e.g. rejected content) used to end the process silently.
   var app=new System.Windows.Application();
   app.DispatcherUnhandledException+=(_,e)=>{try{File.AppendAllText(Path.Combine(Hud.Root,"hud-trial.jsonl"),JsonSerializer.Serialize(new{at=DateTimeOffset.UtcNow,kind="hud_unhandled_exception",value=new{type=e.Exception.GetType().Name,message=e.Exception.Message,stack=e.Exception.StackTrace?[..Math.Min(e.Exception.StackTrace.Length,2000)]}})+Environment.NewLine);}catch{}};
@@ -90,6 +93,22 @@ sealed partial class Hud:Window {
   new RouteModeOption("grace_guidance","赐福模式"),
   new RouteModeOption("grace_particles","赐福（全粒子）"),
   new RouteModeOption("starry_grace","星辰导虫（实验）"),
+  new RouteModeOption("grace_wind","赐福微风"),
+  new RouteModeOption("moonwing","月光蝶径"),
+  new RouteModeOption("emberbloom","绯花余烬"),
+  new RouteModeOption("erdtree_leaf","黄金树飞叶"),
+  new RouteModeOption("spirit_hoof","祖灵蹄迹"),
+  new RouteModeOption("storm_hawk","风暴鹰引路"),
+  new RouteModeOption("glint_spindle","辉石星梭"),
+  new RouteModeOption("spirit_jelly","灵水母引潮"),
+  new RouteModeOption("magma_serpent","熔岩游蛇"),
+  new RouteModeOption("gleam_scarab","逐光粪金龟"),
+  new RouteModeOption("ghost_skiff","幽火灵舟"),
+  new RouteModeOption("eclipse_halo","日蚀残环"),
+  new RouteModeOption("cloud_ray","空灵 · 云鳐"),
+  new RouteModeOption("mirror_rift","虚幻 · 镜隙"),
+  new RouteModeOption("astral_river","星空 · 天河"),
+  new RouteModeOption(WorldMarkerBridge.ShuffleMode,"随机 · 每个目标"),
  };
  static readonly RouteModeOption[] routeModeOptionsEn=new[]{
   new RouteModeOption("off","Off"),
@@ -97,13 +116,29 @@ sealed partial class Hud:Window {
   new RouteModeOption("grace_guidance","Grace Guidance"),
   new RouteModeOption("grace_particles","Grace (Particles)"),
   new RouteModeOption("starry_grace","Starry Grace (Exp)"),
+  new RouteModeOption("grace_wind","Winds of Grace"),
+  new RouteModeOption("moonwing","Moonwing"),
+  new RouteModeOption("emberbloom","Emberbloom"),
+  new RouteModeOption("erdtree_leaf","Erdtree Leaves"),
+  new RouteModeOption("spirit_hoof","Ancestral Tracks"),
+  new RouteModeOption("storm_hawk","Stormhawk"),
+  new RouteModeOption("glint_spindle","Glintstone Spindle"),
+  new RouteModeOption("spirit_jelly","Spirit Jellyfish"),
+  new RouteModeOption("magma_serpent","Magma Serpent"),
+  new RouteModeOption("gleam_scarab","Gleam Scarab"),
+  new RouteModeOption("ghost_skiff","Ghostflame Skiff"),
+  new RouteModeOption("eclipse_halo","Eclipse Halo"),
+  new RouteModeOption("cloud_ray","Cloudray"),
+  new RouteModeOption("mirror_rift","Mirror Rift"),
+  new RouteModeOption("astral_river","Star River"),
+  new RouteModeOption(WorldMarkerBridge.ShuffleMode,"Shuffle per Goal"),
  };
  static RouteModeOption[] CurrentRouteModeOptions=>WorldMarkerBridge.IsEnglishUi()?routeModeOptionsEn:routeModeOptionsZh;
- readonly ComboBox routeModePicker=new(){ItemsSource=routeModeOptionsZh,DisplayMemberPath="title",Height=25,MinWidth=124,VerticalAlignment=VerticalAlignment.Center};
+ readonly ComboBox routeModePicker=new(){ItemsSource=routeModeOptionsZh,DisplayMemberPath="title",Height=25,MinWidth=154,MaxDropDownHeight=560,VerticalAlignment=VerticalAlignment.Center};
  readonly Button closeButton=new(){Content="✕",Padding=new Thickness(7,2,7,2),FontSize=12,ToolTip="关闭"};
  readonly Button langToggle=new(){Content="EN",Padding=new Thickness(6,2,6,2),FontSize=11.5,Margin=new Thickness(0,0,5,0)};
  readonly Button budgetButton=new(){Content="装备预算",Margin=new Thickness(0,3,0,2)};
- readonly TextBlock headTitle=new(){Text="法环攻略",Foreground=new SolidColorBrush(Color.FromRgb(234,209,154)),FontWeight=FontWeights.Bold,FontSize=15.5,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+ readonly TextBlock headTitle=new(){Text="赐福引路",Foreground=new SolidColorBrush(Color.FromRgb(234,209,154)),FontWeight=FontWeights.Bold,FontSize=15.5,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
  readonly TextBlock versionBadgeText=new(){Text="R191",Foreground=new SolidColorBrush(Color.FromRgb(232,208,155)),FontSize=10.5,FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
  readonly Border versionBadge=new(){Background=new SolidColorBrush(Color.FromArgb(85,84,65,30)),BorderBrush=new SolidColorBrush(Color.FromArgb(145,208,176,112)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),Padding=new Thickness(5,1,5,1),Margin=new Thickness(6,0,4,0),VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Left};
  readonly Expander settingsExpander=new(){Header="更多设置与工具",IsExpanded=false,Foreground=new SolidColorBrush(Color.FromRgb(186,198,210)),FontSize=12,Margin=new Thickness(0,6,0,2)};
@@ -113,12 +148,39 @@ sealed partial class Hud:Window {
  readonly Button backButton=new(){Content="本段概览",Padding=new Thickness(10,5,10,5),FontSize=12,Margin=new Thickness(0,0,8,0)};
  readonly Button registryButton=new(){Content="区域清单",Padding=new Thickness(10,5,10,5),FontSize=12,Margin=new Thickness(0,0,8,0)};
  readonly Button screenToggleButton=new(){Content="切到副屏",Padding=new Thickness(10,5,10,5),FontSize=12};
+ readonly Button secondaryAnchorQuickButton=new(){Content="右上",Padding=new Thickness(8,5,8,5),FontSize=12,Margin=new Thickness(6,0,0,0),Visibility=Visibility.Collapsed};
+ readonly Button secondaryAnchorSettingButton=new(){Content="副屏吸附：右上",Padding=new Thickness(8,3,8,3),FontSize=11.5,Margin=new Thickness(0,0,6,4)};
+ readonly Button hudHotkeyButton=new(){Content="HUD热键：Y",Padding=new Thickness(8,3,8,3),FontSize=11.5,Margin=new Thickness(0,0,6,4)};
+ readonly Button trailHotkeyButton=new(){Content="导航线热键：U",Padding=new Thickness(8,3,8,3),FontSize=11.5,Margin=new Thickness(0,0,6,4)};
+ bool userHiddenByHotkey;
+ string? hotkeyCaptureTarget;
+ long hotkeyCaptureDeadlineMs;
+ readonly HashSet<int> hotkeyCapturePrevDown=new();
+ bool hudKeyWasDown,trailKeyWasDown;
  bool updatingRouteMode;
  const string TestedHash="1A3547101327F65D0C76DA2F9190AC0AA66871EA42BAE2AECC61E11A8B597891";
- readonly TextBlock state=new(),stats=new(),hint=new(),note=new();readonly TextBlock navigationStatus=new(){FontSize=11.5,Foreground=new SolidColorBrush(Color.FromRgb(138,205,244)),TextWrapping=TextWrapping.Wrap,MaxHeight=68,TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,3,0,4)};readonly TextBlock damageExpectedText=new(){FontSize=11.5,FontWeight=FontWeights.SemiBold,Foreground=new SolidColorBrush(Color.FromRgb(255,214,138)),TextWrapping=TextWrapping.Wrap};readonly Border damageExpectedBanner=new(){Background=new SolidColorBrush(Color.FromArgb(170,92,42,12)),BorderBrush=new SolidColorBrush(Color.FromArgb(200,245,158,11)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(5),Padding=new Thickness(8,4,8,4),Margin=new Thickness(0,0,0,5),Visibility=Visibility.Collapsed};readonly Button next=new(),restart=new();readonly Route route=new();readonly ChatGoal chatGoal=new();readonly Backend backend=new();readonly Acceptance acceptance=new();readonly Learning learning=new();bool requestingNext;string latestStats="",attemptedContract="",requestLabel="",learningStartedFor="";JsonElement latestSample;
+ readonly TextBlock state=new(),stats=new(),hint=new(),note=new();readonly TextBlock navigationStatus=new(){FontSize=11.5,Foreground=new SolidColorBrush(Color.FromRgb(138,205,244)),TextWrapping=TextWrapping.Wrap,MaxHeight=68,TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,3,0,4)};readonly TextBlock damageExpectedText=new(){FontSize=11.5,FontWeight=FontWeights.SemiBold,Foreground=new SolidColorBrush(Color.FromRgb(255,214,138)),TextWrapping=TextWrapping.Wrap};readonly Border damageExpectedBanner=new(){Background=new SolidColorBrush(Color.FromArgb(170,92,42,12)),BorderBrush=new SolidColorBrush(Color.FromArgb(200,245,158,11)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(5),Padding=new Thickness(8,4,8,4),Margin=new Thickness(0,0,0,5),Visibility=Visibility.Collapsed};readonly TextBlock watchpointText=new(){FontSize=11.0,FontWeight=FontWeights.SemiBold,Foreground=new SolidColorBrush(Color.FromRgb(253,230,138)),TextWrapping=TextWrapping.Wrap};readonly Border watchpointBanner=new(){Background=new SolidColorBrush(Color.FromArgb(150,74,52,16)),BorderBrush=new SolidColorBrush(Color.FromArgb(190,234,179,8)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(5),Padding=new Thickness(8,4,8,4),Margin=new Thickness(0,0,0,5),Visibility=Visibility.Collapsed};readonly Button next=new(),restart=new();readonly Route route=new();readonly ChatGoal chatGoal=new();readonly Backend backend=new();readonly Acceptance acceptance=new();readonly Learning learning=new();bool requestingNext;string latestStats="",attemptedContract="",requestLabel="",learningStartedFor="";JsonElement latestSample;
  internal static (string badge,string tooltip) LoadReleaseVersionBadge(string root){
   try{
    static string ReadJsonProp(JsonElement el,string k)=>el.TryGetProperty(k,out var v)&&v.ValueKind==JsonValueKind.String?(v.GetString()??"").Trim():"";
+   // GraceTrail 2.0+: read root gracetrail-version.json first so HUD badge matches release package version
+   var gtVerPath=Path.Combine(root,"..","gracetrail-version.json");
+   if(File.Exists(gtVerPath)){
+    try{
+     using var gd=JsonDocument.Parse(File.ReadAllText(gtVerPath));
+     var gv=ReadJsonProp(gd.RootElement,"version");
+     if(!string.IsNullOrWhiteSpace(gv)){
+      var gvDisp=gv.StartsWith("v",StringComparison.OrdinalIgnoreCase)?gv:"v"+gv;
+      var contentName="";
+      var cp=Path.Combine(root,"data/guides/content-release.json");
+      if(File.Exists(cp)){
+       try{using var cd=JsonDocument.Parse(File.ReadAllText(cp));contentName=ReadJsonProp(cd.RootElement,"name");}catch{}
+      }
+      var gTip=string.IsNullOrWhiteSpace(contentName)?$"GraceTrail {gvDisp}":$"GraceTrail {gvDisp}\nContent: {contentName}";
+      return (gvDisp,gTip);
+     }
+    }catch{}
+   }
    string name="",pub="",relVer="";
    var p=Path.Combine(root,"data/guides/content-release.json");
    if(File.Exists(p)){
@@ -171,7 +233,7 @@ sealed partial class Hud:Window {
     return (shortBadge,tip);
    }
   }catch{}
-  return ("v1.0","WitcherGuide Elden Ring");
+  return ("v2.0.0-alpha","GraceTrail Elden Ring");
  }
  public static void ReleaseVersionBadgeTests(){
   var tmp=Path.Combine(Path.GetTempPath(),"wg-verbadge-"+Guid.NewGuid().ToString("N"));
@@ -197,6 +259,10 @@ sealed partial class Hud:Window {
    File.WriteAllText(Path.Combine(app1,"hud-bin","hud-build-tag.txt"),"perf\n");
    var (b4,t4)=LoadReleaseVersionBadge(app1);
    if(b4!="v0.2.7-alpha · perf"||!t4.Contains("R216 · perf"))throw new Exception($"ReleaseVersionBadge case4 failed: badge='{b4}' tip='{t4}'");
+   // 5) GraceTrail 2.0+ gracetrail-version.json overrides legacy release-meta.json / content-release.json
+   File.WriteAllText(Path.Combine(p1,"gracetrail-version.json"),"{\"product\":\"GraceTrail\",\"version\":\"2.0.0-alpha\",\"dataSchemaVersion\":1,\"minDataSchemaVersion\":1}");
+   var (b5,t5)=LoadReleaseVersionBadge(app1);
+   if(b5!="v2.0.0-alpha"||!t5.StartsWith("GraceTrail v2.0.0-alpha"))throw new Exception($"ReleaseVersionBadge case5 failed: badge='{b5}' tip='{t5}'");
   }finally{try{Directory.Delete(tmp,true);}catch{}}
  }
  internal static (StackPanel headerBlock,DockPanel head,Border headSep,Grid titleRow) BuildHeaderBlock(TextBlock title,Border badge,Button lang,Button world,Button close){
@@ -232,6 +298,12 @@ sealed partial class Hud:Window {
   close.FontSize=en?11.5:12.0;
  }
  public static void HeaderLayoutTests(){
+  var ids=routeModeOptionsZh.Select(o=>o.mode).ToArray();
+  var expectedModes=new[]{"off","cyan_arrows","grace_guidance","grace_particles"}
+   .Concat(WorldMarkerBridge.ShuffleStyles).Append(WorldMarkerBridge.ShuffleMode);
+  if(!ids.SequenceEqual(routeModeOptionsEn.Select(o=>o.mode))||ids.Distinct().Count()!=ids.Length||
+     !ids.SequenceEqual(expectedModes)||routeModeOptionsZh.Concat(routeModeOptionsEn).Any(o=>string.IsNullOrWhiteSpace(o.title)))
+   throw new Exception("Trail options and shuffle range must match in both languages");
   // R217 HUD polish verification: header docked outside ScrollViewer (Dock.Top) and EN-Auto fits comfortably inside 378px
   var title=new TextBlock{Text="WitcherGuide",FontWeight=FontWeights.Bold,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
   var badgeText=new TextBlock{Text="v0.2.7-alpha · R217",FontWeight=FontWeights.SemiBold,TextTrimming=TextTrimming.CharacterEllipsis};
@@ -263,9 +335,53 @@ sealed partial class Hud:Window {
   if(titleRow.ActualWidth<=0||badge.ActualWidth<=0)throw new Exception("Header titleRow/badge collapsed after Arrange");
  }
  TrajectoryRecorder? trajectory;
- Process? probe;bool running,validated,closing,aligned,paused;DateTime lastSample=DateTime.MinValue,lastUnavailable=DateTime.MinValue;bool lastUnavailableHudHidden;int samples,changes;string map="";bool? oldGrace,oldBoss,oldReward;
+ const string TelemetryPipeName="EldenGuideTelemetry-v1";
+ CancellationTokenSource? telemetryCts;bool running,validated,closing,aligned,paused;DateTime lastSample=DateTime.MinValue,lastUnavailable=DateTime.MinValue;bool lastUnavailableHudHidden;int samples,changes;string map="";bool? oldGrace,oldBoss,oldReward;
  static void WriteHudVisibility(bool hidden,string reason){try{var path=Path.Combine(Root,"hud-visibility.json");var tmp=path+".tmp";File.WriteAllText(tmp,JsonSerializer.Serialize(new{hiddenForMenuOrCutscene=hidden,reason,hudPid=Environment.ProcessId,at=DateTimeOffset.UtcNow}));File.Move(tmp,path,true);}catch{}}
  GuideMapOverlay? guideMap;
+ MinimapRouteOverlay? minimapRoute;
+ MapRouteConfig mapRouteConfig=MapRouteConfig.Load(Root);
+ static readonly RouteModeOption[] mapRouteOptionsZh=new[]{
+  new RouteModeOption("A","方案A：极简发光+顺路绿点"),
+  new RouteModeOption("B","方案B：收集雷达+高度差值"),
+  new RouteModeOption("C","方案C：战术分段+动作标记"),
+  new RouteModeOption("D","方案D：纯净路线（零文字）"),
+  new RouteModeOption("off","关闭地图画线"),
+ };
+ static readonly RouteModeOption[] mapRouteOptionsEn=new[]{
+  new RouteModeOption("A","Preset A: Crisp + En-Route"),
+  new RouteModeOption("B","Preset B: Loot Radar + ΔY"),
+  new RouteModeOption("C","Preset C: Tactical Actions"),
+  new RouteModeOption("D","Preset D: Clean Line Only"),
+  new RouteModeOption("off","Map Line: Off"),
+ };
+ readonly TextBlock mapRouteLabel=new(){Text="地图线：",Foreground=new SolidColorBrush(Color.FromRgb(176,190,204)),FontSize=11.5,VerticalAlignment=VerticalAlignment.Center};
+ readonly ComboBox mapRoutePicker=new(){ItemsSource=mapRouteOptionsZh,DisplayMemberPath="title",Height=24,MinWidth=166,FontSize=11,Margin=new Thickness(2,0,0,0),ToolTip="同步在大地图与 JourneyHUD 小地图上绘制实时路线与顺路物品提示（免重启热切，配置见 map-route-overlay.json）。"};
+ readonly TextBlock minimapStatusText=new(){Text="仅大地图",FontSize=10.5,Foreground=new SolidColorBrush(Color.FromRgb(145,165,185)),VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6,0,0,0)};
+ readonly CheckBox orderDebugToggle=new(){Content="顺序调试(10段)",FontSize=11,Foreground=new SolidColorBrush(Color.FromRgb(226,201,138)),VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,0,4),ToolTip="物品顺序调试模式：大地图与小地图最多显示 10 段预看路线；切出游戏窗口时大地图路线仍保持可见（地面 3D 线仍保持单段）。配置保存在 map-route-overlay.json。"};
+ bool updatingMapRoute;
+ void RefreshMapRouteUi(){
+  bool en=UiI18n.IsEnglish;
+  var opts=en?mapRouteOptionsEn:mapRouteOptionsZh;
+  updatingMapRoute=true;
+  mapRouteLabel.Text=en?"Map Line: ":"地图线：";
+  mapRoutePicker.ItemsSource=opts;
+  mapRoutePicker.SelectedItem=opts.FirstOrDefault(o=>o.mode==mapRouteConfig.preset)??opts[0];
+  orderDebugToggle.Content=en?"Order Debug (10 segs, bg visible)":"顺序调试(10段·切出可见)";
+  orderDebugToggle.IsChecked=mapRouteConfig.orderDebugMode;
+  HudUiPerf.SetVisibility(orderDebugToggle,(DebugToolsSettings.Load(Root).playbackTools||mapRouteConfig.orderDebugMode)?Visibility.Visible:Visibility.Collapsed);
+  updatingMapRoute=false;
+  var jh=minimapRoute?.CurrentJourneySettings;
+  if(jh?.installed==true){
+   HudUiPerf.SetText(minimapStatusText,en?"Mini ✓":"小地图✓");
+   minimapStatusText.Foreground=new SolidColorBrush(Color.FromRgb(92,235,148));
+   minimapStatusText.ToolTip=en?$"JourneyHUD detected ({jh.shape}, R={jh.range}m). Live synced with JourneyHUD.toml.":$"已检测到 JourneyHUD 小地图插件（{jh.shape}，量程 {jh.range}m），自动读取 JourneyHUD.toml 同步。";
+  }else{
+   HudUiPerf.SetText(minimapStatusText,en?"Map only":"仅大地图");
+   minimapStatusText.Foreground=new SolidColorBrush(Color.FromRgb(145,165,185));
+   minimapStatusText.ToolTip=en?"JourneyHUD.dll not loaded in eldenring.exe; minimap line skipped automatically (World Map line still active).":"未检测到 JourneyHUD.dll，自动跳过小地图绘制（大地图画线仍正常生效）。";
+  }
+ }
  WorldMarkerBridge? worldMarkers;readonly Button worldToggle=new(){Padding=new Thickness(7,2,7,2),FontSize=11.5,Margin=new Thickness(0,0,5,0)};
  FeedbackWindow? feedbackWindow;
  readonly TodoList todos=new(Path.Combine(Root,"todo-progress.json"));readonly StackPanel completedRows=new();readonly CheckBox currentCheck=new();int todoVersion=-1;
@@ -290,7 +406,7 @@ sealed partial class Hud:Window {
   paused=idle;
   WatchContentRelease();
   resumeCompletedOnStartup=acceptance.Fired;
-  Title="法环攻略 · 固定流程";Width=404;SizeToContent=SizeToContent.Height;MinHeight=180;MaxHeight=560;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;Topmost=true;ShowActivated=false;ShowInTaskbar=true;
+  Title="赐福引路 · 固定流程";Width=404;SizeToContent=SizeToContent.Height;MinHeight=180;MaxHeight=560;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;Topmost=true;ShowActivated=false;ShowInTaskbar=true;
   AllowsTransparency=true;
   Background=Brushes.Transparent;Foreground=new SolidColorBrush(Color.FromRgb(240,244,248));FontFamily=UiI18n.Font;FontSize=13.5;
   ApplyTransparentButtons();
@@ -314,14 +430,23 @@ sealed partial class Hud:Window {
    try{feedbackWindow=new FeedbackWindow(this,()=>latestSample.ValueKind==JsonValueKind.Undefined?default:latestSample.Clone(),()=>fixedGuide.Library.modules.SelectMany(m=>m.steps).FirstOrDefault(s=>s.id==fixedActive)?.title??fixedGuide.Module.title,issueBridge:issueBridge);feedbackWindow.Closed+=(_,_)=>feedbackWindow=null;await feedbackWindow.WaitForCapture();if(!closing)feedbackWindow?.Show();}finally{feedbackButton.IsEnabled=true;}
   };DockPanel.SetDock(feedbackButton,Dock.Right);navigationButtons.Children.Add(feedbackButton);
   var routeModeBox=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};routeModeBox.Children.Add(routeModeLabel);routeModeBox.Children.Add(routeModePicker);navigationButtons.Children.Add(routeModeBox);grid.Children.Add(navigationButtons);
+  mapRoutePicker.SelectionChanged+=(_,_)=>{if(updatingMapRoute||mapRoutePicker.SelectedItem is not RouteModeOption opt)return;mapRouteConfig=mapRouteConfig with{preset=MapRouteConfig.NormalizePreset(opt.mode)};minimapRoute?.SetConfig(mapRouteConfig,persist:true);lastMapRouteEvalMs=0;RefreshMapRouteUi();};
+  orderDebugToggle.Checked+=(_,_)=>{if(updatingMapRoute)return;mapRouteConfig=mapRouteConfig with{orderDebugMode=true};RouteChainBuilder.OrderDebugMode=true;minimapRoute?.SetConfig(mapRouteConfig,persist:true);lastMapRouteEvalMs=0;RefreshMapRouteUi();};
+  orderDebugToggle.Unchecked+=(_,_)=>{if(updatingMapRoute)return;mapRouteConfig=mapRouteConfig with{orderDebugMode=false};RouteChainBuilder.OrderDebugMode=false;minimapRoute?.SetConfig(mapRouteConfig,persist:true);lastMapRouteEvalMs=0;RefreshMapRouteUi();};
+  var mapRouteRow=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,0,2)};mapRouteRow.Children.Add(mapRouteLabel);mapRouteRow.Children.Add(mapRoutePicker);mapRouteRow.Children.Add(minimapStatusText);grid.Children.Add(mapRouteRow);
+  AddNgpRandomizerUi(grid);
   AddIssueBridgeUi(grid);
   grid.Children.Add(navigationStatus);
   damageExpectedBanner.Child=damageExpectedText;
   grid.Children.Add(damageExpectedBanner);
+  watchpointBanner.Child=watchpointText;
+  grid.Children.Add(watchpointBanner);
+  var hoverRow=new DockPanel{LastChildFill=true};DockPanel.SetDock(hoverUndoButton,Dock.Right);hoverUndoButton.Click+=(_,_)=>UndoSessionReorder();hoverRow.Children.Add(hoverUndoButton);hoverRow.Children.Add(hoverProbeText);hoverProbeBanner.Child=hoverRow;
+  grid.Children.Add(hoverProbeBanner);
   var goalCard=new Border{Background=new SolidColorBrush(Color.FromArgb(42,28,39,51)),BorderBrush=new SolidColorBrush(Color.FromArgb(88,200,168,108)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),Padding=new Thickness(9,7,9,7),Margin=new Thickness(0,2,0,6)};
   var list=new StackPanel();list.Children.Add(completedRows);list.Children.Add(choiceRows);
-  hint.Text="等待有效状态快照。";hint.TextWrapping=TextWrapping.Wrap;hint.LineHeight=22;hint.MaxWidth=342;hint.MaxHeight=92;hint.TextTrimming=TextTrimming.CharacterEllipsis;
-  currentCheck.Content=hint;currentCheck.Foreground=Brushes.White;currentCheck.IsHitTestVisible=false;currentCheck.Focusable=false;currentCheck.VerticalContentAlignment=VerticalAlignment.Top;currentCheck.Margin=new Thickness(0,2,0,0);currentCheck.Click+=(_,_)=>SkipDisplayedGoal();list.Children.Add(currentCheck);
+  hint.Text="等待有效状态快照。";hint.TextWrapping=TextWrapping.Wrap;hint.LineHeight=22;hint.MaxWidth=320;hint.MaxHeight=92;hint.TextTrimming=TextTrimming.CharacterEllipsis;
+  currentCheck.Content=null;currentCheck.Foreground=Brushes.White;currentCheck.IsHitTestVisible=false;currentCheck.Focusable=false;currentCheck.VerticalAlignment=VerticalAlignment.Top;currentCheck.Margin=new Thickness(0,5,4,0);currentCheck.Click+=(_,_)=>SkipDisplayedGoal();var currentRow=new DockPanel{LastChildFill=true,Margin=new Thickness(0,2,0,0)};DockPanel.SetDock(currentCheck,Dock.Left);currentRow.Children.Add(currentCheck);currentRow.Children.Add(hint);list.Children.Add(currentRow);
   graceReference.Foreground=new SolidColorBrush(Color.FromRgb(226,201,138));graceReference.FontSize=11.5;
   list.Children.Add(summonBanner);
   list.Children.Add(graceReference);
@@ -336,13 +461,18 @@ sealed partial class Hud:Window {
   var quickTools=new WrapPanel{Margin=new Thickness(0,2,0,4)};
   AddTrajectoryControls(quickTools);
   next.Content="重新核对";next.Padding=new Thickness(8,3,8,3);next.FontSize=11.5;next.Margin=new Thickness(0,0,6,4);next.IsEnabled=false;next.Click+=async(_,_)=>await RequestNext();quickTools.Children.Add(next);
-  restart.Content="开始读取";restart.Padding=new Thickness(8,3,8,3);restart.FontSize=11.5;restart.Margin=new Thickness(0,0,0,4);restart.Click+=async(_,_)=>{if(running){paused=true;restart.IsEnabled=false;try{if(probe is {HasExited:false})probe.Kill(entireProcessTree:true);}catch{}return;}await StartProbe();};quickTools.Children.Add(restart);
+  restart.Content="开始读取";restart.Padding=new Thickness(8,3,8,3);restart.FontSize=11.5;restart.Margin=new Thickness(0,0,6,4);restart.Click+=async(_,_)=>{if(running){paused=true;restart.IsEnabled=false;try{telemetryCts?.Cancel();}catch{}return;}await StartProbe();};quickTools.Children.Add(restart);
+  quickTools.Children.Add(secondaryAnchorSettingButton);
+  hudHotkeyButton.Click+=(_,_)=>{BeginHotkeyCapture("hud");};
+  trailHotkeyButton.Click+=(_,_)=>{BeginHotkeyCapture("trail");};
+  quickTools.Children.Add(hudHotkeyButton);
+  quickTools.Children.Add(trailHotkeyButton);
   settingsPanel.Children.Add(quickTools);
   budgetButton.Click+=(_,_)=>OpenPreparation();settingsPanel.Children.Add(budgetButton);
   AddGuidePickers(settingsPanel);
   settingsPanel.Children.Add(nearbyLegend);
   settingsPanel.Children.Add(bufferInfo);
-  note.Text="正常自动推进，漏检时才手动补推。";note.TextWrapping=TextWrapping.Wrap;note.FontSize=11;note.Foreground=new SolidColorBrush(Color.FromRgb(165,178,192));note.Margin=new Thickness(0,4,0,2);settingsPanel.Children.Add(note);
+  note.Text="正常自动推进，漏检时才手动补推。";note.TextWrapping=TextWrapping.Wrap;note.FontSize=11;note.Foreground=new SolidColorBrush(Color.FromRgb(165,178,192));note.Margin=new Thickness(0,4,0,2);AddPlaybackUi(settingsPanel);settingsPanel.Children.Add(orderDebugToggle);settingsPanel.Children.Add(note);
   settingsExpander.Content=settingsPanel;settingsExpander.Expanded+=(_,_)=>{if(latestSample.ValueKind==JsonValueKind.Object){RefreshStatsText(latestSample,force:true);lastPreparationRender=default;UpdatePreparation(latestSample);}};grid.Children.Add(settingsExpander);
   if(chatGoal.HasGoal)todos.SetCurrent(chatGoal.Text);RenderTodos();
   backButton.Click+=(_,_)=>{if(FixedMode){showFixedOverview=!showFixedOverview;fixedUiKey="";return;}if(chatGoal.HasGoal){chatGoal.Back();hint.Text=chatGoal.Hint;}else{route.Back();hint.Text=route.Text;}};buttons.Children.Add(backButton);
@@ -352,18 +482,32 @@ sealed partial class Hud:Window {
    var en=UiI18n.IsEnglish;
    var pref=PortableHudPosition.LoadPreference(Root);
    var onSec=pref.mode=="secondary"&&PortableHudPosition.IsDockedOnSecondary;
+   var corner=PortableHudPosition.AnchorLabel(pref.secondaryAnchor,en);
    HudUiPerf.SetContent(screenToggleButton,onSec?(en?"Game Screen":"回主屏"):(en?"2nd Screen":"切到副屏"));
    HudUiPerf.SetToolTip(screenToggleButton,onSec
-    ?(en?"Currently snapped to top-right of secondary monitor. Click to move back to game screen (or next monitor).":"当前已磁吸在副屏右上角（不遮挡主屏游戏画面）。点击切回主游戏屏（多副屏时依次轮换）。")
-    :(en?"Snap HUD magnetically to the top-right corner of your secondary monitor (avoids overlaying 4K HDR game window).":"一键将 HUD 磁吸到副屏右上角（彻底避开主屏游戏画面与 DWM 透明叠层）。"));
+    ?(en?$"Currently snapped to {corner} of secondary monitor. Click to move back to game screen (or next monitor).":$"当前已磁吸在副屏{corner}角（不遮挡主屏游戏画面）。点击切回主游戏屏（多副屏时依次轮换）。")
+    :(en?$"Snap HUD magnetically to the {corner} corner of your secondary monitor (avoids overlaying 4K HDR game window).":$"一键将 HUD 磁吸到副屏{corner}角（彻底避开主屏游戏画面与 DWM 透明叠层）。"));
+   HudUiPerf.SetContent(secondaryAnchorQuickButton,corner);
+   HudUiPerf.SetToolTip(secondaryAnchorQuickButton,en?"Click to cycle secondary monitor snap corner (Top-Right / Top-Left / Bottom-Right / Bottom-Left).":"点击切换副屏磁吸角落（右上 / 左上 / 右下 / 左下）。");
+   var wantVis=onSec?Visibility.Visible:Visibility.Collapsed;
+   if(secondaryAnchorQuickButton.Visibility!=wantVis)secondaryAnchorQuickButton.Visibility=wantVis;
+   HudUiPerf.SetContent(secondaryAnchorSettingButton,en?$"2nd Snap: {corner}":$"副屏吸附：{corner}");
+   HudUiPerf.SetToolTip(secondaryAnchorSettingButton,en?"Choose which corner the HUD snaps to on a secondary monitor (Top-Right / Top-Left / Bottom-Right / Bottom-Left).":"设置 HUD 在副屏上的磁吸位置（右上 / 左上 / 右下 / 左下），切换后立即生效并记忆。");
   }
   void ClampPositionToGameScreen(){PortableHudPosition.ClampWindow(this,ref lastHudPositionSig,Root);UpdateScreenToggleButton();}
+  void CycleSecondaryAnchor(){
+   PortableHudPosition.CycleSecondaryAnchor(this,Root,ref lastHudPositionSig);
+   UpdateScreenToggleButton();
+  }
   screenToggleButton.Click+=(_,_)=>{
    var switched=PortableHudPosition.CycleDisplayMonitor(this,Root,ref lastHudPositionSig);
    UpdateScreenToggleButton();
    if(!switched)HudUiPerf.SetText(note,UiI18n.T("当前仅检测到 1 块显示器，无法切换到副屏。","Only 1 monitor detected; secondary monitor unavailable."));
   };
+  secondaryAnchorQuickButton.Click+=(_,_)=>CycleSecondaryAnchor();
+  secondaryAnchorSettingButton.Click+=(_,_)=>CycleSecondaryAnchor();
   buttons.Children.Add(screenToggleButton);
+  buttons.Children.Add(secondaryAnchorQuickButton);
   ApplyUiLanguage();
   EventHandler onDisplayChanged=(_,_)=>{try{Dispatcher.BeginInvoke(()=>ClampPositionToGameScreen());}catch{}};
   Microsoft.Win32.SystemEvents.DisplaySettingsChanged+=onDisplayChanged;
@@ -374,13 +518,15 @@ sealed partial class Hud:Window {
   };
   SizeChanged+=(_,_)=>ClampPositionToGameScreen();
   DpiChanged+=(_,_)=>ClampPositionToGameScreen();
-  bool overlaysInitialized=false;Loaded+=async(_,_)=>{ClampPositionToGameScreen();if(overlaysInitialized)return;overlaysInitialized=true;try{guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_unavailable",new{error=ex.Message});}try{worldMarkers=new WorldMarkerBridge();UpdateWorldToggle();if(worldMarkers!=null){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}UpdateDamageExpectedBanner();}catch(Exception ex){Log("world_markers_unavailable",new{error=ex.Message});}if(!idle)await StartProbe();else{state.Text=UiI18n.T("读取已暂停","Paused");hint.Text=UiI18n.T("点击“开始读取”继续自动推进。","Click Start to resume.");}};
+  bool overlaysInitialized=false;Loaded+=async(_,_)=>{ClampPositionToGameScreen();if(overlaysInitialized)return;overlaysInitialized=true;try{guideMap=new GuideMapOverlay();}catch(Exception ex){Log("map_overlay_unavailable",new{error=ex.Message});}try{minimapRoute=new MinimapRouteOverlay(()=>guideMap?.IsMapOpen==true);minimapRoute.SetConfig(mapRouteConfig,persist:false);}catch(Exception ex){Log("minimap_overlay_unavailable",new{error=ex.Message});}try{worldMarkers=new WorldMarkerBridge();UpdateWorldToggle();if(worldMarkers!=null){navigationStatus.Text=worldMarkers.NavigationStatus;navigationStatus.ToolTip=worldMarkers.RouteHint;}UpdateDamageExpectedBanner();}catch(Exception ex){Log("world_markers_unavailable",new{error=ex.Message});}if(!idle)await StartProbe();else{state.Text=UiI18n.T("读取已暂停","Paused");hint.Text=UiI18n.T("点击“开始读取”继续自动推进。","Click Start to resume.");}};
   var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};timer.Tick+=(_,_)=>{
    ClampPositionToGameScreen();
    if(running&&lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds>3){aligned=false;HudUiPerf.SetText(state,UiI18n.T("状态过期，暂不推进","Stale snapshot · Paused"));HudUiPerf.SetEnabled(next,false);HudUiPerf.SetText(hint,UiI18n.T("等待下一次可信快照。","Waiting for fresh snapshot."));UpdatePreparation(default);}
    if(!running&&!paused&&!closing&&DateTime.UtcNow>=reconnectAfter){var lg=KnownBuilds.LiveGames();var one=lg.Length==1;foreach(var g in lg)g.Dispose();if(one){reconnectAfter=DateTime.UtcNow.AddSeconds(5);_=StartProbe();}}
    RenderBufferStatus();
    UpdateWorldToggle();
+   RefreshMapRouteUi();
+   RefreshNgpRandomizerUi();
    if(worldMarkers!=null&&(!worldMarkers.ShowDisconnectedGrace||!running||lastSample==DateTime.MinValue||(DateTime.UtcNow-lastSample).TotalSeconds>2)){var tn=worldMarkers.NavigationStatus;if(HudUiPerf.ShouldCommitThrottledNavStatus(tn,navigationStatus.Text,Environment.TickCount64,ref lastNavStatusCommitMs,500))HudUiPerf.SetText(navigationStatus,tn);HudUiPerf.SetToolTip(navigationStatus,worldMarkers.RouteHint);}
    UpdateDamageExpectedBanner();
    worldMarkers?.EnsureBackend();
@@ -393,18 +539,80 @@ sealed partial class Hud:Window {
    var hideForCutscene=unavailableRecent&&(lastSample!=DateTime.MinValue||lastUnavailableHudHidden);
    var hidden=menuVisibility.Update(latestSample,Environment.TickCount64,fresh,hideForCutscene);
    worldMarkers?.SetExternalHidden(hidden);
-   var hideHudWindow=hidden&&!PortableHudPosition.IsDockedOnSecondary;
+   minimapRoute?.SetExternalHidden(hidden);
+   var hideHudWindow=userHiddenByHotkey||(hidden&&!PortableHudPosition.IsDockedOnSecondary);
    if(hideHudWindow)SetBossMenuHidden(true);
-   if(hideHudWindow&&!autoHidden){autoHidden=true;Hide();WriteHudVisibility(true,"menu_or_cutscene");Log("guide_hidden_for_menu",new{at=DateTimeOffset.UtcNow,cutsceneUnavailable=hideForCutscene});}else if(!hideHudWindow&&autoHidden){autoHidden=false;Show();WriteHudVisibility(false,"visible");Log("guide_restored_after_menu",new{at=DateTimeOffset.UtcNow});}
+   if(hideHudWindow&&!autoHidden){autoHidden=true;Hide();WriteHudVisibility(true,userHiddenByHotkey?"user_hotkey":"menu_or_cutscene");Log("guide_hidden_for_menu",new{at=DateTimeOffset.UtcNow,cutsceneUnavailable=hideForCutscene,userHotkey=userHiddenByHotkey});}else if(!hideHudWindow&&autoHidden){autoHidden=false;Show();WriteHudVisibility(false,"visible");Log("guide_restored_after_menu",new{at=DateTimeOffset.UtcNow});}
    if(!hideHudWindow)SetBossMenuHidden(false);
   };visibilityTimer.Start();
-  Closed+=(_,_)=>{closing=true;Microsoft.Win32.SystemEvents.DisplaySettingsChanged-=onDisplayChanged;WriteHudVisibility(false,"closed");trajectory?.Dispose();trajectory=null;timer.Stop();visibilityTimer.Stop();guideMap?.Close();worldMarkers?.Dispose();bossWindow?.Close();preparationWindow?.Close();try{if(probe is {HasExited:false})probe.Kill(entireProcessTree:true);}catch{}probe?.Dispose();backend.Dispose();bufferBackend.Dispose();};
+  var selfPid=Environment.ProcessId;
+  bool playbackKeyWasDown=false;
+  bool hoverProbeKeyWasDown=false;
+  bool hoverAcceptKeyWasDown=false;
+  var hotkeyTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(80)};
+  hotkeyTimer.Tick+=(_,_)=>{
+   if(closing)return;
+   var hk=HudHotkeys.Load(Root);
+   if(hotkeyCaptureTarget!=null){
+    if(Environment.TickCount64>hotkeyCaptureDeadlineMs){hotkeyCaptureTarget=null;UpdateHotkeyButtons();return;}
+    var captured=HudHotkeys.PollCaptureKey(hotkeyCapturePrevDown);
+    if(captured!=null){
+     var nextKey=captured=="ESCAPE"?HudHotkeys.DisabledKey:captured=="BACK"?(hotkeyCaptureTarget=="hud"?HudHotkeys.DefaultToggleHudKey:HudHotkeys.DefaultToggleTrailKey):captured;
+     var updated=hotkeyCaptureTarget=="hud"?hk with{toggleHudKey=nextKey}:hk with{toggleTrailKey=nextKey};
+     HudHotkeys.Save(Root,updated);
+     hotkeyCaptureTarget=null;
+     hudKeyWasDown=true;trailKeyWasDown=true;
+     UpdateHotkeyButtons();
+    }
+    return;
+   }
+   bool allow=feedbackWindow==null&&!HudHotkeys.AnyModifierHeld()&&HudHotkeys.IsEligibleForegroundWindow(selfPid);
+   if(HudHotkeys.TryGetVirtualKey(hk.toggleHudKey,out var hudVk)){
+    bool down=(GetAsyncKeyState(hudVk)&0x8000)!=0;
+    if(HudHotkeys.EvaluateEdge(down,ref hudKeyWasDown,allow)){
+     userHiddenByHotkey=!userHiddenByHotkey;
+     if(userHiddenByHotkey){if(!autoHidden){autoHidden=true;Hide();SetBossMenuHidden(true);WriteHudVisibility(true,"user_hotkey");}}
+     else if(autoHidden&&!menuVisibility.Update(latestSample,Environment.TickCount64,lastSample!=DateTime.MinValue&&(DateTime.UtcNow-lastSample).TotalSeconds<3,false)){SetBossMenuHidden(false);autoHidden=false;this.Show();WriteHudVisibility(false,"user_hotkey");}
+     Log("hotkey_toggle_hud",new{at=DateTimeOffset.UtcNow,hidden=userHiddenByHotkey,key=hk.toggleHudKey});
+    }
+   }else hudKeyWasDown=false;
+   if(HudHotkeys.TryGetVirtualKey(hk.toggleTrailKey,out var trailVk)){
+    bool down=(GetAsyncKeyState(trailVk)&0x8000)!=0;
+    if(HudHotkeys.EvaluateEdge(down,ref trailKeyWasDown,allow)){
+     worldMarkers?.TogglePathDots();
+     UpdateWorldToggle();
+   RefreshMapRouteUi();
+   RefreshNgpRandomizerUi();
+     Log("hotkey_toggle_trail",new{at=DateTimeOffset.UtcNow,pathDots=worldMarkers?.Settings.pathDots,key=hk.toggleTrailKey});
+    }
+   }else trailKeyWasDown=false;
+   // Ctrl+X: advance route playback & simulated HUD step (ONLY when Elden Ring or HUD is foreground, never steals Cut in other apps).
+   bool ctrlDown=(GetAsyncKeyState(0x11)&0x8000)!=0;
+   bool altDown=(GetAsyncKeyState(0x12)&0x8000)!=0;
+   bool winDown=((GetAsyncKeyState(0x5B)|GetAsyncKeyState(0x5C))&0x8000)!=0;
+   bool xDown=(GetAsyncKeyState(0x58)&0x8000)!=0;
+   bool allowCtrlX=feedbackWindow==null&&ctrlDown&&!altDown&&!winDown&&HudHotkeys.IsEligibleForegroundWindow(selfPid);
+   var dbgTools=DebugToolsSettings.Load(Root);
+   if(dbgTools.playbackTools&&HudHotkeys.EvaluateEdge(xDown&&ctrlDown,ref playbackKeyWasDown,allowCtrlX)){
+    StartOrAdvancePlayback();
+    Log("hotkey_playback_next",new{at=DateTimeOffset.UtcNow,active=routePlayback.Active,index=routePlayback.Index,simNg=routePlayback.SimulateNg});
+   }
+   bool jDown=(GetAsyncKeyState(0x4A)&0x8000)!=0;
+   if(dbgTools.hoverReorderTools&&HudHotkeys.EvaluateEdge(jDown&&ctrlDown,ref hoverProbeKeyWasDown,allowCtrlX)){
+    HandleHoverProbeHotkey();
+   }
+   bool kDown=(GetAsyncKeyState(0x4B)&0x8000)!=0;
+   if(dbgTools.hoverReorderTools&&HudHotkeys.EvaluateEdge(kDown&&ctrlDown,ref hoverAcceptKeyWasDown,allowCtrlX)){
+    HandleHoverAcceptHotkey();
+   }
+  };hotkeyTimer.Start();
+  Closed+=(_,_)=>{closing=true;RouteChainBuilder.HoverPreviewActive=false;try{hoverProbeCts?.Cancel();}catch{}MapForGoblinsBridge.WritePlaybackHideList(Root,false,Array.Empty<PlaybackStep>());Microsoft.Win32.SystemEvents.DisplaySettingsChanged-=onDisplayChanged;WriteHudVisibility(false,"closed");trajectory?.Dispose();trajectory=null;timer.Stop();visibilityTimer.Stop();hotkeyTimer.Stop();minimapRoute?.Close();guideMap?.Close();worldMarkers?.Dispose();bossWindow?.Close();preparationWindow?.Close();try{telemetryCts?.Cancel();}catch{}telemetryCts?.Dispose();telemetryCts=null;backend.Dispose();bufferBackend.Dispose();};
  }
  void ApplyUiLanguage(){
   bool en=UiI18n.IsEnglish;
   FontFamily=UiI18n.Font;
-  Title=en?"WitcherGuide · Fixed Route":"法环攻略 · 固定流程";
-  headTitle.Text=en?"WitcherGuide":"法环攻略";
+  Title=en?"GraceTrail · Fixed Route":"赐福引路 · 固定流程";
+  headTitle.Text=en?"GraceTrail":"赐福引路";
   ApplyHeaderMetrics(en,headTitle,versionBadgeText,versionBadge,langToggle,worldToggle,closeButton);
   closeButton.Content="✕";
   closeButton.ToolTip=en?"Close HUD":"关闭向导";
@@ -420,10 +628,16 @@ sealed partial class Hud:Window {
   registryButton.Content=en?"Regions":"区域清单";
   var dispPref=PortableHudPosition.LoadPreference(Root);
   var onSecLang=dispPref.mode=="secondary"&&PortableHudPosition.IsDockedOnSecondary;
+  var cornerLang=PortableHudPosition.AnchorLabel(dispPref.secondaryAnchor,en);
   screenToggleButton.Content=onSecLang?(en?"Game Screen":"回主屏"):(en?"2nd Screen":"切到副屏");
   screenToggleButton.ToolTip=onSecLang
-   ?(en?"Currently snapped to top-right of secondary monitor. Click to move back to game screen (or next monitor).":"当前已磁吸在副屏右上角（不遮挡主屏游戏画面）。点击切回主游戏屏（多副屏时依次轮换）。")
-   :(en?"Snap HUD magnetically to the top-right corner of your secondary monitor (avoids overlaying 4K HDR game window).":"一键将 HUD 磁吸到副屏右上角（彻底避开主屏游戏画面与 DWM 透明叠层）。");
+   ?(en?$"Currently snapped to {cornerLang} of secondary monitor. Click to move back to game screen (or next monitor).":$"当前已磁吸在副屏{cornerLang}角（不遮挡主屏游戏画面）。点击切回主游戏屏（多副屏时依次轮换）。")
+   :(en?$"Snap HUD magnetically to the {cornerLang} corner of your secondary monitor (avoids overlaying 4K HDR game window).":$"一键将 HUD 磁吸到副屏{cornerLang}角（彻底避开主屏游戏画面与 DWM 透明叠层）。");
+  secondaryAnchorQuickButton.Content=cornerLang;
+  secondaryAnchorQuickButton.ToolTip=en?"Click to cycle secondary monitor snap corner (Top-Right / Top-Left / Bottom-Right / Bottom-Left).":"点击切换副屏磁吸角落（右上 / 左上 / 右下 / 左下）。";
+  secondaryAnchorSettingButton.Content=en?$"2nd Snap: {cornerLang}":$"副屏吸附：{cornerLang}";
+  secondaryAnchorSettingButton.ToolTip=en?"Choose which corner the HUD snaps to on a secondary monitor (Top-Right / Top-Left / Bottom-Right / Bottom-Left).":"设置 HUD 在副屏上的磁吸位置（右上 / 左上 / 右下 / 左下），切换后立即生效并记忆。";
+  UpdateHotkeyButtons();
   restart.Content=running?(en?"Pause":"暂停读取"):(en?"Start":"开始读取");
   if(trajectoryButton!=null){trajectoryButton.Content=TrajectoryModeLabel(TrajectorySettings.Load(Root).EffectiveMode);trajectoryButton.ToolTip=TrajectoryModeTooltip();}
   if(archivesButton!=null)archivesButton.Content=UiI18n.T("自动存档：选择与恢复…","Auto-Saves: Browse & Restore...");
@@ -441,16 +655,41 @@ sealed partial class Hud:Window {
   routeModePicker.ItemsSource=opts;
   updatingRouteMode=false;
   UpdateWorldToggle();
+  RefreshMapRouteUi();
+  RefreshNgpRandomizerUi();
+  RefreshPlaybackUi();
   if(worldMarkers!=null)navigationStatus.Text=worldMarkers.NavigationStatus;
   UpdateDamageExpectedBanner();
   fixedUiKey="";
  }
+ void BeginHotkeyCapture(string target){
+  hotkeyCaptureTarget=target;
+  hotkeyCaptureDeadlineMs=Environment.TickCount64+6000;
+  hotkeyCapturePrevDown.Clear();
+  UpdateHotkeyButtons();
+ }
+ void UpdateHotkeyButtons(){
+  bool en=UiI18n.IsEnglish;
+  var hk=HudHotkeys.Load(Root);
+  var hudDisp=hotkeyCaptureTarget=="hud"?(en?"Press key…":"按键中…"):HudHotkeys.DisplayKey(hk.toggleHudKey,en);
+  var trailDisp=hotkeyCaptureTarget=="trail"?(en?"Press key…":"按键中…"):HudHotkeys.DisplayKey(hk.toggleTrailKey,en);
+  HudUiPerf.SetContent(hudHotkeyButton,en?$"HUD Key: {hudDisp}":$"HUD热键：{hudDisp}");
+  HudUiPerf.SetToolTip(hudHotkeyButton,en?"Global hotkey to toggle HUD visibility (default Y). Click then press A–Z / 0–9 / F1–F12 to rebind, Esc to disable, Backspace to reset.":"切换 HUD 显示/隐藏的热键（默认 Y）。点击后按任意键（A–Z / 0–9 / F1–F12）修改，按 Esc 禁用，按 Backspace 恢复默认。");
+  HudUiPerf.SetContent(trailHotkeyButton,en?$"Trail Key: {trailDisp}":$"导航线热键：{trailDisp}");
+  HudUiPerf.SetToolTip(trailHotkeyButton,en?"Global hotkey to toggle 3D ground navigation trail (default U). Click then press A–Z / 0–9 / F1–F12 to rebind, Esc to disable, Backspace to reset.":"切换 3D 地面导航线显示/隐藏的热键（默认 U）。点击后按任意键（A–Z / 0–9 / F1–F12）修改，按 Esc 禁用，按 Backspace 恢复默认。");
+ }
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
  void UpdateDamageExpectedBanner(){
   var warn=worldMarkers?.DamageExpectedWarning;
   if(!string.IsNullOrWhiteSpace(warn)){HudUiPerf.SetText(damageExpectedText,warn);HudUiPerf.SetVisibility(damageExpectedBanner,Visibility.Visible);}
   else{HudUiPerf.SetText(damageExpectedText,"");HudUiPerf.SetVisibility(damageExpectedBanner,Visibility.Collapsed);}
+  var wp=worldMarkers?.LegacyWatchpointWarning;
+  if(!string.IsNullOrWhiteSpace(wp)){HudUiPerf.SetText(watchpointText,wp);HudUiPerf.SetVisibility(watchpointBanner,Visibility.Visible);}
+  else{HudUiPerf.SetText(watchpointText,"");HudUiPerf.SetVisibility(watchpointBanner,Visibility.Collapsed);}
  }
- void UpdateWorldToggle(){bool en=WorldMarkerBridge.IsEnglishUi();var opts=CurrentRouteModeOptions;var mode=worldMarkers?.RouteDisplayMode??"off";var targetOpt=opts.FirstOrDefault(o=>o.mode==mode)??opts[0];if(!ReferenceEquals(routeModePicker.SelectedItem,targetOpt)){updatingRouteMode=true;routeModePicker.SelectedItem=targetOpt;updatingRouteMode=false;}HudUiPerf.SetToolTip(routeModePicker,en?"Path guidance style: Off / Cyan Arrows / Grace Guidance / Grace (Particles) / Starry Grace (Experimental).":"通路指引模式：关闭 / 青色箭头 / 赐福模式 / 赐福（全粒子）（保底稳定版）/ 星辰导虫（实验）（原版赐福金丝主脉 + 黄金星空微尘与十字星芒 + 荒野导虫式追光潮汐流，强方向性；切换后实时生效）。");HudUiPerf.SetContent(worldToggle,en?(worldMarkers?.Settings.enabled!=true?"Ground: Off":!worldMarkers.Connected?"Ground: Wait":worldMarkers.CurrentTerrainAllowed?"Ground: On":"Ground: Auto"):(worldMarkers?.Settings.enabled!=true?"地面：关":!worldMarkers.Connected?"地面：未连接":worldMarkers.CurrentTerrainAllowed?"地面：开":"地面：自动"));HudUiPerf.SetToolTip(worldToggle,(worldMarkers?.Connected==true?(en?"3D ground guidance for dungeons, caves, and marked complex DLC areas.":"地面指引优先用于地下城、洞窟和已标注的DLC复杂地形，普通野外自动停画。当前提供近处目标落点；沿路方向箭头还需逐段核对通路。"):(en?"Click to connect 3D ground marker overlay to the offline game.":"点击开启后会连接当前离线游戏的地面标记组件。"))+(string.IsNullOrWhiteSpace(worldMarkers?.LastError)?"":"\n"+worldMarkers.LastError));}
+ void UpdateWorldToggle(){bool en=WorldMarkerBridge.IsEnglishUi();var opts=CurrentRouteModeOptions;var mode=worldMarkers?.RouteDisplayMode??"off";var targetOpt=opts.FirstOrDefault(o=>o.mode==mode)??opts[0];if(!ReferenceEquals(routeModePicker.SelectedItem,targetOpt)){updatingRouteMode=true;routeModePicker.SelectedItem=targetOpt;updatingRouteMode=false;}HudUiPerf.SetToolTip(routeModePicker,en
+  ?"Changing the trail keeps your route intact.\nFollow the cloudray, the leading mirror shard or the shooting star.\n\nShuffle per Goal cycles through 16 styles in random order,\nfrom Starry Grace to Star River. Each new goal gets a different style.\nReplanning or briefly hiding the trail keeps the current style."
+  :"切换指引样式不会改变路线。\n跟随云鳐、镜片尖端或流星飞行的方向前进。\n\n随机 · 每个目标包含星辰导虫至星空 · 天河共 16 款。\n每换一个目标就换一款，每轮各出现一次。\n同一目标重新算路或暂时隐藏指引时，样式保持不变。");HudUiPerf.SetContent(worldToggle,en?(worldMarkers?.Settings.enabled!=true?"Ground: Off":!worldMarkers.Connected?"Ground: Wait":worldMarkers.CurrentTerrainAllowed?"Ground: On":"Ground: Auto"):(worldMarkers?.Settings.enabled!=true?"地面：关":!worldMarkers.Connected?"地面：未连接":worldMarkers.CurrentTerrainAllowed?"地面：开":"地面：自动"));HudUiPerf.SetToolTip(worldToggle,(worldMarkers?.Connected==true?(en?"3D ground guidance for dungeons, caves, and marked complex DLC areas.":"地面指引优先用于地下城、洞窟和已标注的DLC复杂地形，普通野外自动停画。当前提供近处目标落点；沿路方向箭头还需逐段核对通路。"):(en?"Click to connect 3D ground marker overlay to the offline game.":"点击开启后会连接当前离线游戏的地面标记组件。"))+(string.IsNullOrWhiteSpace(worldMarkers?.LastError)?"":"\n"+worldMarkers.LastError));}
  async Task RequestNext(bool automatic=false,bool recovery=false){
   if(FixedMode){fixedGuide.Reset();fixedUiKey="";return;}
   if(requestingNext||closing)return;
@@ -520,18 +759,29 @@ sealed partial class Hud:Window {
   if(running||closing)return;running=true;paused=false;validated=false;aligned=false;samples=0;changes=0;lastSample=DateTime.MinValue;HudUiPerf.SetEnabled(restart,true);HudUiPerf.SetContent(restart,UiI18n.T("暂停读取","Pause"));HudUiPerf.SetEnabled(next,false);HudUiPerf.SetText(state,UiI18n.T("只读连接中…","Connecting…"));
   resumeCompletedOnStartup=acceptance.Fired;preparationRetries=0;retryAfter=DateTime.MinValue;
   try{
-   probe?.Dispose();
-   var psi=new ProcessStartInfo(Path.Combine(Root,"memory-bin/MemoryProbe.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};psi.ArgumentList.Add("--read-only");psi.ArgumentList.Add("--watch");psi.ArgumentList.Add("--flags-file");psi.ArgumentList.Add(Path.Combine(Root,"data/live-flag-ids.json"));
-   probe=Process.Start(psi)??throw new Exception("无法启动探针");var errorTask=probe.StandardError.ReadToEndAsync();
+   if(Process.GetProcesses().Any(p=>p.ProcessName.StartsWith("EasyAntiCheat",StringComparison.OrdinalIgnoreCase)))throw new Exception("EAC 已启动，停止只读连接");
+   telemetryCts?.Dispose();
+   telemetryCts=new CancellationTokenSource();
+   var ct=telemetryCts.Token;
+   using var pipe=new NamedPipeClientStream(".",TelemetryPipeName,PipeDirection.In,PipeOptions.Asynchronous);
+   try{
+    await pipe.ConnectAsync(3000,ct);
+   }catch(Exception ex) when (ex is TimeoutException or IOException){
+    if(!closing&&!paused)HudUiPerf.SetText(state,UiI18n.T("等待游戏内只读遥测就绪…","Waiting for in-game telemetry…"));
+    return;
+   }
+   using var pipeReader=new StreamReader(pipe,Encoding.UTF8,false,65536,leaveOpen:true);
    using var coalescer=new HudUiPerf.ProbeSampleCoalescer();
-   using var drainSignal=new System.Threading.SemaphoreSlim(0);
+   using var drainSignal=new SemaphoreSlim(0);
    var readerDone=false;
    Exception? readerError=null;
    var readerTask=Task.Run(async()=>{
     string prevMap="";bool prevDead=false;
     try{
-     while(await probe.StandardOutput.ReadLineAsync() is string line){
-      if(closing)break;
+     while(!closing&&!ct.IsCancellationRequested){
+      var line=await pipeReader.ReadLineAsync(ct);
+      if(line==null)break;
+      if(line.Length==0)continue;
       var parsed=JsonDocument.Parse(line);
       var root=parsed.RootElement;
       var msgType=root.TryGetProperty("type",out var tp)?tp.GetString():null;
@@ -545,15 +795,17 @@ sealed partial class Hud:Window {
       coalescer.Enqueue(parsed,urgent);
       if(drainSignal.CurrentCount==0)drainSignal.Release();
      }
-    }catch(Exception ex){readerError=ex;}
-    finally{System.Threading.Volatile.Write(ref readerDone,true);try{drainSignal.Release();}catch{}}
-   });
+    }catch(OperationCanceledException){}
+    catch(IOException){}
+    catch(Exception ex){if(!ct.IsCancellationRequested)readerError=ex;}
+    finally{Volatile.Write(ref readerDone,true);try{drainSignal.Release();}catch{}}
+   },ct);
    long lastSteadySampleTickMs=0;
-   while(!closing){
+   while(!closing&&!ct.IsCancellationRequested){
     using var doc=coalescer.TryDequeue(out var wasUrgent);
     if(doc==null){
-     if(System.Threading.Volatile.Read(ref readerDone))break;
-     await drainSignal.WaitAsync();
+     if(Volatile.Read(ref readerDone))break;
+     try{await drainSignal.WaitAsync(ct);}catch(OperationCanceledException){break;}
      continue;
     }
     var value=doc.RootElement;var type=value.GetProperty("type").GetString();
@@ -566,7 +818,7 @@ sealed partial class Hud:Window {
      if(!aligned)aligned=true;
      RefreshStatsText(value);
      latestSample=value.Clone();
-     if(HudUiPerf.ShouldRunSteadySampleTick(wasUrgent,Environment.TickCount64,ref lastSteadySampleTickMs,60)){
+     if(HudUiPerf.ShouldRunSteadySampleTick(wasUrgent,Environment.TickCount64,ref lastSteadySampleTickMs,200)){
       TickFixedGuide(value);
      }
      bool? needsVerify=string.IsNullOrEmpty(fixedActive)?false:(fixedGuide.LastDispatchedStep is {id:var sid}&&sid==fixedActive&&(!fixedGuide.LastDispatchedStep.locationVerified||fixedGuide.LastDispatchedStep.status!="ready")?true:(bool?)null);
@@ -622,10 +874,9 @@ sealed partial class Hud:Window {
    }
    await readerTask;
    if(readerError!=null&&!closing&&!paused)throw readerError;
-   await probe.WaitForExitAsync();var error=await errorTask;if(probe.ExitCode!=0&&!closing&&!paused)throw new Exception(string.IsNullOrWhiteSpace(error)?"探针结束异常":error);
    if(!closing)HudUiPerf.SetText(state,paused?UiI18n.T("读取已暂停","Paused"):UiI18n.T("读取已结束 · 游戏可能已退出","Stopped · Game exited"));
   }catch(Exception ex){if(!closing){HudUiPerf.SetText(state,UiI18n.T("读取停止","Stopped"));HudUiPerf.SetText(hint,ex.Message);if(ex.Message.Contains("未验证")||ex.Message.Contains("角色变化")||ex.Message.Contains("EAC"))paused=true;Log("probe_failed",new{error=ex.Message,paused});}}
-  finally{trajectory?.Dispose();trajectory=null;running=false;lastUnavailable=DateTime.MinValue;lastUnavailableHudHidden=false;reconnectAfter=DateTime.UtcNow.AddSeconds(5);HudUiPerf.SetEnabled(next,false);HudUiPerf.SetEnabled(restart,true);HudUiPerf.SetContent(restart,UiI18n.T("继续读取","Resume"));HudUiPerf.SetText(stats,stats.Text.Replace("自动监测中","最后读数，已停止更新").Replace("  Live","  Idle"));try{if(probe is {HasExited:false})probe.Kill();}catch{}Log("trial_finished",new {samples,changes});}
+  finally{trajectory?.Dispose();trajectory=null;running=false;lastUnavailable=DateTime.MinValue;lastUnavailableHudHidden=false;reconnectAfter=DateTime.UtcNow.AddSeconds(5);HudUiPerf.SetEnabled(next,false);HudUiPerf.SetEnabled(restart,true);HudUiPerf.SetContent(restart,UiI18n.T("继续读取","Resume"));HudUiPerf.SetText(stats,stats.Text.Replace("自动监测中","最后读数，已停止更新").Replace("  Live","  Idle"));try{telemetryCts?.Cancel();}catch{}Log("trial_finished",new {samples,changes});}
  }
  void RenderTodos(){
   if(todoVersion==todos.Version)return;todoVersion=todos.Version;completedRows.Children.Clear();

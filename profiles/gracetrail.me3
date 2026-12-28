@@ -1,0 +1,22 @@
+# GraceTrail (赐福引路) — Minimal Offline Mod Engine 3 (ME3) Profile (v0.3.0-alpha)
+#
+# Launch directly via Mod Engine 3:
+#   - Official me3 installer: double-click `gracetrail.me3`
+#   - Portable me3 (CLI):     me3 launch --profile gracetrail.me3
+#
+# Co-exist with other mods: copy the two `[[natives]]` lines below into your own
+# `.me3` profile (adjust `path` to point to `app/ground-guide/elden_ground_guide.dll`).
+#
+# Strictly offline single-player ONLY (start_online = false, EAC disabled).
+
+profileVersion = "v1"
+start_online = false
+disable_arxan = true
+debug_properties = {}
+
+[[supports]]
+game = "eldenring"
+
+# GraceTrail 3D ground path + in-process telemetry + auto-launch sibling GuideTestHud.exe
+[[natives]]
+path = "app/ground-guide/elden_ground_guide.dll"

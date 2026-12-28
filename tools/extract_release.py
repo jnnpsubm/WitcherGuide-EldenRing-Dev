@@ -25,6 +25,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from portable_payload import additional_files, raw_game_asset, finish_runtime, scan, verify_features, verify_route_worker, verify_library, verify_hud_self_test, write_portable_me3_profile
 from portable_hud import build as build_portable_hud, build_hotkeys
 from installer.build_installer import verify_installer_build
+import route_receipt
 
 RELEASE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = RELEASE_ROOT.parents[1]
@@ -116,7 +117,7 @@ def should_skip(path: pathlib.Path, dst_rel_root: str = "") -> bool:
         if should_skip_python_slim(path, keep_soulstruct=(os.environ.get("WG_SLIM_MODE") == "hybrid_a")):
             return True
     if dst_rel_root == "app/data/guides" and name_low == "door-interaction-policy.json":
-        # The certified release copy is resolved from the portable seed below.
+        # Select one upstream-certified copy below, preferring the active policy.
         return True
     if name_low in EXCLUDE_EXACT_NAMES:
         return True
@@ -147,7 +148,7 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def packager_sha():
     h=hashlib.sha256()
-    for rel in ("tools/extract_release.py","tools/portable_payload.py","tools/portable_hud.py","tools/launch_detached_hud.py","tools/PortableFeatures.cs",
+    for rel in ("tools/extract_release.py","tools/portable_payload.py","tools/route_receipt.py","tools/portable_hud.py","tools/launch_detached_hud.py","tools/PortableFeatures.cs",
                 "tools/PortableFeedback.cs","tools/PortableHudPosition.cs","tools/PortableI18n.cs","tools/build_en_i18n.py","tools/PortableSaveSelection.cs",
                 "Configure-WitcherGuide.ps1","Launch-WitcherGuide.ps1","GuideRuntime.ps1",
                 "Clear-Cache.ps1","README.md","README.zh-CN.md","manifest/features-and-mods.json"):
@@ -185,6 +186,7 @@ def portable_content_stamp(stage,stamped,recipe,ready,lite_mode=False,release_ve
         doc["releaseVersion"] = release_version
     # Keep the portable provenance check without shipping absolute developer paths from externalAssets.
     public_stamp={key:source[key] for key in ("name","at","ready","files") if key in source}
+    doc["routeIsolation"]=public_stamp["routeIsolation"]=route_receipt.proof_from(source)
     public_stamp["upstreamManifestSha"]=doc["upstreamManifestSha"]
     (stage/"manifest/upstream-content-release.json").write_text(json.dumps(public_stamp,indent=2),encoding="utf8")
     (app/"data/guides/content-release.json").write_text(json.dumps(doc,ensure_ascii=False,indent=2),encoding="utf8")
@@ -208,12 +210,14 @@ def extract(cleanup):
     ap.add_argument("--slim-mode", choices=("none", "plan_b", "hybrid_a"), default="plan_b", help="Track C portable slimming mode (plan_b: <=2.99 GiB self-contained 813 .nvmb; hybrid_a: <=2.79 GiB with lazy OW .nvm).")
     ap.add_argument("--package-lite-exe", action="store_true", help="Build single-file SFX WitcherGuide-Lite-Setup.exe (with WGLITE01 ZIP trailer).")
     ap.add_argument("--lite-exe-out", default=str(WORKSPACE_ROOT / "publish/group-beta/WitcherGuide-Lite-Setup.exe"), help="Output path for single-file lite installer EXE.")
-    ap.add_argument("--runtime-seed", type=pathlib.Path, default=DIST_ROOT, help="Previous certified portable dist providing legacy ERNav helpers/metadata.")
+    ap.add_argument("--runtime-seed", type=pathlib.Path, default=DIST_ROOT, help="Previous certified dist providing ME3 and the independently certified door policy.")
     ap.add_argument("--release-version", default=None, help="Optional public release version tag (e.g. v0.2.7-alpha) stamped into release-meta.json and portable content-release.json.")
     args = ap.parse_args()
     release_version = (args.release_version or "").strip() or None
 
     lite_mode = bool(args.lite_game_derived)
+    if args.package_lite_exe and (lite_mode or not args.include_python) and not args.dry_run:
+        raise ValueError("The lite image lacks replayable geometry. Use --include-python with a full portable image for release.")
     os.environ["WG_SLIM_MODE"] = "none" if lite_mode else args.slim_mode
     target_dist = (RELEASE_ROOT / "dist-lite") if lite_mode else DIST_ROOT
     rules = list(COPY_RULES)
@@ -230,8 +234,11 @@ def extract(cleanup):
     seed_hashes = json.loads((seed / "release-meta.json").read_bytes())["sha256"]
     policy_key = "data/guides/door-interaction-policy.json"
     policy_rel = "app/" + policy_key
-    if seed_hashes.get(policy_rel) != certified["files"][policy_key]:
-        raise ValueError("Seed door policy differs from the production release; supply its certified portable copy")
+    policy_src = lab / policy_key
+    if not policy_src.is_file() or sha256_file(policy_src) != certified["files"][policy_key]:
+        if seed_hashes.get(policy_rel) != certified["files"][policy_key]:
+            raise ValueError("No matching certified door policy in the active release or portable seed")
+        policy_src = seed / policy_rel
     missing = []
     planned = []
     total_bytes = 0
@@ -282,8 +289,14 @@ def extract(cleanup):
     for required in ("bin/me3.exe","bin/me3_mod_host.dll","LICENSE-MIT","LICENSE-APACHE"):
         if "mods/me3-0.13.0/"+required not in loader_members:
             raise ValueError("Previous release lacks the licensed ME3 loader")
-    seed_inputs=[(seed/n,pathlib.Path(n)) for n in [policy_rel,*loader_members]]
-    for src, rel in [*seed_inputs,*additional_files(WORKSPACE_ROOT, lab, lite_mode=lite_mode, seed=seed)]:
+    seed_inputs=[(seed/n,pathlib.Path(n)) for n in loader_members]
+    seed_inputs.append((policy_src, pathlib.Path(policy_rel)))
+    gate_path = str(DEV_ER_ROOT / "claude/tools")
+    sys.path.insert(0, gate_path)
+    cleanup.callback(sys.path.remove, gate_path)
+    from route_identity import check_packaging, field_passages
+    passages = field_passages(DEV_ER_ROOT)
+    for src, rel in [*seed_inputs,*additional_files(WORKSPACE_ROOT, lab, lite_mode=lite_mode, field_passages=passages)]:
         size = src.stat().st_size
         planned.append((src, target_dist / rel, size))
         total_bytes += size
@@ -318,6 +331,8 @@ def extract(cleanup):
         print("DRY_RUN_OK")
         return 0
 
+    if not DEV_ER_ROOT.resolve().is_relative_to(pathlib.Path("D:/WorkerHub")):
+        raise ValueError("Run extraction and portable replay on worker under D:/WorkerHub. Use --dry-run for local inventory.")
     verify_installer_build()
     private=RELEASE_ROOT/".s"
     private.mkdir(parents=True,exist_ok=True)
@@ -343,6 +358,10 @@ def extract(cleanup):
             if candidate.is_file() and (not expected or sha256_file(candidate)==expected):
                 return candidate
         raise ValueError(f"Published source unavailable during staging: {key}")
+
+    # Check before packaging or transforming any files. An old release
+    # summary for a different planner must not authorize this candidate.
+    verified = check_packaging(DEV_ER_ROOT, certified, released_source)
 
     file_hashes = {}
     for src, dst, _ in planned:
@@ -387,7 +406,10 @@ def extract(cleanup):
     (stage / "manifest").mkdir(exist_ok=True)
     shutil.copy2(MANIFEST_PATH, stage / "manifest" / "features-and-mods.json")
     (stage / "runtime" / "cache").mkdir(parents=True, exist_ok=True)
-    build_portable_hud(DEV_ER_ROOT, RELEASE_ROOT, stage / "app/hud-bin", released_source)
+    with tempfile.TemporaryDirectory(prefix="hud-src-",dir=private) as folder:
+        snapshot=pathlib.Path(folder)
+        route_receipt.snapshot_hud(DEV_ER_ROOT,snapshot,released_source,verified["hud"])
+        build_portable_hud(snapshot, RELEASE_ROOT, stage / "app/hud-bin")
     build_hotkeys(DEV_ER_ROOT, RELEASE_ROOT, stage / "app/save-hotkeys")
     finish_runtime(stage, lab, lite_mode=lite_mode, slim_mode=args.slim_mode, certified_files=certified.get("files") or {})
     portable_stamp = portable_content_stamp(stage, stamped, recipe, verify_library(stage), lite_mode, release_version=release_version)
@@ -422,6 +444,11 @@ def extract(cleanup):
             payload_bytes += f.stat().st_size
     if any(file_hashes.get("app/"+rel)!=expected for rel,expected in portable_stamp["files"].items()):
         raise ValueError("Portable HUD hot-reload manifest failed readback")
+    witnesses = None
+    if args.include_python and not lite_mode:
+        summary, approvals, known_defects, witnesses = route_receipt.verified_evidence(DEV_ER_ROOT, verified, stage)
+    else:
+        print("DEVELOPMENT_ONLY: missing embedded Python or baked geometry. Not eligible for packaging.",flush=True)
 
     capability_hashes={}
     for name,source_store in (("navblocks","navblocks-prod"),("navblocks-m61","navblocks-m61")):
@@ -445,6 +472,8 @@ def extract(cleanup):
         "hudSelfTest": True,
         "areaChecklists": ["fort-haight","mistwood-ruins"],
         "packagerSha": recipe,
+        "routeIsolation": portable_stamp["routeIsolation"],
+        "portableRouteIsolation": witnesses,
         "movementCapabilitySha256": capability_hashes,
         "portableContentRelease": portable_stamp["name"],
         "upstreamContentManifestSha": portable_stamp["upstreamManifestSha"],
@@ -473,6 +502,11 @@ def extract(cleanup):
     print("PRIVACY_GUARD_OK files=",scanned,"violations=0",flush=True)
     if release_path.read_bytes()!=stamped or packager_sha()!=recipe:
         raise ValueError("Guide or packaging inputs changed during extraction; retry with new revision")
+    if witnesses:
+        if verified != check_packaging(DEV_ER_ROOT, certified, released_source):
+            raise ValueError("Protected route inputs changed while verifying the staged portable runtime")
+        route_receipt.seal(RELEASE_ROOT, stage, summary, approvals, known_defects)
+        route_receipt.verify_dist(RELEASE_ROOT, stage, meta, certified)
     if portable_in_use(target_dist):
         print("Portable installation is in use; verified distribution swap deferred.")
         return 75
@@ -493,6 +527,7 @@ def extract(cleanup):
     print(f"EXTRACT_OK -> {target_dist} ({len(file_hashes)} payload files, {payload_bytes / (1024 * 1024):.2f} MiB)")
 
     if args.package_lite_exe:
+        route_receipt.verify_dist(RELEASE_ROOT, target_dist, meta, certified)
         setup_stub = next(
             (p for p in (
                 RELEASE_ROOT / "publish" / "installer" / "WitcherGuide-Setup.exe",
@@ -507,9 +542,8 @@ def extract(cleanup):
         out_exe.parent.mkdir(parents=True, exist_ok=True)
         zip_tmp = out_exe.with_suffix(".payload.zip")
         with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for f in sorted(target_dist.rglob("*")):
-                if f.is_file():
-                    zf.write(f, f.relative_to(target_dist).as_posix())
+            for rel in sorted([*file_hashes,"release-meta.json"]):
+                zf.write(target_dist/rel, rel)
         stub_bytes = setup_stub.read_bytes()
         offset = len(stub_bytes)
         length = zip_tmp.stat().st_size
@@ -521,6 +555,8 @@ def extract(cleanup):
             fh.write(b"WGLITE01" + struct.pack("<qq", offset, length))
         zip_tmp.unlink(missing_ok=True)
         tmp_exe.replace(out_exe)
+        route_receipt.archive(RELEASE_ROOT, target_dist, release_version or verified["run"],
+                              out_exe, sha256_file(out_exe), kind="sfx")
         exe_mb = out_exe.stat().st_size / (1024 * 1024)
         print(f"LITE_EXE_OK -> {out_exe} ({exe_mb:.2f} MiB, raw={payload_bytes / (1024 * 1024):.2f} MiB, zip={length / (1024 * 1024):.2f} MiB)")
     return 0

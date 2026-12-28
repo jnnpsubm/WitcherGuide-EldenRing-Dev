@@ -521,9 +521,12 @@ class PackageForPublishVersionTests(unittest.TestCase):
                 "--update-from", "v0.2.0-alpha,v0.2.2-alpha",
             ]
             with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(pfp.route_receipt, "check_version"), \
+                 mock.patch.object(pfp.route_receipt, "archive") as archived, \
                  mock.patch.object(pfp, "build_portable_7z", side_effect=fake_7z), \
                  mock.patch.object(pfp, "build_cumulative_update_zip", side_effect=fake_upd):
                 pfp.main()
+            self.assertEqual([x.kwargs["kind"] for x in archived.call_args_list], ["7z", "update"])
 
             self.assertEqual(
                 calls,

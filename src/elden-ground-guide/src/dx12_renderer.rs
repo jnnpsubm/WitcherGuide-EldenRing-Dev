@@ -29,7 +29,12 @@ use windows::{
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
-            Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect},
+            Memory::{
+                MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+                PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+                VirtualProtect, VirtualQuery,
+            },
             Threading::{CreateEventW, WaitForSingleObject},
         },
         UI::WindowsAndMessaging::{
@@ -319,12 +324,12 @@ unsafe fn dyn_create_dxgi_factory4() -> Result<IDXGIFactory4, String> {
     Ok(unsafe { IDXGIFactory4::from_raw(raw) })
 }
 
-unsafe fn dyn_d3d12_create_device() -> Result<ID3D12Device, String> {
+unsafe fn dyn_d3d12_create_device(adapter: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     const D3D12_W: &[u16] = &[b'd' as u16, b'3' as u16, b'd' as u16, b'1' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
     let fp = unsafe { resolve_loaded_proc(D3D12_W, b"D3D12CreateDevice\0") }?;
     let f: FnD3D12CreateDevice = unsafe { std::mem::transmute(fp) };
     let mut raw: *mut c_void = null_mut();
-    let hr = unsafe { f(null_mut(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device::IID, &mut raw) };
+    let hr = unsafe { f(adapter.as_raw(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device::IID, &mut raw) };
     if hr.is_err() || raw.is_null() {
         return Err(format!("D3D12CreateDevice: 0x{:08X}", hr.0 as u32));
     }
@@ -880,6 +885,7 @@ pub fn telemetry() -> Dx12Telemetry {
     t.hook_mode = match HOOK_MODE_CODE.load(Ordering::Relaxed) {
         1 => "iat_early".into(),
         2 => "post_boot_fallback".into(),
+        3 => "live_singleton".into(),
         _ => {
             if IAT_PATCHED.load(Ordering::Relaxed) {
                 "iat_armed".into()
@@ -2125,6 +2131,24 @@ fn release_swapchain_resources() {
 // ---------- Vtable hook trampolines ----------
 
 unsafe extern "system" fn hook_execute_command_lists(queue: *mut c_void, num: u32, lists: *const *mut c_void) {
+    // Under zero-dummy live_singleton hooking, attach depth-probe hooks to the game's
+    // live ID3D12GraphicsCommandList vtable on the first ExecuteCommandLists call (zero CreateCommandList).
+    if ORIG_RESOURCE_BARRIER.load(Ordering::Acquire) == 0
+        && !IN_PRESENT.load(Ordering::Relaxed)
+        && num > 0
+        && !lists.is_null()
+    {
+        let cl_raw = unsafe { *lists };
+        if !cl_raw.is_null() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(unk) = unsafe { IUnknown::from_raw_borrowed(&cl_raw) } {
+                    if let Ok(cl) = unk.cast::<ID3D12GraphicsCommandList>() {
+                        hook_cmd_list_vtable(&cl);
+                    }
+                }
+            }));
+        }
+    }
     let target_dev = TARGET_DEVICE.load(Ordering::Acquire);
     if target_dev != 0 && num > 0 && !queue.is_null()
         && (!CAPTURED_QUEUE_LIVE.load(Ordering::Relaxed)
@@ -2681,12 +2705,16 @@ fn has_early_dx12_interposer() -> bool {
         b'E' as u16, b'R' as u16, b'S' as u16, b'S' as u16, b'-' as u16, b'F' as u16,
         b'G' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
     ];
+    const ERSS_W: &[u16] = &[
+        b'E' as u16, b'R' as u16, b'S' as u16, b'S' as u16, b'.' as u16, b'd' as u16,
+        b'l' as u16, b'l' as u16, 0,
+    ];
     const RESHADE64_W: &[u16] = &[
         b'R' as u16, b'e' as u16, b'S' as u16, b'h' as u16, b'a' as u16, b'd' as u16,
         b'e' as u16, b'6' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
         b'l' as u16, 0,
     ];
-    for name in [SL_INTERPOSER_W, ERSS_FG_W, RESHADE64_W] {
+    for name in [SL_INTERPOSER_W, ERSS_FG_W, ERSS_W, RESHADE64_W] {
         if unsafe { GetModuleHandleW(PCWSTR(name.as_ptr())) }.is_ok() {
             return true;
         }
@@ -2787,8 +2815,8 @@ pub fn install_async(root: PathBuf, already_booted: bool, game_ready: fn() -> bo
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install_hooks_inner()));
         match res {
-            Ok(Ok(())) => {
-                HOOK_MODE_CODE.store(2, Ordering::Release);
+            Ok(Ok(mode)) => {
+                HOOK_MODE_CODE.store(mode, Ordering::Release);
                 HOOKS_INSTALLED.store(true, Ordering::Release);
             }
             Ok(Err(e)) => {
@@ -2803,6 +2831,235 @@ pub fn install_async(root: PathBuf, already_booted: bool, game_ready: fn() -> bo
     });
 }
 
+fn read_usize_checked(addr: usize) -> Result<usize, String> {
+    if addr < 0x10000 || (addr & (size_of::<usize>() - 1)) != 0 {
+        return Err(format!("invalid pointer 0x{addr:x}"));
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let got = unsafe { VirtualQuery(Some(addr as *const c_void), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got < size_of::<MEMORY_BASIC_INFORMATION>() || mbi.State != MEM_COMMIT {
+        return Err(format!("uncommitted pointer 0x{addr:x}"));
+    }
+    let prot = mbi.Protect.0;
+    if (prot & (PAGE_NOACCESS.0 | PAGE_GUARD.0)) != 0 {
+        return Err(format!("unreadable pointer 0x{addr:x} (prot=0x{prot:x})"));
+    }
+    let readable = PAGE_READONLY.0
+        | PAGE_READWRITE.0
+        | PAGE_WRITECOPY.0
+        | PAGE_EXECUTE_READ.0
+        | PAGE_EXECUTE_READWRITE.0
+        | PAGE_EXECUTE_WRITECOPY.0;
+    if (prot & readable) == 0 {
+        return Err(format!("non-readable page 0x{addr:x} (prot=0x{prot:x})"));
+    }
+    let base = mbi.BaseAddress as usize;
+    let end = base.saturating_add(mbi.RegionSize);
+    if addr.saturating_add(size_of::<usize>()) > end {
+        return Err(format!("pointer crosses region boundary 0x{addr:x}"));
+    }
+    Ok(unsafe { ptr::read_volatile(addr as *const usize) })
+}
+
+fn find_unique_subslice(haystack: &[u8], needle: &[u8]) -> Result<usize, String> {
+    let mut found: Option<usize> = None;
+    let mut start = 0usize;
+    while start + needle.len() <= haystack.len() {
+        if let Some(rel) = haystack[start..].windows(needle.len()).position(|w| w == needle) {
+            let idx = start + rel;
+            if found.is_some() {
+                return Err("ambiguous AOB match".into());
+            }
+            found = Some(idx);
+            start = idx + 1;
+        } else {
+            break;
+        }
+    }
+    found.ok_or_else(|| "AOB pattern not found".into())
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32, String> {
+    let arr: [u8; 4] = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| "out of bounds i32".to_string())?
+        .try_into()
+        .map_err(|_| "invalid i32 slice".to_string())?;
+    Ok(i32::from_le_bytes(arr))
+}
+
+fn resolve_lea_rax_ret_rva(text: &[u8], text_va: usize, fn_rva: usize) -> Result<usize, String> {
+    if fn_rva < text_va {
+        return Err(format!("fn_rva 0x{fn_rva:x} before .text"));
+    }
+    let off = fn_rva - text_va;
+    let bytes = text.get(off..off + 8).ok_or_else(|| format!("getter 0x{fn_rva:x} out of .text"))?;
+    if bytes[0..3] != [0x48, 0x8d, 0x05] || bytes[7] != 0xc3 {
+        return Err(format!("unexpected getter prologue at 0x{fn_rva:x}"));
+    }
+    let disp = read_i32_le(bytes, 3)?;
+    usize::try_from((fn_rva as i64) + 7 + (disp as i64)).map_err(|_| "negative global RVA".into())
+}
+
+/// Resolves `(gx_device_rva, gx_direct_queue_rva, render_root_rva)` from Elden Ring's first `.text` section
+/// using unique AOB patterns so we can attach directly to the game's already-created live DX12 objects
+/// without ever calling `D3D12CreateDevice` or `CreateSwapChainForHwnd` (BUG-ERSS6-sl-reflex-crash-20261215).
+fn resolve_live_game_dx12_rvas(text: &[u8], text_va: usize) -> Result<(usize, usize, usize), String> {
+    // 1) Unique Present call sequence: mov rcx, [rbx]; xor r8d, r8d; mov edx, r12d; mov rax, [rcx]; call [rax+0x40]
+    const PAT_PRESENT: &[u8] = &[
+        0x48, 0x8b, 0x0b, 0x45, 0x33, 0xc0, 0x41, 0x8b, 0xd4, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40,
+    ];
+    let p_off = find_unique_subslice(text, PAT_PRESENT).map_err(|e| format!("present AOB: {e}"))?;
+    let win_start = p_off.saturating_sub(0x160);
+    let win = &text[win_start..p_off];
+    // Inside the Present wrapper prologue: call get_gx_device; mov r15, rax; call get_gx_direct_queue
+    let mut call_pair: Option<usize> = None;
+    for j in 0..win.len().saturating_sub(13) {
+        if win[j] == 0xe8 && win[j + 5..j + 9] == [0x4c, 0x8b, 0xf8, 0xe8] {
+            if call_pair.is_some() {
+                return Err("ambiguous GXDevice getter pair".into());
+            }
+            call_pair = Some(win_start + j);
+        }
+    }
+    let pair_off = call_pair.ok_or_else(|| "GXDevice getter pair not found".to_string())?;
+    let c1_rva = text_va + pair_off;
+    let c2_rva = c1_rva + 8;
+    let fn1_rva = usize::try_from((c1_rva as i64) + 5 + (read_i32_le(text, pair_off + 1)? as i64))
+        .map_err(|_| "invalid fn1_rva".to_string())?;
+    let fn2_rva = usize::try_from((c2_rva as i64) + 5 + (read_i32_le(text, pair_off + 9)? as i64))
+        .map_err(|_| "invalid fn2_rva".to_string())?;
+    let gx_dev_rva = resolve_lea_rax_ret_rva(text, text_va, fn1_rva)?;
+    let gx_dq_rva = resolve_lea_rax_ret_rva(text, text_va, fn2_rva)?;
+
+    // 2) Unique render-root load before swapchain flip dispatch:
+    //    mov rbx, [rip+disp]; mov edx, [rdi+0xdc]; mov rcx, rbx
+    const PAT_RENDER_ROOT_TAIL: &[u8] = &[0x8b, 0x97, 0xdc, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xcb];
+    let f_off = find_unique_subslice(text, PAT_RENDER_ROOT_TAIL).map_err(|e| format!("render_root AOB: {e}"))?;
+    if f_off < 7 || text[f_off - 7..f_off - 4] != [0x48, 0x8b, 0x1d] {
+        return Err("unexpected render_root mov rbx opcode".into());
+    }
+    let mov_rva = text_va + f_off - 7;
+    let g_root_rva = usize::try_from((mov_rva as i64) + 7 + (read_i32_le(text, f_off - 4)? as i64))
+        .map_err(|_| "invalid g_root_rva".to_string())?;
+    Ok((gx_dev_rva, gx_dq_rva, g_root_rva))
+}
+
+unsafe fn main_module_first_text_section() -> Result<(usize, &'static [u8], usize), String> {
+    let hmod = unsafe { GetModuleHandleW(PCWSTR::null()) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let base = hmod.0 as usize;
+    let base_ptr = base as *const u8;
+    if unsafe { *(base_ptr as *const u16) } != 0x5A4D {
+        return Err("invalid MZ header".into());
+    }
+    let e_lfanew = unsafe { *(base_ptr.add(0x3C) as *const i32) };
+    if e_lfanew <= 0 || e_lfanew > 0x10000 {
+        return Err("invalid e_lfanew".into());
+    }
+    let nt = unsafe { base_ptr.add(e_lfanew as usize) };
+    if unsafe { *(nt as *const u32) } != 0x0000_4550 {
+        return Err("invalid PE signature".into());
+    }
+    let num_sections = unsafe { *(nt.add(6) as *const u16) } as usize;
+    let opt_size = unsafe { *(nt.add(20) as *const u16) } as usize;
+    let sec_base = unsafe { nt.add(24 + opt_size) };
+    for i in 0..num_sections {
+        let sh = unsafe { sec_base.add(i * 40) };
+        let name = unsafe { std::slice::from_raw_parts(sh, 8) };
+        if name.starts_with(b".text\0") {
+            let vsize = unsafe { *(sh.add(8) as *const u32) } as usize;
+            let va = unsafe { *(sh.add(12) as *const u32) } as usize;
+            if vsize < 1024 * 1024 {
+                return Err("main module .text too small (not eldenring.exe)".into());
+            }
+            let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(va), vsize) };
+            return Ok((base, slice, va));
+        }
+    }
+    Err(".text section not found".into())
+}
+
+/// Zero-dummy-device DX12 attach: reads Elden Ring's already-created live `ID3D12Device`,
+/// direct `ID3D12CommandQueue`, and `IDXGISwapChain3` directly from game singletons and patches
+/// their COM vtables in place. Command-list hooks attach lazily on the first `ExecuteCommandLists`.
+/// Completely avoids calling `D3D12CreateDevice` / `CreateSwapChainForHwnd` while ERSS v6.2 / Streamline is live.
+fn try_hook_live_game_dx12() -> Result<(), String> {
+    let (base, text, text_va) = unsafe { main_module_first_text_section() }?;
+    let (gx_dev_rva, gx_dq_rva, g_root_rva) = resolve_live_game_dx12_rvas(text, text_va)?;
+
+    let dev_raw = read_usize_checked(base + gx_dev_rva)?;
+    let queue_raw = read_usize_checked(base + gx_dq_rva + 0x08)?;
+    let root = read_usize_checked(base + g_root_rva)?;
+    let list_obj = read_usize_checked(root + 0x140)?;
+    let vec_hdr = read_usize_checked(list_obj + 0x08)?;
+    let elem_begin = read_usize_checked(vec_hdr + 0x08)?;
+    let elem_end = read_usize_checked(vec_hdr + 0x10)?;
+    if elem_begin == 0 || elem_end <= elem_begin {
+        return Err("live swapchain vector empty".into());
+    }
+    let entry_obj = read_usize_checked(elem_begin + 0x08)?;
+    let sc_wrap = read_usize_checked(entry_obj)?;
+    let sc_raw = read_usize_checked(sc_wrap)?;
+
+    // Validate vtable pointers are readable before QueryInterface
+    let _ = read_usize_checked(dev_raw)?;
+    let _ = read_usize_checked(queue_raw)?;
+    let _ = read_usize_checked(sc_raw)?;
+
+    let dev_ptr = dev_raw as *mut c_void;
+    let queue_ptr = queue_raw as *mut c_void;
+    let sc_ptr = sc_raw as *mut c_void;
+
+    let dev: ID3D12Device = unsafe { IUnknown::from_raw_borrowed(&dev_ptr) }
+        .ok_or_else(|| "null live device".to_string())?
+        .cast()
+        .map_err(|e| format!("live QI ID3D12Device: {e}"))?;
+    let queue: ID3D12CommandQueue = unsafe { IUnknown::from_raw_borrowed(&queue_ptr) }
+        .ok_or_else(|| "null live queue".to_string())?
+        .cast()
+        .map_err(|e| format!("live QI ID3D12CommandQueue: {e}"))?;
+    let q_desc = unsafe { queue.GetDesc() };
+    if q_desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return Err(format!("live queue not DIRECT (type={})", q_desc.Type.0));
+    }
+    let sc3: IDXGISwapChain3 = unsafe { IUnknown::from_raw_borrowed(&sc_ptr) }
+        .ok_or_else(|| "null live swapchain".to_string())?
+        .cast()
+        .map_err(|e| format!("live QI IDXGISwapChain3: {e}"))?;
+    let sc_desc = unsafe { sc3.GetDesc1() }.map_err(|e| format!("live SwapChain GetDesc1: {e}"))?;
+    if sc_desc.Width < 64 || sc_desc.Height < 64 {
+        return Err(format!("unexpected live swapchain size {}x{}", sc_desc.Width, sc_desc.Height));
+    }
+
+    let dev_vtbl = unsafe { *(dev.as_raw() as *const *mut ID3D12Device_Vtbl) };
+    let q_vtbl = unsafe { *(queue.as_raw() as *const *mut ID3D12CommandQueue_Vtbl) };
+    let sc_vtbl = unsafe { *(sc3.as_raw() as *const *mut IDXGISwapChain3_Vtbl) };
+    if dev_vtbl.is_null() || q_vtbl.is_null() || sc_vtbl.is_null() {
+        return Err("null live COM vtable".into());
+    }
+
+    // Seed direct queue fallback so frame 1 of Present has the exact live queue immediately.
+    let sc_id = canonical_unk_id(&sc3);
+    let dev_id = canonical_device_id(&dev);
+    let q_addr = queue.as_raw() as usize;
+    SC_FALLBACK_SC.store(sc_id, Ordering::Release);
+    SC_FALLBACK_DEV.store(dev_id, Ordering::Release);
+    SC_FALLBACK_QUEUE.store(q_addr, Ordering::Release);
+    CAPTURED_QUEUE_DEV.store(dev_id, Ordering::Release);
+    CAPTURED_QUEUE.store(q_addr, Ordering::Release);
+    CAPTURED_QUEUE_LIVE.store(false, Ordering::Release);
+
+    unsafe {
+        patch_vtable_slot(ptr::addr_of_mut!((*dev_vtbl).CreateDepthStencilView) as *mut usize, hook_create_dsv as *const () as usize, &ORIG_CREATE_DSV)?;
+        patch_vtable_slot(ptr::addr_of_mut!((*q_vtbl).ExecuteCommandLists) as *mut usize, hook_execute_command_lists as *const () as usize, &ORIG_EXEC_CMD_LISTS)?;
+        patch_vtable_slot(ptr::addr_of_mut!((*sc_vtbl).base__.base__.base__.ResizeBuffers) as *mut usize, hook_resize_buffers as *const () as usize, &ORIG_RESIZE)?;
+        patch_vtable_slot(ptr::addr_of_mut!((*sc_vtbl).ResizeBuffers1) as *mut usize, hook_resize_buffers1 as *const () as usize, &ORIG_RESIZE1)?;
+        patch_vtable_slot(ptr::addr_of_mut!((*sc_vtbl).base__.base__.base__.Present) as *mut usize, hook_present as *const () as usize, &ORIG_PRESENT)?;
+        patch_vtable_slot(ptr::addr_of_mut!((*sc_vtbl).base__.base__.Present1) as *mut usize, hook_present1 as *const () as usize, &ORIG_PRESENT1)?;
+    }
+    Ok(())
+}
+
 struct HookSlots {
     exec: *mut usize,
     pres: *mut usize,
@@ -2815,7 +3072,20 @@ struct HookSlots {
     clear_dsv: *mut usize,
 }
 
-fn install_hooks_inner() -> Result<(), String> {
+fn install_hooks_inner() -> Result<usize, String> {
+    // Primary zero-dummy-device path: attach directly to Elden Ring's live DX12 singletons
+    // without ever invoking D3D12CreateDevice or CreateSwapChainForHwnd (ERSS v6.2 / Streamline safe).
+    match try_hook_live_game_dx12() {
+        Ok(()) => return Ok(3),
+        Err(live_err) => {
+            if has_early_dx12_interposer() {
+                return Err(format!(
+                    "live DX12 singleton hook failed ({live_err}); refusing dummy D3D12CreateDevice under active ERSS/Streamline/ReShade interposer"
+                ));
+            }
+        }
+    }
+
     struct DummyInitGuard;
     impl Drop for DummyInitGuard {
         fn drop(&mut self) {
@@ -2843,9 +3113,8 @@ fn install_hooks_inner() -> Result<(), String> {
         )
     }.map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-    let result = (|| -> Result<HookSlots, String> {
-        let factory: IDXGIFactory4 = unsafe { dyn_create_dxgi_factory4() }?;
-        let device: ID3D12Device = unsafe { dyn_d3d12_create_device() }?;
+    let probe_slots = |factory: &IDXGIFactory4, adapter: &IDXGIAdapter1| -> Result<HookSlots, String> {
+        let device: ID3D12Device = unsafe { dyn_d3d12_create_device(adapter) }?;
         let queue: ID3D12CommandQueue = unsafe {
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2889,6 +3158,21 @@ fn install_hooks_inner() -> Result<(), String> {
             om_set_rt: unsafe { ptr::addr_of_mut!((*cl_vtbl).OMSetRenderTargets) as *mut usize },
             clear_dsv: unsafe { ptr::addr_of_mut!((*cl_vtbl).ClearDepthStencilView) as *mut usize },
         })
+    };
+
+    let result = (|| -> Result<HookSlots, String> {
+        let factory: IDXGIFactory4 = unsafe { dyn_create_dxgi_factory4() }?;
+        let warp_err = match unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() } {
+            Ok(warp_adapter) => match probe_slots(&factory, &warp_adapter) {
+                Ok(slots) => return Ok(slots),
+                Err(e) => format!("WARP probe failed: {e}"),
+            },
+            Err(e) => format!("EnumWarpAdapter: {e}"),
+        };
+        let hw_adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapters1(0) }
+            .map_err(|e| format!("{warp_err}; EnumAdapters1(0): {e}"))?;
+        probe_slots(&factory, &hw_adapter)
+            .map_err(|e| format!("{warp_err}; HW fallback failed: {e}"))
     })();
 
     // Drop dummy window BEFORE patching vtables
@@ -2909,7 +3193,7 @@ fn install_hooks_inner() -> Result<(), String> {
         patch_vtable_slot(s.pres, hook_present as *const () as usize, &ORIG_PRESENT)?;
         patch_vtable_slot(s.pres1, hook_present1 as *const () as usize, &ORIG_PRESENT1)?;
     }
-    Ok(())
+    Ok(2)
 }
 
 #[cfg(test)]
@@ -3051,6 +3335,113 @@ mod tests {
         IAT_SKIPPED_DEFAULT.store(prev_skipped_default, Ordering::SeqCst);
         IAT_PATCHED.store(prev_patched, Ordering::SeqCst);
         HOOK_MODE_CODE.store(prev_mode, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn warp_and_hardware_d3d12_vtables_match_with_non_null_adapter() {
+        // Verify BUG-ERSS6-sl-reflex-crash-20261215 fix:
+        // 1) dyn_d3d12_create_device succeeds with explicit WARP (0x1414) and HW adapters (never NULL pAdapter);
+        // 2) WARP and HW devices share the exact same D3D12Core COM vtable slot addresses.
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("CreateDXGIFactory1");
+        let warp: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.expect("EnumWarpAdapter");
+        let hw: IDXGIAdapter1 = unsafe { factory.EnumAdapters1(0) }.expect("EnumAdapters1(0)");
+        let warp_desc = unsafe { warp.GetDesc1() }.expect("warp GetDesc1");
+        assert_eq!(warp_desc.VendorId, 0x1414, "WARP adapter must be Microsoft 0x1414");
+
+        // Ensure d3d12.dll is mapped in the test process before resolving dynamically.
+        let mut _seed: Option<ID3D12Device> = None;
+        let _ = unsafe { D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut _seed) };
+        drop(_seed);
+
+        let warp_dev = unsafe { dyn_d3d12_create_device(&warp) }.expect("WARP dyn_d3d12_create_device");
+        let hw_dev = unsafe { dyn_d3d12_create_device(&hw) }.expect("HW dyn_d3d12_create_device");
+
+        let mk_objs = |dev: &ID3D12Device| {
+            let q: ID3D12CommandQueue = unsafe {
+                dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+            }.expect("CreateCommandQueue");
+            let a: ID3D12CommandAllocator = unsafe {
+                dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }.expect("CreateCommandAllocator");
+            let cl: ID3D12GraphicsCommandList = unsafe {
+                dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+            }.expect("CreateCommandList");
+            unsafe { let _ = cl.Close(); }
+            let dev_vtbl = unsafe { *(dev.as_raw() as *const *const ID3D12Device_Vtbl) } as usize;
+            let q_vtbl = unsafe { *(q.as_raw() as *const *const ID3D12CommandQueue_Vtbl) } as usize;
+            let cl_vtbl = unsafe { *(cl.as_raw() as *const *const ID3D12GraphicsCommandList_Vtbl) } as usize;
+            (dev_vtbl, q_vtbl, cl_vtbl)
+        };
+
+        let warp_vtbls = mk_objs(&warp_dev);
+        let hw_vtbls = mk_objs(&hw_dev);
+        assert_eq!(warp_vtbls.0, hw_vtbls.0, "WARP and HW ID3D12Device vtables must match");
+        assert_eq!(warp_vtbls.1, hw_vtbls.1, "WARP and HW ID3D12CommandQueue vtables must match");
+        assert_eq!(warp_vtbls.2, hw_vtbls.2, "WARP and HW ID3D12GraphicsCommandList vtables must match");
+    }
+
+    #[test]
+    fn live_game_dx12_aob_resolves_singletons_and_checked_reads() {
+        // Synthetic .text buffer testing resolve_live_game_dx12_rvas + read_usize_checked
+        let text_va = 0x1000usize;
+        let mut buf = vec![0x90u8; 0x2000];
+        // Place fn1 (get_gx_device) at off 0x100 (RVA 0x1100): lea rax, [rip + 0x0480_6fd9]; ret -> 0x048080e0
+        let fn1_off = 0x100usize;
+        let fn1_rva = text_va + fn1_off;
+        let target_dev = 0x0480_80e0usize;
+        let disp1 = (target_dev as i64 - (fn1_rva as i64 + 7)) as i32;
+        buf[fn1_off..fn1_off + 3].copy_from_slice(&[0x48, 0x8d, 0x05]);
+        buf[fn1_off + 3..fn1_off + 7].copy_from_slice(&disp1.to_le_bytes());
+        buf[fn1_off + 7] = 0xc3;
+
+        // Place fn2 (get_gx_direct_queue) at off 0x120 (RVA 0x1120) -> 0x04808340
+        let fn2_off = 0x120usize;
+        let fn2_rva = text_va + fn2_off;
+        let target_dq = 0x0480_8340usize;
+        let disp2 = (target_dq as i64 - (fn2_rva as i64 + 7)) as i32;
+        buf[fn2_off..fn2_off + 3].copy_from_slice(&[0x48, 0x8d, 0x05]);
+        buf[fn2_off + 3..fn2_off + 7].copy_from_slice(&disp2.to_le_bytes());
+        buf[fn2_off + 7] = 0xc3;
+
+        // Place Present wrapper prologue call pair at off 0x500 (RVA 0x1500)
+        let pair_off = 0x500usize;
+        let c1_rva = text_va + pair_off;
+        let c2_rva = c1_rva + 8;
+        buf[pair_off] = 0xe8;
+        buf[pair_off + 1..pair_off + 5].copy_from_slice(&((fn1_rva as i64 - (c1_rva as i64 + 5)) as i32).to_le_bytes());
+        buf[pair_off + 5..pair_off + 9].copy_from_slice(&[0x4c, 0x8b, 0xf8, 0xe8]);
+        buf[pair_off + 9..pair_off + 13].copy_from_slice(&((fn2_rva as i64 - (c2_rva as i64 + 5)) as i32).to_le_bytes());
+
+        // Place Present call site at off 0x620
+        const PAT_PRESENT: &[u8] = &[
+            0x48, 0x8b, 0x0b, 0x45, 0x33, 0xc0, 0x41, 0x8b, 0xd4, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40,
+        ];
+        buf[0x620..0x620 + PAT_PRESENT.len()].copy_from_slice(PAT_PRESENT);
+
+        // Place Frame14 render_root load at off 0x900 (RVA 0x1900) -> 0x047f6400
+        let mov_off = 0x900usize;
+        let mov_rva = text_va + mov_off;
+        let target_root = 0x047f_6400usize;
+        let disp_r = (target_root as i64 - (mov_rva as i64 + 7)) as i32;
+        buf[mov_off..mov_off + 3].copy_from_slice(&[0x48, 0x8b, 0x1d]);
+        buf[mov_off + 3..mov_off + 7].copy_from_slice(&disp_r.to_le_bytes());
+        buf[mov_off + 7..mov_off + 16].copy_from_slice(&[0x8b, 0x97, 0xdc, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xcb]);
+
+        let (dev_rva, dq_rva, root_rva) = resolve_live_game_dx12_rvas(&buf, text_va).expect("resolve live RVAs");
+        assert_eq!(dev_rva, target_dev);
+        assert_eq!(dq_rva, target_dq);
+        assert_eq!(root_rva, target_root);
+
+        // Verify read_usize_checked works on valid stack memory and rejects bad addresses
+        let val: usize = 0x1234_5678_9abc_def0;
+        let ptr_val = (&val as *const usize) as usize;
+        assert_eq!(read_usize_checked(ptr_val).expect("valid stack read"), val);
+        assert!(read_usize_checked(0).is_err());
+        assert!(read_usize_checked(0x1000).is_err());
+        assert!(read_usize_checked(ptr_val + 1).is_err());
     }
 
     #[test]

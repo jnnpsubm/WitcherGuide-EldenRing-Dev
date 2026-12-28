@@ -632,9 +632,9 @@ def encode_block_eblk(
                 dist_pred = np.hypot((bx32 - ax32).astype("<f4"), (bz32 - az32).astype("<f4")).astype("<f4")
                 can_compact_f32 = (
                     np.all(np.isfinite(lf64))
-                    and np.array_equal(dz32, dz_pred)
-                    and np.array_equal(dist32, dist_pred)
-                    and np.all(np.abs(lf64[:, :6] - np.column_stack((ax32, ay32, az32, bx32, by32, bz32)).astype(np.float64)) <= 2e-4)
+                    and np.array_equal(lf64[:, 6], dz_pred.astype(np.float64))
+                    and np.array_equal(lf64[:, 7], dist_pred.astype(np.float64))
+                    and np.array_equal(lf64[:, :6], np.column_stack((ax32, ay32, az32, bx32, by32, bz32)).astype(np.float64))
                 )
                 if can_compact_f32:
                     ledges_f32_compact = True

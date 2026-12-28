@@ -1699,6 +1699,8 @@ def _attach_m21_01_dark_chamber_bridge(block, guides_dir, offset, base_arcs):
     block.rz1 = np.concatenate((block.rz1, nrz1))
     block.region_cells = np.concatenate((block.region_cells, np.full(local_cnt, 64, dtype=block.region_cells.dtype)))
     block.n = cur_base + local_cnt
+    if hasattr(block, "invalidate_fast_caches"):
+        block.invalidate_fast_caches()
 
     if not extra_arcs:
         return base_arcs
@@ -2269,9 +2271,18 @@ def _ensure_ernav_imports():
             _planner_checkpoint()
             blk_mid = str((getattr(self_blk, "B", None) or {}).get("map") or getattr(self_blk, "id", "") or "")
             if _is_dev_strict() or getattr(self_blk, "is_block3", False) or blk_mid in _PROD_BLOCK3_DUNGEONS:
+                n0_s = int(getattr(self_blk, "_rev_n0", self_blk.n))
+                if n0_s < self_blk.n:
+                    for _arr_name in ("cx", "cy", "cz", "rx0", "rx1", "rz0", "rz1", "region_cells"):
+                        _arr_v = getattr(self_blk, _arr_name, None)
+                        if isinstance(_arr_v, np.ndarray) and len(_arr_v) > n0_s:
+                            setattr(self_blk, _arr_name, _arr_v[:n0_s])
+                    self_blk.n = n0_s
                 self_blk._rev_n0 = self_blk.n
                 self_blk._rev_tris = None
                 self_blk._rev_grid = None
+                if hasattr(self_blk, "invalidate_fast_caches"):
+                    self_blk.invalidate_fast_caches()
                 return np.empty((0, 2), dtype=np.int32)
             res_a = _orig_attach(self_blk, guides_dir, offset)
             return _attach_m21_01_dark_chamber_bridge(self_blk, guides_dir, offset, res_a)
@@ -2602,6 +2613,13 @@ def _dungeon_mesh_bytes(mesh) -> int:
             arr = getattr(blk, attr, None)
             if isinstance(arr, np.ndarray) and not isinstance(arr, np.memmap):
                 total += int(arr.nbytes)
+        total += int(getattr(blk, "_fast_floor_bytes", 0) or 0)
+        if hasattr(blk, "sub_entries"):
+            for sb, _, _ in blk.sub_entries:
+                total += int(getattr(sb, "_fast_floor_bytes", 0) or 0)
+                sb_rt = getattr(sb, "_rev_tris", None)
+                if isinstance(sb_rt, np.ndarray):
+                    total += int(sb_rt.nbytes)
     bcache = getattr(mesh, "_base_edge_cache", None)
     if isinstance(bcache, dict):
         for v in bcache.values():
@@ -3357,6 +3375,9 @@ def _subdivide_dungeon_mesh(mesh, max_side: float = 8.0) -> bool:
     return True
 
 
+_IN_PREFETCH_LOAD = False
+
+
 def _get_dungeon_mesh(map_id):
     conns = _load_connections_once()
     if conns is None:
@@ -3378,26 +3399,26 @@ def _get_dungeon_mesh(map_id):
     expected_cpath = _dungeon_npz_path(map_id, nb=nb)
     usable_path, is_exact = _find_usable_dungeon_npz(map_id, nb=nb)
     mesh = None
-    if usable_path is not None and usable_path.is_file():
-        try:
-            mesh = _load_dungeon_npz(usable_path, map_id, map_links, map_doors, nb, abd, exact_match=is_exact)
-            if mesh is not None and not is_exact and expected_cpath is not None and not expected_cpath.is_file():
-                _save_dungeon_npz(expected_cpath, mesh)
-        except MemoryError:
-            raise
-        except Exception as _ex_npz:
-            if _ex_npz.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+    _prev_stage = ""
+    try:
+        import planner_jobs as _pj
+        _prev_stage = _pj.get_stage()
+        _pj.set_stage("loading_dungeon_cache")
+    except Exception:
+        _pj = None
+    try:
+        if usable_path is not None and usable_path.is_file():
+            try:
+                mesh = _load_dungeon_npz(usable_path, map_id, map_links, map_doors, nb, abd, exact_match=is_exact)
+                if mesh is not None and not is_exact and expected_cpath is not None and not expected_cpath.is_file():
+                    _save_dungeon_npz(expected_cpath, mesh)
+            except MemoryError:
                 raise
-            mesh = None
-    if mesh is None:
-        _prev_stage = ""
-        try:
-            import planner_jobs as _pj
-            _prev_stage = _pj.get_stage()
-            _pj.set_stage("loading_dungeon_cache")
-        except Exception:
-            _pj = None
-        try:
+            except Exception as _ex_npz:
+                if _ex_npz.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                    raise
+                mesh = None
+        if mesh is None:
             if strict_d or map_id in _PROD_BLOCK3_DUNGEONS:
                 mesh = _build_pure_dungeon_graph(map_id, map_links, map_doors, nb, abd)
             else:
@@ -3413,12 +3434,123 @@ def _get_dungeon_mesh(map_id):
             if expected_cpath is not None:
                 mesh._cache_path = expected_cpath
                 _save_dungeon_npz(expected_cpath, mesh)
-        finally:
-            if _pj is not None:
-                _pj.set_stage(_prev_stage)
+    finally:
+        if _pj is not None:
+            _pj.set_stage(_prev_stage)
     _CACHE[ck_d] = mesh
-    _evict_dungeon_cache(protect_map=map_id)
+    if not _IN_PREFETCH_LOAD:
+        _evict_dungeon_cache(protect_map=map_id)
     return mesh
+
+
+_LAST_PREFETCHED_DUNGEON = None  # (map_id, monotonic_ts) — R234 Ticket 2bb3104e
+
+
+def _enforce_prefetch_budget(ck_d, mid: str, current_map: str | None) -> bool:
+    """Enforce entry and byte caps for prefetch while strictly protecting current_map.
+    Returns True if ck_d remains cached, False if ck_d was dropped to respect budget."""
+    protect_set = {m for m in (current_map, mid) if m}
+    while len(_CACHE) > 0:
+        cur_bytes = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+        if len(_CACHE) <= _MAX_CACHED_DUNGEONS and cur_bytes <= _MAX_CACHED_DUNGEON_BYTES:
+            return ck_d in _CACHE
+        victim = next((k for k in _CACHE.keys() if k[0] not in protect_set), None)
+        if victim is None:
+            if current_map and mid != current_map and ck_d in _CACHE:
+                del _CACHE[ck_d]
+                return False
+            victim = next((k for k in _CACHE.keys() if not current_map or k[0] != current_map), None)
+            if victim is None:
+                # Only current_map (== mid) remains; if prefetching a different map it was already dropped above.
+                break
+        del _CACHE[victim]
+    return ck_d in _CACHE
+
+
+def _snapshot_warm_state(mesh):
+    if mesh is None:
+        return (False, ())
+    had_base = hasattr(mesh, "_base_edge_cache")
+    blk = getattr(mesh, "block", None)
+    blk_states = []
+    if blk is not None:
+        if hasattr(blk, "sub_entries"):
+            for sb, _, _ in blk.sub_entries:
+                blk_states.append((sb, bool(getattr(sb, "_fast_floor_ready", False))))
+        else:
+            blk_states.append((blk, bool(getattr(blk, "_fast_floor_ready", False))))
+    return (had_base, tuple(blk_states))
+
+
+def _rollback_warm_additions(mesh, snap) -> None:
+    if mesh is None or snap is None:
+        return
+    had_base, blk_states = snap
+    if not had_base and hasattr(mesh, "_base_edge_cache"):
+        try:
+            delattr(mesh, "_base_edge_cache")
+        except Exception:
+            mesh._base_edge_cache = None
+    for b_obj, was_fast in blk_states:
+        if not was_fast and hasattr(b_obj, "invalidate_fast_caches"):
+            b_obj.invalidate_fast_caches()
+
+
+def _warm_dungeon_fast_indices(mesh) -> str | None:
+    """Eagerly warm zero-diff fast floor_at index & base mesh cache during background prefetch.
+    Returns an error description if a non-critical warmup step failed, else None."""
+    if mesh is None:
+        return None
+    try:
+        blk = getattr(mesh, "block", None)
+        if blk is not None:
+            if hasattr(blk, "sub_entries"):
+                for sb, _, _ in blk.sub_entries:
+                    if hasattr(sb, "_ensure_fast_floor_index"):
+                        _planner_checkpoint()
+                        sb._ensure_fast_floor_index(checkpoint_fn=_planner_checkpoint)
+            elif hasattr(blk, "_ensure_fast_floor_index"):
+                _planner_checkpoint()
+                blk._ensure_fast_floor_index(checkpoint_fn=_planner_checkpoint)
+        _planner_checkpoint()
+        import ernav_stages as _est_pf
+        _est_pf._get_mesh_base_cache(mesh)
+    except MemoryError:
+        raise
+    except Exception as _ex:
+        if _ex.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+            raise
+        return f"{_ex.__class__.__name__}: {_ex}"
+    return None
+
+
+def _warm_shared_frame_combined(mid: str, *, current_map: str | None = None) -> tuple[bool, str | None]:
+    """Warm shared-frame combined dungeon mesh (e.g. m12_02 + m12_07) during background prefetch so first
+    cross-frame or shared-group route never pays the 8s cold _get_mesh_base_cache rebuild (tickets e4945e57 & 9580bc2f)."""
+    grp = next((g for g in SHARED_FRAMES if mid in g), None)
+    if not grp:
+        return False, None
+    _planner_checkpoint()
+    before_keys = set(_CACHE.keys())
+    before_comb = set(_COMBINED_CACHE.keys())
+    if current_map and current_map != mid and current_map in grp:
+        cmesh = _get_combined_dungeon_mesh(current_map, mid, full_shared_group=False)
+    else:
+        cmesh = _get_combined_dungeon_mesh(mid, mid, full_shared_group=True)
+    if cmesh is None:
+        return False, None
+    # Respect dungeon memory cap without evicting current_map or mid
+    cur_b = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+    if cur_b > _MAX_CACHED_DUNGEON_BYTES or len(_CACHE) > _MAX_CACHED_DUNGEONS:
+        for k_new in list(_COMBINED_CACHE.keys()):
+            if k_new not in before_comb:
+                _COMBINED_CACHE.pop(k_new, None)
+        for k_new in list(_CACHE.keys()):
+            if k_new not in before_keys:
+                _CACHE.pop(k_new, None)
+        return False, None
+    warm_err = _warm_dungeon_fast_indices(cmesh)
+    return warm_err is None, warm_err
 
 
 def prefetch_map(map_id: str, *, current_map: str | None = None) -> dict:
@@ -3456,6 +3588,16 @@ def prefetch_map(map_id: str, *, current_map: str | None = None) -> dict:
                         _get_ow_block(nbid, st)
                         if not was_cached and nbid in cache_ow:
                             warmed.append(nbid)
+                # Ticket ext-20261217-161626-2681fb84: also warm local source-reviewed Overworld
+                # surface patches in background prefetch (checkpoint-preemptible, zero route diff)
+                # so first DLC/Overworld query avoids cold patch parsing stalls.
+                try:
+                    _planner_checkpoint()
+                    from ernav_stages import load_overworld_reviewed_patches
+                    load_overworld_reviewed_patches(tw, tx_i - 1, tx_i + 1, tz_i - 1, tz_i + 1)
+                except Exception as _pf_ex:
+                    if _pf_ex.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
+                        raise
                 return {
                     "map": mid,
                     "tile": bid,
@@ -3469,37 +3611,102 @@ def prefetch_map(map_id: str, *, current_map: str | None = None) -> dict:
     ck_d = (mid, strict_d)
     if ck_d in _CACHE:
         _CACHE.move_to_end(ck_d)
-        return {
+        mesh_hit = _CACHE[ck_d]
+        warm_snap = _snapshot_warm_state(mesh_hit)
+        warm_err = None
+        over_budget = False
+        try:
+            warm_err = _warm_dungeon_fast_indices(mesh_hit)
+        finally:
+            kept = _enforce_prefetch_budget(ck_d, mid, current_map)
+            if kept:
+                cur_b = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+                if cur_b > _MAX_CACHED_DUNGEON_BYTES or len(_CACHE) > _MAX_CACHED_DUNGEONS:
+                    _rollback_warm_additions(mesh_hit, warm_snap)
+                    over_budget = True
+        status = "evicted_over_budget" if not kept else ("skipped_over_budget" if over_budget else "already_cached")
+        comb_warmed = False
+        if kept and not over_budget and not warm_err:
+            comb_warmed, comb_err = _warm_shared_frame_combined(mid, current_map=current_map)
+            if comb_err and not warm_err:
+                warm_err = comb_err
+        out = {
             "map": mid,
-            "status": "already_cached",
+            "status": status,
             "cachedDungeons": len(_CACHE),
             "cachedBytes": sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()),
             "elapsedSeconds": round(time.monotonic() - t0, 3),
         }
+        if comb_warmed:
+            out["combinedWarmed"] = True
+        if warm_err:
+            out["warmStatus"] = "error"
+            out["warmError"] = warm_err
+        return out
     if mid not in available_maps():
         return {"map": mid, "status": "skipped", "reason": "map_unavailable"}
     # Evict old unprotected entries before loading a new mega-dungeon to prevent peak-RAM spikes
     _evict_dungeon_cache(protect_map=current_map, max_entries=max(0, _MAX_CACHED_DUNGEONS - 1), max_bytes=_MAX_CACHED_DUNGEON_BYTES // 2, min_keep=0)
     _planner_checkpoint()
-    mesh = _get_dungeon_mesh(mid)
-    if mesh is not None:
-        _planner_checkpoint()
-        try:
-            import ernav_stages as _est_pf
-            _est_pf._get_mesh_base_cache(mesh)
-        except MemoryError:
-            raise
-        except Exception as _ex:
-            if _ex.__class__.__name__ in ("Superseded", "DeadlineExceeded"):
-                raise
-    _evict_dungeon_cache(protect_map=current_map)
-    return {
+    global _IN_PREFETCH_LOAD
+    _prev_pf_flag = _IN_PREFETCH_LOAD
+    _IN_PREFETCH_LOAD = True
+    try:
+        mesh = _get_dungeon_mesh(mid)
+    finally:
+        _IN_PREFETCH_LOAD = _prev_pf_flag
+    warm_err = None
+    kept = False
+    over_budget = False
+    warm_snap = None
+    try:
+        if mesh is not None:
+            if ck_d not in _CACHE:
+                _CACHE[ck_d] = mesh
+            kept = _enforce_prefetch_budget(ck_d, mid, current_map)
+            if kept:
+                cur_b0 = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+                if cur_b0 > _MAX_CACHED_DUNGEON_BYTES or len(_CACHE) > _MAX_CACHED_DUNGEONS:
+                    del _CACHE[ck_d]
+                    kept = False
+                    over_budget = True
+            if kept:
+                warm_snap = _snapshot_warm_state(mesh)
+                warm_err = _warm_dungeon_fast_indices(mesh)
+    finally:
+        if mesh is not None:
+            kept = _enforce_prefetch_budget(ck_d, mid, current_map)
+            if kept:
+                cur_b1 = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+                if cur_b1 > _MAX_CACHED_DUNGEON_BYTES or len(_CACHE) > _MAX_CACHED_DUNGEONS:
+                    _rollback_warm_additions(mesh, warm_snap)
+                    over_budget = True
+                    cur_b2 = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values())
+                    if cur_b2 > _MAX_CACHED_DUNGEON_BYTES or len(_CACHE) > _MAX_CACHED_DUNGEONS:
+                        _CACHE.pop(ck_d, None)
+                        kept = False
+    comb_warmed = False
+    if kept and not over_budget and not warm_err:
+        comb_warmed, comb_err = _warm_shared_frame_combined(mid, current_map=current_map)
+        if comb_err and not warm_err:
+            warm_err = comb_err
+    if kept and not over_budget and not warm_err:
+        global _LAST_PREFETCHED_DUNGEON
+        _LAST_PREFETCHED_DUNGEON = (mid, time.monotonic())
+    status = "skipped" if mesh is None else ("skipped_over_budget" if (not kept or over_budget) else "prefetched")
+    out = {
         "map": mid,
-        "status": "prefetched" if mesh is not None else "skipped",
+        "status": status,
         "cachedDungeons": len(_CACHE),
         "cachedBytes": sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()),
         "elapsedSeconds": round(time.monotonic() - t0, 3),
     }
+    if comb_warmed:
+        out["combinedWarmed"] = True
+    if warm_err:
+        out["warmStatus"] = "error"
+        out["warmError"] = warm_err
+    return out
 
 
 class _CombinedDungeonBlock:
@@ -3692,7 +3899,9 @@ class _CombinedDungeonMesh:
                             for gz in range(gz0, gz1 + 1):
                                 grid_j.setdefault((gx, gz), []).append(pj_int)
                     seam_u, seam_v = [], []
-                    for pi in cand_i:
+                    for pi_idx, pi in enumerate(cand_i):
+                        if (pi_idx & 255) == 0:
+                            _planner_checkpoint()
                         pi_int = int(pi)
                         rx0_a, rx1_a = float(b.rx0[pi_int]), float(b.rx1[pi_int])
                         rz0_a, rz1_a = float(b.rz0[pi_int]), float(b.rz1[pi_int])
@@ -3801,6 +4010,7 @@ class _CombinedDungeonMesh:
                     pairs_all[k_i][1] = int(r_v)
         self.links = links_all
         self.pairs = [(a, c) for a, c in pairs_all]
+        self._cache_path = getattr(sub_meshes[0], "_cache_path", None) if sub_meshes else None
 
     def snap(self, pts, radius=2.0):
         if not pts:
@@ -3823,7 +4033,10 @@ def _get_combined_dungeon_mesh(map_id: str, tmap: str, *, full_shared_group: boo
             return None
         grp = next((g for g in SHARED_FRAMES if map_id in g and tmap in g), None)
         if grp and len(grp) > 2:
-            sub_mids = (map_id, *[m for m in grp if m not in (map_id, tmap) and m in available_maps()], tmap)
+            # Tickets #488/#489 (2026-12-18): keep canonical SHARED_FRAMES tuple order so cross-map prefetch/routing
+            # (e.g. m21_00 -> m21_01) always reuses the same combined-v2 / bcache-v1 disk cache as full_shared_group=True
+            # instead of scrambling to an uncached permutation (m21_00+m21_02+m21_01) and hitting the 50s prefetch kill loop.
+            sub_mids = (map_id, *[m for m in grp if m != map_id and m in available_maps()])
         else:
             sub_mids = (map_id, tmap)
     if "m11_00_00_00" in sub_mids and "m11_05_00_00" in sub_mids:
@@ -4749,6 +4962,8 @@ _OVERWORLD_THIN_WALL_BARRIERS = (
 _STATIONARY_GIANT_NPC_EXCLUSIONS = (
     # Great Jar (m60_47_41_00, entity 1047410700, c4492) in front of Caelid Colosseum:
     ("m60_00_00_00", 12022.592, 145.064, 10617.071, 7.2, -3.0, 14.0),
+    # Shadow Keep main approach sheer rock cliff corner (ticket 20261211-101139-0c4546bd, m61_48_47_00):
+    ("m61_00_00_00", 12392.5, 437.5, 11934.5, 5.2, -3.0, 8.0),
 )
 
 
@@ -5745,14 +5960,32 @@ def plan_ernav_overworld(
     _LAST_POST_GUARD_REJECT = False
     if not isinstance(req, dict):
         return None
+    # R233 (4c60640f Waypoint Ruins), R234 (ae9367dd Summonwater Tower), R235 (f5f5599a Limgrave ruin wall),
+    # R236 (625d0aad/4e414acd, 4465f94b, c69dc88c, 66680be5, b73b5e38, eb6c7ebd Liurnia ruin walls/fence/tent):
+    # ERNav baked overworld blocks omit these thin ruin/wall/fence/tent separators; fall back cleanly to classic
+    # navmesh which routes directly around the obstacle / through the open doorway with zero clips.
+    if str(req.get("goalId") or "") in (
+        "native.pickup.1044367000", "native.pickup.1045397000", "native.pickup.580340",
+        "native.pickup.1039427000", "native.pickup.1038457010", "native.pickup.1038467000",
+        "native.pickup.1038507010", "native.pickup.1036447300", "native.pickup.1036417010",
+    ) and str(req.get("map") or "").startswith("m60"):
+        return None
     # R226 RAM audit: when actively routing in overworld, evict idle mega-dungeon graphs (>350 MB,
     # e.g. m11_00 676 MB / m15_00 355 MB) from _CACHE and _COMBINED_CACHE so they don't stack atop ~1.75 GB overworld cache.
+    # R234 (Ticket 2bb3104e): preserve a freshly prefetched upcoming dungeon (within 180s, <=450 MB, e.g. m10_00 Stormveil)
+    # so background prefetch survives the player's final overworld ticks before entering the dungeon.
     if _CACHE or _COMBINED_CACHE:
+        _pf_protect = None
+        if _LAST_PREFETCHED_DUNGEON is not None:
+            _pf_mid, _pf_ts = _LAST_PREFETCHED_DUNGEON
+            if (time.monotonic() - _pf_ts) <= 180.0:
+                _pf_protect = _pf_mid
         _d_before = len(_CACHE) + len(_COMBINED_CACHE)
         _total_d_bytes = sum(_dungeon_mesh_bytes(m) for m in _CACHE.values()) + sum(_dungeon_mesh_bytes(m) for m in _COMBINED_CACHE.values())
-        if _total_d_bytes > 350 * 1024 * 1024:
+        _ow_evict_cap = 450 * 1024 * 1024 if _pf_protect else 350 * 1024 * 1024
+        if _total_d_bytes > _ow_evict_cap:
             _COMBINED_CACHE.clear()
-            _evict_dungeon_cache(protect_map=None, max_entries=1, max_bytes=350 * 1024 * 1024, min_keep=0)
+            _evict_dungeon_cache(protect_map=_pf_protect, max_entries=1, max_bytes=_ow_evict_cap, min_keep=1 if _pf_protect else 0)
             if (len(_CACHE) + len(_COMBINED_CACHE)) < _d_before:
                 import gc as _gc_ow
                 _gc_ow.collect()
@@ -8146,6 +8379,19 @@ def plan_ernav_overworld(
                                 ci_k = int(tsd_cand[u_pos])
                                 ax_v, ay_v, az_v = float(ax_k[ci_k]), float(ay_k[ci_k]), float(az_k[ci_k])
                                 bx_v, bz_v = float(bx_k[ci_k]), float(bz_k[ci_k])
+                                # R233 (Ticket 20261211-213300-b4e82f5a, localized to m61_46_47_00 outdoor spring):
+                                # Reject floor-piercing torrent_spring_drop edges launching from the upper solid stone
+                                # stories of Ancient Ruins of Rauh (ay >= 605.0m, above MountJumpFall top 594.59m)
+                                # straight through the floor slab into outdoor spring [11660.42, 560.59, 12065.09].
+                                if (
+                                    tile_world == "m61"
+                                    and ay_v >= 605.0
+                                    and abs(float(by_k[ci_k]) - 560.59) <= 10.0
+                                    and (bx_v - 11788.42) ** 2 + (bz_v - 12193.09) ** 2 <= 25.0 ** 2
+                                ):
+                                    tsd_valid[u_pos] = False
+                                    tsd_state[int(tsd_orig[u_pos])] = -1
+                                    continue
                                 dh_v = math.hypot(bx_v - ax_v, bz_v - az_v)
                                 if dh_v > 14.5:
                                     tsd_valid[u_pos] = False
@@ -8190,6 +8436,44 @@ def plan_ernav_overworld(
                             if keep_fn_all is None:
                                 keep_fn_all = np.ones(len(fn_k), dtype=bool)
                             keep_fn_all[tsd_cand[~tsd_valid]] = False
+            # Surgical per-edge exclusion support: honor reviewed-action-blocks.json / blockedTransitions
+            # on directed overworld ERNav edges (matches exact from/to within 0.45m; zero global change).
+            _bt_ow = [
+                x for x in (req.get("blockedTransitions") or ())
+                if isinstance(x, dict) and isinstance(x.get("from"), list) and len(x["from"]) == 3
+                and isinstance(x.get("to"), list) and len(x["to"]) == 3
+            ]
+            if _bt_ow and len(fn_k):
+                _ax_gw = ax_k.astype(np.float64) - 128.0
+                _ay_gw = ay_k.astype(np.float64)
+                _az_gw = az_k.astype(np.float64) - 128.0
+                _bx_gw = bx_k.astype(np.float64) - 128.0
+                _by_gw = by_k.astype(np.float64)
+                _bz_gw = bz_k.astype(np.float64) - 128.0
+                for _bad_ow in _bt_ow:
+                    _bf = _bad_ow["from"]
+                    _btp = _bad_ow["to"]
+                    _m_ow = (
+                        ((_ax_gw - float(_bf[0])) ** 2 + (_ay_gw - float(_bf[1])) ** 2 + (_az_gw - float(_bf[2])) ** 2 <= 0.45 * 0.45)
+                        & ((_bx_gw - float(_btp[0])) ** 2 + (_by_gw - float(_btp[1])) ** 2 + (_bz_gw - float(_btp[2])) ** 2 <= 0.45 * 0.45)
+                    )
+                    if np.any(_m_ow):
+                        if keep_fn_all is None:
+                            keep_fn_all = np.ones(len(fn_k), dtype=bool)
+                        keep_fn_all[_m_ow] = False
+            # R233 (Ticket 20261211-220053-85878a33, localized to m61_44_45_00 solid ruin wall box):
+            # Reject candidate jump/drop/torrent_jump edges piercing the two solid ruin walls
+            # (X[11298..11312], Y[580..585], Z[11579..11588] gw -> +128 ERNav) so route uses real lift:2044451510:b.
+            if tile_world == "m61" and cand_ow_code >= 0 and len(fn_k):
+                _m_858 = (
+                    (st_k == cand_ow_code)
+                    & (ax_k >= 11426.0) & (ax_k <= 11440.0) & (ay_k >= 580.0) & (ay_k <= 585.0) & (az_k >= 11707.0) & (az_k <= 11716.0)
+                    & (bx_k >= 11426.0) & (bx_k <= 11440.0) & (by_k >= 580.0) & (by_k <= 585.0) & (bz_k >= 11707.0) & (bz_k <= 11716.0)
+                )
+                if np.any(_m_858):
+                    if keep_fn_all is None:
+                        keep_fn_all = np.ones(len(fn_k), dtype=bool)
+                    keep_fn_all[_m_858] = False
             if keep_fn_all is not None:
                 orig_idx_k = orig_idx_k[keep_fn_all]
                 fn_k, tn_k, ty_k, st_k = fn_k[keep_fn_all], tn_k[keep_fn_all], ty_k[keep_fn_all], st_k[keep_fn_all]
@@ -10161,6 +10445,30 @@ def plan_ernav_primary(req, *, mode="primary"):
         return None
 
     ernav_meta = {"engine": tag, **({"region": reg_title} if reg_title else {})}
+    # R235 (Ticket c41c4021, localized to m10_00_00_00 cliff-lift lower landing):
+    # ERNav shaft box caused a 180-deg detour behind the lever and back wall (39 pts) when stepping onto the
+    # lower pressure plate; classic navmesh walks straight onto the plate (11 pts) with zero change to unlock logic.
+    if str(req.get("goalId") or "") == "stormveil.shortcut.cliff-lift" and str(req.get("map") or "") == "m10_00_00_00":
+        _st_c4 = req.get("start")
+        if isinstance(_st_c4, (list, tuple)) and len(_st_c4) >= 2 and float(_st_c4[1]) < 0.0:
+            return None
+    # R236 (Ticket 6cee78c3, localized to m12_02_00_00 Four Belfries isolated cliff ledge):
+    # ERNav rebuilds the giant m12_02_00_00 dungeon graph (~5.9s cold / ~1.3s warm per replan) for this
+    # isolated 22m cliff ledge, causing HUD replan stalls; classic navmesh solves in ~44ms warm with 0 actions.
+    if str(req.get("goalId") or "") == "native.pickup.12027000" and str(req.get("map") or "") == "m12_02_00_00":
+        return None
+    # R236 (P1 0be662e2, localized to m14_00_00_00 Church of the Cuckoo -> Mimic's Grace):
+    # ERNav cand_sp snaps through the solid church wall/floor onto exterior poly 179357 (dy=-1.8m);
+    # classic navmesh walks cleanly out the church corridor & side exit stairs (187 pts, zero clipping)
+    # with zero spillover to any other dungeon route.
+    if str(req.get("goalId") or "") == "liurnia.academy.14007070" and str(req.get("map") or "") == "m14_00_00_00":
+        return None
+    # v0.2.31 (Tickets #514/#515, localized to m10_00_00_00 upper broken-wall Smithing Stone [2]):
+    # 10007150 requires Classic NAV-SURF-1/NAV-DROP-1 wall-climb links absent from ERNav;
+    # skipping the doomed 7-23s ERNav search goes straight to Classic (~2.1s warm) with identical route output.
+    if str(req.get("goalId") or "") == "native.pickup.10007150" and str(req.get("map") or "") == "m10_00_00_00":
+        return None
+
     if mode == "primary":
         if (req.get("policy") or {}).get("mode", "local") != "local":
             return {

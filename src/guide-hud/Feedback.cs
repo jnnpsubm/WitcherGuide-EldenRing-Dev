@@ -17,7 +17,25 @@ using System.Windows.Media.Imaging;
 
 namespace GuideTestHud;
 
-sealed record FeedbackEntry(string id,DateTimeOffset createdAt,string kind,string description,string status,string goal,string folder,string? response=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? statusBeforeUserMark=null,string? categoryId=null,string? categoryLabel=null,string? categorySource=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? priority=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? playthrough=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? clearCount=null){
+sealed record SuggestedGraceOption(string flag,string name,string stepId,string map,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]float? meters=null,bool autoDetected=false){
+ [JsonIgnore]public string LocalizedName{
+  get{
+   if(!UiI18n.IsEnglish)return name;
+   var en=UiI18n.GraceName(flag,name);
+   if(!string.IsNullOrWhiteSpace(en)&&!System.Text.RegularExpressions.Regex.IsMatch(en,@"[\u4e00-\u9fff]"))return en;
+   return string.IsNullOrWhiteSpace(flag)?"Site of Grace":$"Grace #{flag}";
+  }
+ }
+ [JsonIgnore]public string Display{
+  get{
+   if(string.IsNullOrEmpty(flag))return UiI18n.T("（不指定 / 仅按截图）","(None / Use screenshot)");
+   var dist=meters is float m?UiI18n.T($" · 约 {m:0.0} 米",$" · ~{m:0.0} m"):"";
+   var tag=autoDetected?UiI18n.T(" [身边自动检测]"," [Auto-detected nearby]"):"";
+   return $"{LocalizedName} ({flag}){dist}{tag}";
+  }
+ }
+}
+sealed record FeedbackEntry(string id,DateTimeOffset createdAt,string kind,string description,string status,string goal,string folder,string? response=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? statusBeforeUserMark=null,string? categoryId=null,string? categoryLabel=null,string? categorySource=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]string? priority=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? playthrough=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]int? clearCount=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]SuggestedGraceOption? suggestedNearestGrace=null,[property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]bool? saveAcceptanceRequested=null){
  public string Display{
   get{
    var catText=categoryLabel is null?"":(UiI18n.IsEnglish?"["+FeedbackCategories.EnglishLabel(categoryId,null,categoryLabel)+"] ":"【"+categoryLabel+"】 ");
@@ -52,6 +70,7 @@ sealed class FeedbackStore {
  public static string NormalizePriority(string? value){if(string.IsNullOrWhiteSpace(value))return PriorityNormal;var v=value.Trim().ToUpperInvariant();return v is PriorityHigh or PriorityNormal or PriorityLow?v:throw new ArgumentException(UiI18n.T("反馈优先级无效，仅支持 P1 / P2 / P3。","Invalid priority. Supported values: P1 / P2 / P3."));}
  public static string PriorityLabel(string? value)=>NormalizePriority(value) switch{PriorityHigh=>UiI18n.T("P1 高（紧急）","P1 High (Urgent)"),PriorityLow=>UiI18n.T("P3 低（建议）","P3 Low (Suggestion)"),_=>UiI18n.T("P2 中（普通）","P2 Normal")};
  public static string PriorityShort(string? value)=>NormalizePriority(value) switch{PriorityHigh=>UiI18n.T("P1 高","P1 High"),PriorityLow=>UiI18n.T("P3 低","P3 Low"),_=>UiI18n.T("P2 中","P2 Normal")};
+ public static bool DefaultSaveAcceptance(string? priority)=>NormalizePriority(priority)==PriorityHigh;
  public static string PlaythroughLabel(int? playthrough)=>playthrough is int n and >=1?UiI18n.T($"第{n}周目",n==1?"NG":$"NG+{n-1}"):UiI18n.T("未知","Unknown");
  internal static (int? playthrough,int? clearCount) ExtractPlaythrough(JsonElement primary,JsonElement fallback=default){
   static (int? playthrough,int? clearCount) ReadOne(JsonElement snap){
@@ -101,9 +120,33 @@ sealed class FeedbackStore {
  }
  public static Dictionary<string,byte[]> CaptureContext(string root){
   var result=new Dictionary<string,byte[]>();
-  foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json"})try{result[name]=ReadDiagnostic(Path.Combine(root,name),1024*1024);}catch{}
+  foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json","nearby-entities.json"})try{result[name]=ReadDiagnostic(Path.Combine(root,name),1024*1024);}catch{}
   try{var path=Path.GetFullPath(Path.Combine(root,"../elden-ground-guide/bin-v45/native-status.json"));result["native-status.json"]=ReadDiagnostic(path,1024*1024);}catch{}
   return result;
+ }
+ internal static string RequestNearbyEntities(string root,float radius=200f,int maxCount=64){
+  var id=Guid.NewGuid().ToString("N")[..12];
+  try{
+   var reqPath=Path.Combine(root,"nearby-entities-request.json");
+   var tmp=reqPath+"."+Environment.ProcessId+".tmp";
+   File.WriteAllText(tmp,JsonSerializer.Serialize(new{id,at=DateTimeOffset.UtcNow,radius,maxCount}),new UTF8Encoding(false));
+   File.Move(tmp,reqPath,true);
+  }catch{}
+  return id;
+ }
+ static void WaitForNearbyEntities(string root,string? reqId,int maxWaitMs=450){
+  if(string.IsNullOrEmpty(reqId))return;
+  var outPath=Path.Combine(root,"nearby-entities.json");
+  var sw=System.Diagnostics.Stopwatch.StartNew();
+  while(sw.ElapsedMilliseconds<maxWaitMs){
+   try{
+    if(File.Exists(outPath)){
+     using var d=JsonDocument.Parse(ReadDiagnostic(outPath,1024*1024));
+     if(d.RootElement.TryGetProperty("id",out var idEl)&&idEl.GetString()==reqId)return;
+    }
+   }catch{}
+   System.Threading.Thread.Sleep(50);
+  }
  }
  public FeedbackCategories Categories=>FeedbackCategories.Load(Root);
  public List<FeedbackEntry> List(){
@@ -137,8 +180,87 @@ sealed class FeedbackStore {
   }
   return new{map,world=here,radius,targets=rows.OrderBy(r=>r.d).Take(40).Select(r=>r.row).ToList()};
  }
- public async Task<FeedbackEntry> Save(string kind,string description,FeedbackDraft draft,JsonElement submittedSnapshot,string submittedGoal,string diagnosticRoot,string? categoryId=null,string? priority=null){
-  var resolved=Categories.ResolveDraft(description,categoryId);description=resolved.text;
+ internal static List<SuggestedGraceOption> DetectGraceOptions(JsonElement snap,string root,float autoDetectRadius=35f){
+  var byFlag=new Dictionary<string,(string name,string stepId,string map,float? meters)>(StringComparer.Ordinal);
+  static bool Open(string m)=>m.StartsWith("m60_")||m.StartsWith("m61_");
+  static float[] World(string m,float[] p){if(!Open(m))return p;var o=WorldMapFrame.Origin(m);return new[]{p[0]+o[0],p[1],p[2]+o[2]};}
+  static string CleanGraceTitle(string? t){
+   if(string.IsNullOrWhiteSpace(t))return "";
+   var s=t.Trim();
+   foreach(var suf in new[]{"｜触碰赐福","｜激活赐福","｜点亮赐福","｜首次抵达并触碰赐福"})if(s.EndsWith(suf,StringComparison.Ordinal))s=s[..^suf.Length].Trim();
+   return s;
+  }
+  string? playerMap=null;float[]? here=null;
+  if(snap.ValueKind==JsonValueKind.Object&&snap.TryGetProperty("map",out var me)&&me.ValueKind==JsonValueKind.String&&snap.TryGetProperty("position",out var mp)&&mp.ValueKind==JsonValueKind.Object&&mp.TryGetProperty("x",out var px)&&mp.TryGetProperty("y",out var py)&&mp.TryGetProperty("z",out var pz)){
+   playerMap=me.GetString();
+   if(!string.IsNullOrWhiteSpace(playerMap))here=World(playerMap,new[]{px.GetSingle(),py.GetSingle(),pz.GetSingle()});
+  }
+  var stepTitles=new Dictionary<string,string>(StringComparer.Ordinal);
+  var graceNamesByFlag=new Dictionary<string,string>(StringComparer.Ordinal);
+  try{
+   var libPath=Path.Combine(root,"data/guides/library.json");
+   if(File.Exists(libPath)){
+    var lib=JsonSerializer.Deserialize<GuideLibrary>(File.ReadAllText(libPath));
+    if(lib?.modules!=null){
+     foreach(var m in lib.modules)foreach(var s in m.steps){
+      stepTitles.TryAdd(s.id,CleanGraceTitle(s.title));
+      if(s.backfill is JsonElement bf&&bf.ValueKind==JsonValueKind.Object&&bf.TryGetProperty("nearestGrace",out var ng)&&ng.ValueKind==JsonValueKind.Object&&ng.TryGetProperty("flag",out var ngf)&&ngf.ValueKind==JsonValueKind.String&&ng.TryGetProperty("name",out var ngn)&&ngn.ValueKind==JsonValueKind.String){
+       var fl=ngf.GetString()?.Trim();var nm=ngn.GetString()?.Trim();
+       if(!string.IsNullOrWhiteSpace(fl)&&!string.IsNullOrWhiteSpace(nm))graceNamesByFlag.TryAdd(fl,nm);
+      }
+     }
+    }
+   }
+  }catch{}
+  try{
+   var wtPath=Path.Combine(root,"data/guides/world-marker-targets.json");
+   if(File.Exists(wtPath)){
+    using var doc=JsonDocument.Parse(File.ReadAllText(wtPath));
+    if(doc.RootElement.TryGetProperty("targets",out var targets)&&targets.ValueKind==JsonValueKind.Array){
+     foreach(var t in targets.EnumerateArray()){
+      var kind=t.TryGetProperty("kind",out var ke)&&ke.ValueKind==JsonValueKind.String?ke.GetString():null;
+      if(!string.Equals(kind,"grace",StringComparison.OrdinalIgnoreCase))continue;
+      var flag=t.TryGetProperty("flag",out var fe)&&fe.ValueKind==JsonValueKind.String?fe.GetString()?.Trim():null;
+      if(string.IsNullOrWhiteSpace(flag))continue;
+      var stepId=t.TryGetProperty("stepId",out var se)&&se.ValueKind==JsonValueKind.String?se.GetString()??"":"";
+      var tm=t.TryGetProperty("map",out var tme)&&tme.ValueKind==JsonValueKind.String?tme.GetString()??"":"";
+      float? dist=null;
+      if(here!=null&&playerMap!=null&&!string.IsNullOrWhiteSpace(tm)&&t.TryGetProperty("position",out var pa)&&pa.ValueKind==JsonValueKind.Array&&pa.GetArrayLength()>=3){
+       bool sameRealm=Open(tm)==Open(playerMap)&&(Open(tm)||string.Equals(tm,playerMap,StringComparison.OrdinalIgnoreCase));
+       if(sameRealm){
+        var p=World(tm,new[]{pa[0].GetSingle(),pa[1].GetSingle(),pa[2].GetSingle()});
+        dist=MathF.Round(MathF.Sqrt((p[0]-here[0])*(p[0]-here[0])+(p[1]-here[1])*(p[1]-here[1])+(p[2]-here[2])*(p[2]-here[2])),1);
+       }
+      }
+      var gname=(stepTitles.TryGetValue(stepId,out var st)&&!string.IsNullOrWhiteSpace(st))?st:(graceNamesByFlag.TryGetValue(flag,out var gn)?gn:$"赐福 {flag}");
+      if(!byFlag.TryGetValue(flag,out var prev)||(dist is float nd&&(prev.meters is null||nd<prev.meters)))byFlag[flag]=(gname,stepId,tm,dist);
+     }
+    }
+   }
+  }catch{}
+  foreach(var pair in graceNamesByFlag)if(!byFlag.ContainsKey(pair.Key))byFlag[pair.Key]=(pair.Value,"","",null);
+  var ordered=byFlag.Select(kv=>new SuggestedGraceOption(kv.Key,kv.Value.name,kv.Value.stepId,kv.Value.map,kv.Value.meters,kv.Value.meters is float dm&&dm<=autoDetectRadius))
+   .OrderBy(o=>o.meters is null?1:0)
+   .ThenBy(o=>o.meters??float.MaxValue)
+   .ThenBy(o=>o.name,StringComparer.Ordinal)
+   .ToList();
+  if(ordered.Count>0&&!ordered.Any(o=>o.autoDetected)&&ordered[0].meters is float closest&&closest<=60f)ordered[0]=ordered[0] with{autoDetected=true};
+  return ordered;
+ }
+ internal static string FormatSuggestedGraceSummary(SuggestedGraceOption g){
+  var distZh=g.meters is float dm?$"，角色身边约 {dm:0.0} 米":"";
+  var distEn=g.meters is float dme?$", ~{dme:0.0} m from player":"";
+  return UiI18n.T($"建议将当前目标的最近赐福更换为：{g.name}（flag={g.flag}{distZh}）。",$"Suggested nearest Site of Grace: {g.LocalizedName} (flag={g.flag}{distEn}).");
+ }
+ public async Task<FeedbackEntry> Save(string kind,string description,FeedbackDraft draft,JsonElement submittedSnapshot,string submittedGoal,string diagnosticRoot,string? categoryId=null,string? priority=null,SuggestedGraceOption? suggestedNearestGrace=null,bool? saveAcceptanceRequested=null){
+  var graceSelection=suggestedNearestGrace is {flag.Length:>0}?suggestedNearestGrace:null;
+  var rawText=description?.Trim()??"";
+  if(graceSelection!=null){
+   var summary=FormatSuggestedGraceSummary(graceSelection);
+   if(rawText.Length==0)description=summary;
+   else if(!rawText.Contains(graceSelection.flag,StringComparison.Ordinal))description=rawText+"\n"+summary;
+  }
+  var resolved=Categories.ResolveDraft(description??"",categoryId);description=resolved.text;
   var normalizedPriority=NormalizePriority(priority);
   if(kind is not ("问题" or "建议"))throw new ArgumentException(UiI18n.T("反馈类型无效。","Invalid feedback type."));
   var now=DateTimeOffset.Now;var id=now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N")[..8];
@@ -159,10 +281,14 @@ sealed class FeedbackStore {
    // Claude 2026-11-03 (user ticket 155601: “关于反馈系统本身如果有可以升级的地方可以直接做”): the guide's goals within 60 m of the player at
    // submit (graces included), with their section and done state, so a ticket about a nearby grace or item says where the guide keeps it.
    try{Write("nearby-context.json",NearbyContext(submittedSnapshot,diagnosticRoot));}catch(Exception ex){failures.Add("附近目标："+ex.GetType().Name);}
+   if(File.Exists(Path.Combine(diagnosticRoot,"nearby-entities-request.json")))try{
+    var reqId=RequestNearbyEntities(diagnosticRoot);
+    WaitForNearbyEntities(diagnosticRoot,reqId,450);
+   }catch{}
    // Explicit whitelist: no save file (the character save is attached separately by the save tool, see FeedbackCharacter),
    // general desktop capture, account tokens,
    // arbitrary user paths, or full process dump is attached.
-   foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json","map-overlay-status.json"})
+   foreach(var name in new[]{"fixed-guide-status.json","active-goal-contract.json","hud-goal.json","offline-navigation-status.json","offline-navigation-request.json","navigation-render-status.json","last-active-navigation-render.json","preparation-status.json","nearby-collectibles-status.json","map-overlay-status.json","nearby-entities.json"})
     CopySmall(Path.Combine(diagnosticRoot,name),Path.Combine(directory,name),1024*1024,failures);
    CopySmall(Path.GetFullPath(Path.Combine(diagnosticRoot,"../elden-ground-guide/bin-v45/native-status.json")),Path.Combine(directory,"native-status.json"),1024*1024,failures);
    var log=Path.Combine(diagnosticRoot,"hud-trial.jsonl");
@@ -178,7 +304,7 @@ sealed class FeedbackStore {
    else failures.Add("elden_ground_guide.dll：FileNotFoundException");
    Write("capture-info.json",new{openedAt=draft.openedAt,submittedAt=now,gameCapture=game.status,gameCapturedAt=game.capturedAt,game.width,game.height,gameImageBytes=game.image?.Length??0,gameImageSha256=game.image==null?null:Convert.ToHexString(SHA256.HashData(game.image)),guideCapture=draft.guideImage!=null,guideImageBytes=draft.guideImage?.Length??0,guideImageSha256=draft.guideImage==null?null:Convert.ToHexString(SHA256.HashData(draft.guideImage)),versions,missing=failures});
    var (playthrough,clearCount)=ExtractPlaythrough(draft.openedSnapshot,submittedSnapshot);
-   var entry=new FeedbackEntry(id,now,kind,description,"待处理",draft.openedGoal,directory,categoryId:resolved.category?.id,categoryLabel:resolved.category?.label,categorySource:resolved.category==null?null:"user",priority:normalizedPriority,playthrough:playthrough,clearCount:clearCount);
+   var entry=new FeedbackEntry(id,now,kind,description,"待处理",draft.openedGoal,directory,categoryId:resolved.category?.id,categoryLabel:resolved.category?.label,categorySource:resolved.category==null?null:"user",priority:normalizedPriority,playthrough:playthrough,clearCount:clearCount,suggestedNearestGrace:graceSelection,saveAcceptanceRequested:saveAcceptanceRequested);
    // Publishing the manifest last makes incomplete bundles invisible to the list.
    var temporary=Path.Combine(directory,"report.json.tmp");File.WriteAllText(temporary,JsonSerializer.Serialize(entry,Json),new UTF8Encoding(false));File.Move(temporary,Path.Combine(directory,"report.json"));
    try{TrajectoryBuffer.FlushAsync(diagnosticRoot,"feedback:"+id);}catch{}
@@ -254,6 +380,12 @@ sealed class FeedbackStore {
    if(saved.priority!=PriorityNormal||!saved.Display.Contains("[P2 中]"))throw new Exception("Default priority should be P2");
    var p1=store.Save("问题","高优断线",draft,snapshot,"目标",root,priority:PriorityHigh).GetAwaiter().GetResult();
    if(p1.priority!=PriorityHigh||!p1.Display.Contains("[P1 高]")||!File.ReadAllText(Path.Combine(p1.folder,"report.json")).Contains("\"priority\": \"P1\""))throw new Exception("P1 priority did not persist");
+   // Ticket 49af2fa5: optional F11 save-acceptance flag selectable for P2 (default true for P1, false for P2/P3)
+   if(!DefaultSaveAcceptance(PriorityHigh)||DefaultSaveAcceptance(PriorityNormal)||DefaultSaveAcceptance(PriorityLow))throw new Exception("DefaultSaveAcceptance priority policy mismatch");
+   var p2WithSave=store.Save("问题","P2 可选存档验收",draft,snapshot,"目标",root,priority:PriorityNormal,saveAcceptanceRequested:true).GetAwaiter().GetResult();
+   if(p2WithSave.saveAcceptanceRequested!=true||!File.ReadAllText(Path.Combine(p2WithSave.folder,"report.json")).Contains("\"saveAcceptanceRequested\": true")||store.List().Single(x=>x.id==p2WithSave.id).saveAcceptanceRequested!=true)throw new Exception("P2 saveAcceptanceRequested did not persist");
+   var p1NoSave=store.Save("问题","P1 不附带存档",draft,snapshot,"目标",root,priority:PriorityHigh,saveAcceptanceRequested:false).GetAwaiter().GetResult();
+   if(p1NoSave.saveAcceptanceRequested!=false||!File.ReadAllText(Path.Combine(p1NoSave.folder,"report.json")).Contains("\"saveAcceptanceRequested\": false"))throw new Exception("Explicit saveAcceptanceRequested=false did not persist");
    var badPrio=false;try{store.Save("问题","x",draft,snapshot,"目标",root,priority:"P9").GetAwaiter().GetResult();}catch(ArgumentException){badPrio=true;}if(!badPrio)throw new Exception("Invalid priority accepted");
    // Playthrough / clearCount tests (ticket 20261122-195933-3f088a5a)
    if(saved.playthrough!=null||saved.clearCount!=null||File.ReadAllText(Path.Combine(saved.folder,"report.json")).Contains("\"playthrough\""))throw new Exception("Missing playthrough fabricated a cycle count");
@@ -287,6 +419,22 @@ sealed class FeedbackStore {
      throw new Exception("capture-info.json missing or mismatched root elden_ground_guide.dll SHA256");
    }
    File.Delete(rootDllPath);
+   // R236 (ticket e3a25e52): auto-detect nearby Sites of Grace & persist suggestedNearestGrace in report.json
+   var grRoot=Path.Combine(Path.GetTempPath(),"elden-feedback-grace-"+Guid.NewGuid().ToString("N"));
+   Directory.CreateDirectory(Path.Combine(grRoot,"data/guides"));
+   try{
+    File.WriteAllText(Path.Combine(grRoot,"data/guides/library.json"),"{\"schemaVersion\":1,\"defaultGuideId\":\"g\",\"guides\":[],\"modules\":[{\"id\":\"m\",\"title\":\"m\",\"maps\":[],\"coverageComplete\":true,\"coverageNote\":\"\",\"steps\":[{\"id\":\"native.grace.76223\",\"title\":\"利耶尼亚湖（东岸）赐福\",\"status\":\"ready\",\"detectorReady\":true,\"locationVerified\":true,\"required\":true,\"sources\":[],\"requires\":[]},{\"id\":\"native.grace.76222\",\"title\":\"门前镇大桥赐福\",\"status\":\"ready\",\"detectorReady\":true,\"locationVerified\":true,\"required\":true,\"sources\":[],\"requires\":[]}]}]}");
+    File.WriteAllText(Path.Combine(grRoot,"data/guides/world-marker-targets.json"),"{\"targets\":[{\"stepId\":\"native.grace.76223\",\"flag\":\"76223\",\"map\":\"m60_38_45_00\",\"position\":[-32.49,237.86,-20.37],\"kind\":\"grace\"},{\"stepId\":\"native.grace.76222\",\"flag\":\"76222\",\"map\":\"m60_38_43_00\",\"position\":[0,237,0],\"kind\":\"grace\"}]}");
+    var gSnap=JsonSerializer.SerializeToElement(new{map="m60_38_45_00",position=new{x=-34.35f,y=237.81f,z=-19.62f}});
+    var detected=DetectGraceOptions(gSnap,grRoot);
+    if(detected.Count!=2||detected[0].flag!="76223"||!detected[0].autoDetected||(detected[0].meters??99f)>5f||detected[1].autoDetected)
+     throw new Exception("DetectGraceOptions failed to auto-detect closest grace 76223");
+    var graceSaved=store.Save("问题","",draft,gSnap,"锻造石【３】×3",root,suggestedNearestGrace:detected[0]).GetAwaiter().GetResult();
+    if(graceSaved.suggestedNearestGrace?.flag!="76223"||!graceSaved.description.Contains("76223")||!File.ReadAllText(Path.Combine(graceSaved.folder,"report.json")).Contains("\"suggestedNearestGrace\""))
+     throw new Exception("Suggested nearest grace did not persist to report.json or description");
+    var graceReloaded=store.List().Single(x=>x.id==graceSaved.id);
+    if(graceReloaded.suggestedNearestGrace?.flag!="76223")throw new Exception("Reloaded feedback lost suggestedNearestGrace");
+   }finally{try{Directory.Delete(grRoot,true);}catch{}}
   }finally{Directory.Delete(root,true);}
   FeedbackWindow.EnglishUiTests();
  }
@@ -374,20 +522,25 @@ sealed partial class FeedbackWindow:Window {
  readonly FeedbackStore store;readonly Func<JsonElement> snapshot;readonly Func<string> goal;FeedbackDraft draft;
  readonly ComboBox category=new(){MinWidth=250,DisplayMemberPath="DisplayLabel",SelectedValuePath="id",HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(12,0,0,0)};
  readonly FeedbackCategories catalog;
+ readonly ComboBox nearestGracePicker=new(){MinWidth=360,DisplayMemberPath="Display",HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(8,0,0,0)};
+ readonly TextBlock nearestGraceHint=new(){FontSize=12,Foreground=new SolidColorBrush(Color.FromRgb(42,96,65)),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,0)};
+ readonly StackPanel nearestGracePanel=new(){Margin=new Thickness(0,10,0,0),Visibility=Visibility.Collapsed};
+ SuggestedGraceOption? SelectedNearestGrace()=>nearestGracePanel.Visibility==Visibility.Visible&&nearestGracePicker.SelectedItem is SuggestedGraceOption g&&!string.IsNullOrEmpty(g.flag)?g:null;
  readonly TextBox description=new(){AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,MinHeight=110,MaxLength=8000,Padding=new Thickness(10)};
  readonly TextBlock status=new(){TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,12,0,0)};
  readonly ListBox history=new(){DisplayMemberPath="Display"};readonly TextBox detail=new(){IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(10)};
- readonly ComboBox kind=new(){Width=125,HorizontalAlignment=HorizontalAlignment.Left};readonly ComboBox priority=new(){MinWidth=155,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(12,0,0,0)};readonly Button submit=new(){Padding=new Thickness(24,8,24,8),HorizontalAlignment=HorizontalAlignment.Right};
+ readonly ComboBox kind=new(){Width=125,HorizontalAlignment=HorizontalAlignment.Left};readonly ComboBox priority=new(){MinWidth=155,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(12,0,0,0)};readonly CheckBox saveAcceptance=new(){Margin=new Thickness(0,10,0,0)};readonly Button submit=new(){Padding=new Thickness(24,8,24,8),HorizontalAlignment=HorizontalAlignment.Right};
  readonly Button withdraw=new(){Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false};
  readonly Button accept=new(){Padding=new Thickness(12,6,12,6),Margin=new Thickness(0,0,12,6),IsEnabled=false};
- bool submitting,submitted;
+ bool submitting,submitted,saveAcceptanceUserTouched;
  string SelectedKind(){var opts=FeedbackStore.KindOptions;return kind.SelectedIndex>=0&&kind.SelectedIndex<opts.Length?opts[kind.SelectedIndex].code:"问题";}
+ string SelectedPriorityCode(){var opts=FeedbackStore.PriorityOptions;return priority.SelectedIndex>=0&&priority.SelectedIndex<opts.Length?opts[priority.SelectedIndex].code:FeedbackStore.PriorityNormal;}
  // The interface preview drives the buttons without dialogs and lets errors surface.
  internal bool quiet;
  public FeedbackWindow(Window owner,Func<JsonElement> sample,Func<string> currentGoal,bool capture=true,FeedbackStore? storeOverride=null,IssueBridge? issueBridge=null,FeedbackCategories? categoryOverride=null){
   if(capture)Owner=owner;snapshot=sample;goal=currentGoal;store=storeOverride??new(Path.Combine(Hud.Root,"feedback"));catalog=categoryOverride??store.Categories;bridge=issueBridge??new IssueBridge(store.Root,Path.GetDirectoryName(store.Root)!);
-  var opened=snapshot();draft=new(DateTimeOffset.Now,opened.ValueKind==JsonValueKind.Undefined?default:opened.Clone(),goal(),capture?FeedbackScreenshots.Guide(owner):null,capture?FeedbackScreenshots.Game():Task.FromResult(new FeedbackCapture(null,UiI18n.T("界面预览，不采集游戏画面","UI preview; game capture skipped"))),capture?FeedbackStore.CaptureContext(Hud.Root):null);
-  Title=UiI18n.T("问题与建议 · 法环向导","Feedback & Bug Report · WitcherGuide");Width=840;Height=650;MinWidth=650;MinHeight=500;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=UiI18n.Font;FontSize=14;Background=new SolidColorBrush(Color.FromRgb(244,246,249));Foreground=Brushes.Black;
+  var opened=snapshot();if(capture)FeedbackStore.RequestNearbyEntities(Hud.Root);draft=new(DateTimeOffset.Now,opened.ValueKind==JsonValueKind.Undefined?default:opened.Clone(),goal(),capture?FeedbackScreenshots.Guide(owner):null,capture?FeedbackScreenshots.Game():Task.FromResult(new FeedbackCapture(null,UiI18n.T("界面预览，不采集游戏画面","UI preview; game capture skipped"))),capture?FeedbackStore.CaptureContext(Hud.Root):null);
+  Title=UiI18n.T("问题与建议 · 赐福引路","Feedback & Bug Report · GraceTrail");Width=840;Height=650;MinWidth=650;MinHeight=500;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=UiI18n.Font;FontSize=14;Background=new SolidColorBrush(Color.FromRgb(244,246,249));Foreground=Brushes.Black;
   kind.ItemsSource=FeedbackStore.KindOptions.Select(x=>x.label).ToArray();kind.SelectedIndex=0;
   priority.ToolTip=UiI18n.T("选择问题优先级（P1 高 / P2 中 / P3 低），默认 P2 中。","Select priority (P1 High / P2 Normal / P3 Low). Default: P2 Normal.");
   submit.Content=UiI18n.T("提交","Submit");
@@ -397,7 +550,30 @@ sealed partial class FeedbackWindow:Window {
   var form=new Grid{Margin=new Thickness(20)};foreach(var h in new[]{GridLength.Auto,GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star),GridLength.Auto,GridLength.Auto})form.RowDefinitions.Add(new RowDefinition{Height=h});
   var context=new TextBlock{Text=UiI18n.T("当前目标：","Current Goal: ")+draft.openedGoal+"\n"+ContextText(draft.openedSnapshot),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,14)};form.Children.Add(context);
   var categoryRow=new WrapPanel();categoryRow.Children.Add(kind);priority.ItemsSource=FeedbackStore.PriorityOptions.Select(x=>x.label).ToArray();priority.SelectedIndex=1;categoryRow.Children.Add(priority);category.ItemsSource=catalog.Items.Prepend(new FeedbackCategory("","选择反馈类别…","","Select category…",""));category.SelectedIndex=0;categoryRow.Children.Add(category);category.ToolTip=UiI18n.T("选择常用类别即可直接提交；其他问题请填写说明。","Choose a common category to submit directly, or add details below.");Grid.SetRow(categoryRow,1);form.Children.Add(categoryRow);
-  var label=new TextBlock{Text=UiI18n.T("选择类别即可提交。补充说明可不填；其他问题请填写说明。","Select a category to submit. Extra notes are optional except for 'Other Issue'."),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,14,0,8)};var labelPanel=new StackPanel();labelPanel.Children.Add(label);AddIssueSubmitControls(labelPanel);AddRelatedControls(labelPanel);Grid.SetRow(labelPanel,2);form.Children.Add(labelPanel);Grid.SetRow(description,3);form.Children.Add(description);
+  var label=new TextBlock{Text=UiI18n.T("选择类别即可提交。补充说明可不填；其他问题请填写说明。","Select a category to submit. Extra notes are optional except for 'Other Issue'."),TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,14,0,8)};var labelPanel=new StackPanel();labelPanel.Children.Add(label);
+  // R236 (ticket e3a25e52): direct nearest-grace selector with automatic nearby-grace detection around player position
+  var graceOptions=FeedbackStore.DetectGraceOptions(draft.openedSnapshot,Path.GetDirectoryName(store.Root)??Hud.Root);
+  var autoGrace=graceOptions.FirstOrDefault(g=>g.autoDetected);
+  var pickerItems=new List<SuggestedGraceOption>{new("","","","")};pickerItems.AddRange(graceOptions);
+  nearestGracePicker.ItemsSource=pickerItems;
+  nearestGracePicker.SelectedIndex=autoGrace!=null?1:0;
+  nearestGracePicker.ToolTip=UiI18n.T("选择希望更换为的最近赐福；若角色正站在赐福附近会自动预选该赐福。","Choose the desired nearest Site of Grace; automatically pre-selected when standing near a grace.");
+  var graceRow=new WrapPanel{VerticalAlignment=VerticalAlignment.Center};
+  graceRow.Children.Add(new TextBlock{Text=UiI18n.T("更换为最近赐福：","Change Nearest Grace:"),VerticalAlignment=VerticalAlignment.Center});
+  graceRow.Children.Add(nearestGracePicker);
+  nearestGracePanel.Children.Add(graceRow);
+  nearestGraceHint.Text=autoGrace!=null
+   ?UiI18n.T($"已自动检测到角色身边赐福：{autoGrace.name}（flag={autoGrace.flag}，约 {autoGrace.meters:0.0} 米），也可从下拉框更换其他赐福。",$"Auto-detected nearby grace: {autoGrace.LocalizedName} (flag={autoGrace.flag}, ~{autoGrace.meters:0.0} m). You may also choose another grace from the list.")
+   :UiI18n.T("未在角色身边检测到赐福，可从下拉框手动选择希望更换的最近赐福。","No grace detected next to player; select the desired nearest grace from the list.");
+  nearestGracePanel.Children.Add(nearestGraceHint);
+  labelPanel.Children.Add(nearestGracePanel);
+  saveAcceptance.Content=UiI18n.T("同时保存本地验收存档（写入 F11 存档管理器；P1 默认勾选，P2/P3 可选）","Also save local F11 verification snapshot (default for P1; optional for P2/P3)");
+  saveAcceptance.ToolTip=UiI18n.T("勾选后会把此刻角色与攻略进度保存到本地 F11 存档管理器，方便修复后回档验收；脱敏反馈包（.wgfb.zip）本身绝不包含存档文件。","Saves a local character & guide snapshot in F11 Save Manager for re-testing after fixes. Exported .wgfb.zip packages never contain save files.");
+  saveAcceptance.IsChecked=FeedbackStore.DefaultSaveAcceptance(SelectedPriorityCode());
+  saveAcceptance.Click+=(_,_)=>{saveAcceptanceUserTouched=true;};
+  priority.SelectionChanged+=(_,_)=>{if(!saveAcceptanceUserTouched)saveAcceptance.IsChecked=FeedbackStore.DefaultSaveAcceptance(SelectedPriorityCode());};
+  labelPanel.Children.Add(saveAcceptance);
+  AddIssueSubmitControls(labelPanel);AddRelatedControls(labelPanel);Grid.SetRow(labelPanel,2);form.Children.Add(labelPanel);Grid.SetRow(description,3);form.Children.Add(description);
   var footer=new DockPanel{Margin=new Thickness(0,12,0,0)};DockPanel.SetDock(submit,Dock.Right);footer.Children.Add(submit);footer.Children.Add(new TextBlock{Text=UiI18n.T("附带当前角色存档、游戏截图、攻略截图及目标、位置、路线和日志。\n可在“截图预览”检查采集状态；反馈保存在项目本地。","Attaches character snapshot, game & HUD screenshots, active goal, coordinates, route, and logs.\nInspect captures in 'Screenshot Preview'; feedback is saved locally."),FontSize=12,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center});Grid.SetRow(footer,4);form.Children.Add(footer);Grid.SetRow(status,5);form.Children.Add(status);
   tabs.Items.Add(new TabItem{Header=UiI18n.T("提交反馈","Submit Feedback"),Content=form});
   var capturePanel=new StackPanel{Margin=new Thickness(18)};
@@ -433,20 +609,29 @@ sealed partial class FeedbackWindow:Window {
    var marked=FeedbackStore.IsUserMark(e.status)&&e.statusBeforeUserMark!=null?UiI18n.T($"（你标记的；标记前：{e.statusBeforeUserMark}）",$" (User mark; previously: {FeedbackStore.StatusLabel(e.statusBeforeUserMark)})"):"";
    var optional=FeedbackStore.CanAccept(e.status)?UiI18n.T("\n\n“实走通过”是可选的：自己走过、确认没问题可以点；不点也算处理完。","\n\n'Walked & Passed' is optional: click after verifying in-game, or leave as is."):"";
    var catDisplay=e.categoryLabel!=null?(UiI18n.IsEnglish?FeedbackCategories.EnglishLabel(e.categoryId,null,e.categoryLabel):e.categoryLabel):UiI18n.T("未分类","Uncategorized");
-   detail.Text=UiI18n.T($"反馈单号：{e.id}\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\n{e.kind} · {e.status}{marked}\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\n类别：{catDisplay}\n目标：{e.goal}\n\n{e.description}\n\n处理说明：{e.response??"尚未处理"}{optional}\n\n角色存档：{FeedbackCharacter.Text(e.folder)}\n\n附件位置：\n{e.folder}",$"Ticket ID: {e.id}\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\n{FeedbackStore.KindLabel(e.kind)} · {FeedbackStore.StatusLabel(e.status)}{marked}\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\nCategory: {catDisplay}\nGoal: {e.goal}\n\n{e.description}\n\nResponse: {e.response??"Pending"}{optional}\n\nCharacter Save: {FeedbackCharacter.Text(e.folder)}\n\nLocation:\n{e.folder}");load.IsEnabled=FeedbackCharacter.Loadable(e.folder);
+   var graceLine=e.suggestedNearestGrace is {flag.Length:>0} sg?UiI18n.T($"\n建议最近赐福：{sg.name}（flag={sg.flag}{(sg.meters is float sm?$"，约 {sm:0.0} 米":"")}）",$"\nSuggested Nearest Grace: {sg.LocalizedName} (flag={sg.flag}{(sg.meters is float sme?$", ~{sme:0.0} m":"")})"):"";
+   var saveAccLine=e.saveAcceptanceRequested is bool reqSave?UiI18n.T($"\n本地存档验收：{(reqSave?"已勾选（写入 F11 存档管理器）":"未勾选")}",$"\nLocal F11 Save Verification: {(reqSave?"Requested":"Not requested")}"):"";
+   detail.Text=UiI18n.T($"反馈单号：{e.id}\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\n{e.kind} · {e.status}{marked}\n优先级：{FeedbackStore.PriorityLabel(e.priority)}\n周目：{FeedbackStore.PlaythroughLabel(e.playthrough)}\n类别：{catDisplay}{graceLine}{saveAccLine}\n目标：{e.goal}\n\n{e.description}\n\n处理说明：{e.response??"尚未处理"}{optional}\n\n角色存档：{FeedbackCharacter.Text(e.folder)}\n\n附件位置：\n{e.folder}",$"Ticket ID: {e.id}\n{e.createdAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}\n{FeedbackStore.KindLabel(e.kind)} · {FeedbackStore.StatusLabel(e.status)}{marked}\nPriority: {FeedbackStore.PriorityLabel(e.priority)}\nCycle: {FeedbackStore.PlaythroughLabel(e.playthrough)}\nCategory: {catDisplay}{graceLine}{saveAccLine}\nGoal: {e.goal}\n\n{e.description}\n\nResponse: {e.response??"Pending"}{optional}\n\nCharacter Save: {FeedbackCharacter.Text(e.folder)}\n\nLocation:\n{e.folder}");load.IsEnabled=FeedbackCharacter.Loadable(e.folder);
    withdraw.Content=e.status==FeedbackStore.Withdrawn?UiI18n.T("取消撤回","Undo Withdraw"):UiI18n.T("撤回","Withdraw");withdraw.IsEnabled=e.status==FeedbackStore.Withdrawn||FeedbackStore.CanWithdraw(e.status);
    accept.Content=e.status==FeedbackStore.Accepted?UiI18n.T("取消实走通过","Undo Walked & Passed"):UiI18n.T("实走通过","Walked & Passed");accept.IsEnabled=e.status==FeedbackStore.Accepted||FeedbackStore.CanAccept(e.status);
   }else{load.IsEnabled=false;withdraw.IsEnabled=false;accept.IsEnabled=false;}};
-  void UpdateSubmit(){category.IsEnabled=!IsRetestSubmission&&!submitting&&!submitted;submit.IsEnabled=!submitting&&!submitted&&(IsRetestSubmission?!string.IsNullOrWhiteSpace(description.Text):catalog.CanSubmit(description.Text,category.SelectedValue as string));}
-  description.TextChanged+=(_,_)=>UpdateSubmit();category.SelectionChanged+=(_,_)=>UpdateSubmit();submit.IsEnabled=false;submit.Click+=async(_,_)=>await Submit();PreviewKeyDown+=async(_,e)=>{if(e.Key==System.Windows.Input.Key.Enter&&System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control)){e.Handled=true;await Submit();}};
+  void UpdateSubmit(){
+   var isNearestGrace=string.Equals(category.SelectedValue as string,"nearest_grace",StringComparison.Ordinal);
+   nearestGracePanel.Visibility=isNearestGrace&&!IsRetestSubmission?Visibility.Visible:Visibility.Collapsed;
+   nearestGracePicker.IsEnabled=!IsRetestSubmission&&!submitting&&!submitted;
+   saveAcceptance.IsEnabled=!IsRetestSubmission&&!submitting&&!submitted;
+   category.IsEnabled=!IsRetestSubmission&&!submitting&&!submitted;
+   submit.IsEnabled=!submitting&&!submitted&&(IsRetestSubmission?!string.IsNullOrWhiteSpace(description.Text):catalog.CanSubmit(description.Text,category.SelectedValue as string)||SelectedNearestGrace()!=null);
+  }
+  description.TextChanged+=(_,_)=>UpdateSubmit();category.SelectionChanged+=(_,_)=>UpdateSubmit();nearestGracePicker.SelectionChanged+=(_,_)=>UpdateSubmit();submit.IsEnabled=false;submit.Click+=async(_,_)=>await Submit();PreviewKeyDown+=async(_,e)=>{if(e.Key==System.Windows.Input.Key.Enter&&System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control)){e.Handled=true;await Submit();}};
   Loaded+=(_,_)=>{Refresh();description.Focus();};Closing+=(_,e)=>{if(submitting){e.Cancel=true;status.Text=UiI18n.T("正在保存反馈，请稍等。","Saving feedback, please wait.");}};
  }
  async Task Submit(){
   if(IsRetestSubmission){await SubmitRetest();return;}
   if(submitting||submitted||!catalog.CanSubmit(description.Text,category.SelectedValue as string))return;category.IsEnabled=false;submitting=true;submit.IsEnabled=false;description.IsReadOnly=true;status.Text=UiI18n.T("正在保存诊断信息…","Saving diagnostics…");
-  try{var current=snapshot();var prioCode=priority.SelectedIndex>=0&&priority.SelectedIndex<FeedbackStore.PriorityOptions.Length?FeedbackStore.PriorityOptions[priority.SelectedIndex].code:FeedbackStore.PriorityNormal;var entry=await store.Save(SelectedKind(),description.Text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),Hud.Root,category.SelectedValue as string,prioCode);
-   var characterNote=UiI18n.T("角色存档：已请求保存（几秒后在“历史记录”可见）","Character save: requested (visible in History shortly)");try{FeedbackCharacter.MarkRequested(entry.folder);FeedbackCharacter.Request("--feedback-save",entry.id);}catch(Exception ex){characterNote=UiI18n.T("角色存档：未能请求存档工具（","Character save: failed to contact save tool (")+ex.Message+UiI18n.T("）",")");try{File.WriteAllText(Path.Combine(entry.folder,"character-save.json"),JsonSerializer.Serialize(new{state="failed",at=DateTimeOffset.Now,error=ex.Message}),new UTF8Encoding(false));}catch{}}status.Text=UiI18n.T("已提交到本地，编号 "+entry.id+"。\n游戏截图："+(File.Exists(Path.Combine(entry.folder,"game.png"))?"已附带":"未取得，已保留原因")+"；攻略截图："+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"已附带":"未取得")+"。\n"+characterNote+"。可以关闭页面继续游戏。","Saved locally as "+entry.id+".\nGame screenshot: "+(File.Exists(Path.Combine(entry.folder,"game.png"))?"Attached":"Unavailable (reason logged)")+"; HUD screenshot: "+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"Attached":"Unavailable")+".\n"+characterNote+". You may close this window and resume playing.");submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;category.IsEnabled=false;submit.Content=UiI18n.T("已提交","Submitted");Refresh();history.SelectedItem=store.List().FirstOrDefault(x=>x.id==entry.id);}
-  catch(Exception ex){status.Text=UiI18n.T("保存失败，描述仍保留：","Save failed (your text is preserved): ")+ex.Message;description.IsReadOnly=false;priority.IsEnabled=true;category.IsEnabled=true;submit.IsEnabled=true;}
+  try{var current=snapshot();var prioCode=SelectedPriorityCode();var wantSave=saveAcceptance.IsChecked==true;var entry=await store.Save(SelectedKind(),description.Text,draft,current.ValueKind==JsonValueKind.Undefined?default:current.Clone(),goal(),Hud.Root,category.SelectedValue as string,prioCode,SelectedNearestGrace(),wantSave);
+   var characterNote=wantSave?UiI18n.T("角色存档：已请求保存（几秒后在“历史记录”可见）","Character save: requested (visible in History shortly)"):UiI18n.T("角色存档：未勾选附带验收存档","Character save: not requested");if(wantSave){try{FeedbackCharacter.MarkRequested(entry.folder);FeedbackCharacter.Request("--feedback-save",entry.id);}catch(Exception ex){characterNote=UiI18n.T("角色存档：未能请求存档工具（","Character save: failed to contact save tool (")+ex.Message+UiI18n.T("）",")");try{File.WriteAllText(Path.Combine(entry.folder,"character-save.json"),JsonSerializer.Serialize(new{state="failed",at=DateTimeOffset.Now,error=ex.Message}),new UTF8Encoding(false));}catch{}}}status.Text=UiI18n.T("已提交到本地，编号 "+entry.id+"。\n游戏截图："+(File.Exists(Path.Combine(entry.folder,"game.png"))?"已附带":"未取得，已保留原因")+"；攻略截图："+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"已附带":"未取得")+"。\n"+characterNote+"。可以关闭页面继续游戏。","Saved locally as "+entry.id+".\nGame screenshot: "+(File.Exists(Path.Combine(entry.folder,"game.png"))?"Attached":"Unavailable (reason logged)")+"; HUD screenshot: "+(File.Exists(Path.Combine(entry.folder,"guide.png"))?"Attached":"Unavailable")+".\n"+characterNote+". You may close this window and resume playing.");submitted=true;kind.IsEnabled=false;priority.IsEnabled=false;saveAcceptance.IsEnabled=false;category.IsEnabled=false;submit.Content=UiI18n.T("已提交","Submitted");Refresh();history.SelectedItem=store.List().FirstOrDefault(x=>x.id==entry.id);}
+  catch(Exception ex){status.Text=UiI18n.T("保存失败，描述仍保留：","Save failed (your text is preserved): ")+ex.Message;description.IsReadOnly=false;priority.IsEnabled=true;saveAcceptance.IsEnabled=true;category.IsEnabled=true;submit.IsEnabled=true;}
   finally{submitting=false;}
  }
  void Refresh(){var selected=(history.SelectedItem as FeedbackEntry)?.id;var q=historySearch.Text.Trim();history.ItemsSource=store.List().Where(e=>q.Length==0||$"{e.id} {e.description} {e.goal} {e.status} {FeedbackStore.StatusLabel(e.status)} {FeedbackStore.KindLabel(e.kind)} {e.categoryLabel} {FeedbackCategories.EnglishLabel(e.categoryId,null,e.categoryLabel??"")} {e.priority} {FeedbackStore.PriorityLabel(e.priority)} {FeedbackStore.PlaythroughLabel(e.playthrough)}".Contains(q,StringComparison.OrdinalIgnoreCase)).ToList();if(selected!=null)history.SelectedItem=(history.ItemsSource as IEnumerable<FeedbackEntry>)?.FirstOrDefault(e=>e.id==selected);}
@@ -517,6 +702,12 @@ sealed partial class FeedbackWindow:Window {
    var resolvedEn=cats.ResolveDraft("","collect_earlier");
    if(HasCjk(resolvedEn.text)||string.IsNullOrWhiteSpace(resolvedEn.text))throw new Exception("English category template leaked CJK: "+resolvedEn.text);
    if(win.submit.Content?.ToString()!="Submit"||win.withdraw.Content?.ToString()!="Withdraw"||win.accept.Content?.ToString()!="Walked & Passed")throw new Exception("English FeedbackWindow buttons wrong");
+   // Ticket 49af2fa5: verify save-acceptance checkbox defaults (P2 unchecked, P1 checked) and zero CJK
+   if(win.saveAcceptance.IsChecked!=false)throw new Exception("Default P2 saveAcceptance should start unchecked");
+   win.priority.SelectedIndex=0;if(win.saveAcceptance.IsChecked!=true)throw new Exception("Switching to P1 should auto-check saveAcceptance");
+   win.priority.SelectedIndex=1;if(win.saveAcceptance.IsChecked!=false)throw new Exception("Switching back to P2 should uncheck saveAcceptance");
+   win.saveAcceptance.IsChecked=true;win.saveAcceptanceUserTouched=true;win.priority.SelectedIndex=2;if(win.saveAcceptance.IsChecked!=true)throw new Exception("Explicit user toggle of saveAcceptance was overwritten");
+   win.priority.SelectedIndex=1;
    void CheckTree(DependencyObject d){
     if(d is TextBlock tb&&HasCjk(tb.Text))throw new Exception("English FeedbackWindow TextBlock leaked CJK: "+tb.Text);
     if(d is ContentControl cc&&cc.Content is string cs&&HasCjk(cs))throw new Exception("English FeedbackWindow ContentControl leaked CJK: "+cs);

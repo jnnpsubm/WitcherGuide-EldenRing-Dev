@@ -296,3 +296,67 @@ internal static class HudUiPerf {
   Console.WriteLine("15 HUD UI perf, coalescing, 16Hz throttle, nav-distance throttle, adaptive map overlay & status dedup checks passed");
  }
 }
+
+// Per-tick O(1) cache for System.Text.Json snapshot "flags" / "geometry" objects.
+// Eliminates O(N^2) linear UTF-8 scans over 3,494+ live flag keys during TickFixedGuide.
+internal static class SampleFlags {
+ internal sealed class Cache {
+  public readonly Dictionary<string,bool?> Flags=new(StringComparer.Ordinal);
+  public readonly Dictionary<string,bool?> Geometry=new(StringComparer.Ordinal);
+  public Cache(JsonElement sample){
+   if(sample.ValueKind!=JsonValueKind.Object)return;
+   if(sample.TryGetProperty("flags",out var fl)&&fl.ValueKind==JsonValueKind.Object){
+    foreach(var prop in fl.EnumerateObject()){
+     Flags[prop.Name]=prop.Value.ValueKind==JsonValueKind.True?true:prop.Value.ValueKind==JsonValueKind.False?false:null;
+    }
+   }
+   if(sample.TryGetProperty("geometry",out var geo)&&geo.ValueKind==JsonValueKind.Object){
+    foreach(var prop in geo.EnumerateObject()){
+     Geometry[prop.Name]=prop.Value.ValueKind==JsonValueKind.True?true:prop.Value.ValueKind==JsonValueKind.False?false:null;
+    }
+   }
+  }
+ }
+ [ThreadStatic] static Cache? current;
+ public readonly struct Scope:IDisposable {
+  readonly Cache? prev;
+  internal Scope(Cache next){prev=current;current=next;}
+  public void Dispose(){current=prev;}
+ }
+ public static Scope BeginScope(JsonElement sample)=>new(new Cache(sample));
+ public static Dictionary<string,bool?>? CurrentFlags=>current?.Flags;
+ public static bool TryGetFlagBool(JsonElement sample,string id,out bool value){
+  if(current!=null){
+   if(current.Flags.TryGetValue(id,out var cv)&&cv.HasValue){value=cv.Value;return true;}
+   value=false;return false;
+  }
+  if(sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("flags",out var f)&&f.ValueKind==JsonValueKind.Object&&f.TryGetProperty(id,out var v)&&v.ValueKind is JsonValueKind.True or JsonValueKind.False){
+   value=v.GetBoolean();return true;
+  }
+  value=false;return false;
+ }
+ public static bool? GetFlag(JsonElement sample,string id){
+  if(current!=null)return current.Flags.TryGetValue(id,out var cv)?cv:null;
+  if(sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("flags",out var f)&&f.ValueKind==JsonValueKind.Object&&f.TryGetProperty(id,out var v))
+   return v.ValueKind==JsonValueKind.True?true:v.ValueKind==JsonValueKind.False?false:null;
+  return null;
+ }
+ public static bool TryGetGeometryBool(JsonElement sample,string id,out bool value){
+  if(current!=null){
+   if(current.Geometry.TryGetValue(id,out var cv)&&cv.HasValue){value=cv.Value;return true;}
+   value=false;return false;
+  }
+  if(sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("geometry",out var g)&&g.ValueKind==JsonValueKind.Object&&g.TryGetProperty(id,out var v)&&v.ValueKind is JsonValueKind.True or JsonValueKind.False){
+   value=v.GetBoolean();return true;
+  }
+  value=false;return false;
+ }
+ public static bool? GetGeometry(JsonElement sample,string id){
+  if(current!=null)return current.Geometry.TryGetValue(id,out var cv)?cv:null;
+  if(sample.ValueKind==JsonValueKind.Object&&sample.TryGetProperty("geometry",out var g)&&g.ValueKind==JsonValueKind.Object&&g.TryGetProperty(id,out var v))
+   return v.ValueKind==JsonValueKind.True?true:v.ValueKind==JsonValueKind.False?false:null;
+  return null;
+ }
+ public static bool? GetFlagOrGeometry(JsonElement sample,string id)=>
+  id.StartsWith("geo|",StringComparison.Ordinal)?GetGeometry(sample,id[4..]):GetFlag(sample,id);
+}

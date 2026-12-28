@@ -27,11 +27,37 @@ internal static class PortableHudPosition
 
     internal readonly record struct MonitorEntry(IntPtr Handle, ScreenBox Work, ScreenBox Full, bool IsPrimary, double ScaleX, double ScaleY);
 
-    internal sealed record DisplayPreference(string mode, int secondaryIndex = 0);
+    internal sealed record DisplayPreference(string mode, int secondaryIndex = 0, string secondaryAnchor = "top_right");
+
+    internal static readonly string[] ValidSecondaryAnchors = { "top_right", "top_left", "bottom_right", "bottom_left" };
+
+    internal static string NormalizeAnchor(string? anchor) => anchor switch
+    {
+        "top_left" => "top_left",
+        "bottom_right" => "bottom_right",
+        "bottom_left" => "bottom_left",
+        _ => "top_right",
+    };
+
+    internal static string NextAnchor(string? current)
+    {
+        var norm = NormalizeAnchor(current);
+        var idx = Array.IndexOf(ValidSecondaryAnchors, norm);
+        return ValidSecondaryAnchors[(idx + 1) % ValidSecondaryAnchors.Length];
+    }
+
+    internal static string AnchorLabel(string? anchor, bool en) => NormalizeAnchor(anchor) switch
+    {
+        "top_left" => en ? "Top-Left" : "左上",
+        "bottom_right" => en ? "Bottom-Right" : "右下",
+        "bottom_left" => en ? "Bottom-Left" : "左下",
+        _ => en ? "Top-Right" : "右上",
+    };
 
     private static readonly object PrefLock = new();
     private static DisplayPreference? cachedPref;
     private static volatile bool dockedOnSecondary;
+    private static IntPtr lastGameMonitorHandle;
 
     /// <summary>True when the HUD is currently snapped to a secondary (non-game) monitor.</summary>
     internal static bool IsDockedOnSecondary => dockedOnSecondary;
@@ -49,20 +75,20 @@ internal static class PortableHudPosition
                     var parsed = JsonSerializer.Deserialize<DisplayPreference>(File.ReadAllText(p));
                     if (parsed != null && (parsed.mode == "secondary" || parsed.mode == "game"))
                     {
-                        cachedPref = new DisplayPreference(parsed.mode, Math.Max(0, parsed.secondaryIndex));
+                        cachedPref = new DisplayPreference(parsed.mode, Math.Max(0, parsed.secondaryIndex), NormalizeAnchor(parsed.secondaryAnchor));
                         return cachedPref;
                     }
                 }
             }
             catch { }
-            cachedPref = new DisplayPreference("game", 0);
+            cachedPref = new DisplayPreference("game", 0, "top_right");
             return cachedPref;
         }
     }
 
     internal static void SavePreference(string root, DisplayPreference pref)
     {
-        var clean = new DisplayPreference(pref.mode == "secondary" ? "secondary" : "game", Math.Max(0, pref.secondaryIndex));
+        var clean = new DisplayPreference(pref.mode == "secondary" ? "secondary" : "game", Math.Max(0, pref.secondaryIndex), NormalizeAnchor(pref.secondaryAnchor));
         lock (PrefLock) cachedPref = clean;
         try
         {
@@ -86,7 +112,8 @@ internal static class PortableHudPosition
         int windowHeightPx,
         double dpiScaleX,
         double dpiScaleY,
-        bool magneticSecondaryTopRight = false)
+        bool magneticSecondaryTopRight = false,
+        string secondaryAnchor = "top_right")
     {
         var sx = dpiScaleX > 0.25 && double.IsFinite(dpiScaleX) ? dpiScaleX : 1.0;
         var sy = dpiScaleY > 0.25 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
@@ -95,16 +122,19 @@ internal static class PortableHudPosition
 
         if (magneticSecondaryTopRight)
         {
-            // Magnetic top-right snap inside the secondary monitor's work area (clears taskbar, hugs top-right corner tightly).
+            // Magnetic corner snap inside the secondary monitor's work area (clears taskbar; supports all 4 corners).
+            var anchorNorm = NormalizeAnchor(secondaryAnchor);
+            var isLeft = anchorNorm is "top_left" or "bottom_left";
+            var isBottom = anchorNorm is "bottom_left" or "bottom_right";
             var snapEdgeX = Math.Max(4, (int)Math.Round(6 * sx));
             var snapEdgeY = Math.Max(4, (int)Math.Round(6 * sy));
             var sMinX = monitorWork.Left + snapEdgeX;
             var sMaxX = Math.Max(sMinX, monitorWork.Right - w - snapEdgeX);
-            var sX = Math.Clamp(monitorWork.Right - w - snapEdgeX, sMinX, sMaxX);
+            var sX = Math.Clamp(isLeft ? monitorWork.Left + snapEdgeX : monitorWork.Right - w - snapEdgeX, sMinX, sMaxX);
 
             var sMinY = monitorWork.Top + snapEdgeY;
             var sMaxY = Math.Max(sMinY, monitorWork.Bottom - h - snapEdgeY);
-            var sY = Math.Clamp(monitorWork.Top + snapEdgeY, sMinY, sMaxY);
+            var sY = Math.Clamp(isBottom ? monitorWork.Bottom - h - snapEdgeY : monitorWork.Top + snapEdgeY, sMinY, sMaxY);
             return (sX, sY);
         }
 
@@ -171,14 +201,15 @@ internal static class PortableHudPosition
 
     internal static DisplayPreference NextPreference(DisplayPreference current, int secondaryCount)
     {
+        var anchor = NormalizeAnchor(current.secondaryAnchor);
         if (secondaryCount <= 0)
-            return new DisplayPreference("game", 0);
+            return new DisplayPreference("game", 0, anchor);
         if (current.mode != "secondary")
-            return new DisplayPreference("secondary", 0);
+            return new DisplayPreference("secondary", 0, anchor);
         var nextIdx = current.secondaryIndex + 1;
         if (nextIdx < secondaryCount)
-            return new DisplayPreference("secondary", nextIdx);
-        return new DisplayPreference("game", 0);
+            return new DisplayPreference("secondary", nextIdx, anchor);
+        return new DisplayPreference("game", 0, anchor);
     }
 
     internal static int SecondaryMonitorCount(IntPtr selfHwnd)
@@ -190,8 +221,9 @@ internal static class PortableHudPosition
             IntPtr gameHwnd = IntPtr.Zero;
             using (var game = KnownBuilds.FirstLiveGame())
                 gameHwnd = game?.MainWindowHandle ?? IntPtr.Zero;
-            var baseHwnd = gameHwnd != IntPtr.Zero ? gameHwnd : selfHwnd;
-            var hGameMon = baseHwnd != IntPtr.Zero ? MonitorFromWindow(baseHwnd, MONITOR_DEFAULTTONEAREST) : IntPtr.Zero;
+            var hGameMon = gameHwnd != IntPtr.Zero
+                ? MonitorFromWindow(gameHwnd, MONITOR_DEFAULTTONEAREST)
+                : lastGameMonitorHandle;
             var (_, _, secCount, _) = SelectTargetMonitor(mons, hGameMon, new DisplayPreference("game", 0));
             return secCount;
         }
@@ -208,7 +240,8 @@ internal static class PortableHudPosition
         var secCount = SecondaryMonitorCount(selfHwnd);
         if (secCount <= 0)
         {
-            SavePreference(root, new DisplayPreference("game", 0));
+            var curSingle = LoadPreference(root);
+            SavePreference(root, new DisplayPreference("game", 0, curSingle.secondaryAnchor));
             lastSignature = "";
             ClampWindow(win, ref lastSignature, root);
             return false;
@@ -219,6 +252,20 @@ internal static class PortableHudPosition
         lastSignature = "";
         ClampWindow(win, ref lastSignature, root);
         return true;
+    }
+
+    /// <summary>
+    /// Cycles the magnetic snap corner on secondary monitors (Top-Right -&gt; Top-Left -&gt; Bottom-Right -&gt; Bottom-Left)
+    /// and immediately repositions the HUD if docked on a secondary monitor.
+    /// </summary>
+    internal static string CycleSecondaryAnchor(Window win, string root, ref string lastSignature)
+    {
+        var cur = LoadPreference(root);
+        var nextAnchor = NextAnchor(cur.secondaryAnchor);
+        SavePreference(root, cur with { secondaryAnchor = nextAnchor });
+        lastSignature = "";
+        ClampWindow(win, ref lastSignature, root);
+        return nextAnchor;
     }
 
     private static List<MonitorEntry> EnumerateMonitors()
@@ -282,7 +329,20 @@ internal static class PortableHudPosition
             }
 
             var pref = LoadPreference(root ?? Hud.Root);
-            var hBaseMon = MonitorFromWindow(gameHwnd != IntPtr.Zero ? gameHwnd : selfHwnd, MONITOR_DEFAULTTONEAREST);
+            // Never fall back to selfHwnd when the game exits: if HUD sits on the secondary monitor,
+            // treating selfHwnd's monitor as the "game monitor" makes secondary selection flip back and
+            // forth between primary and secondary every resize/DPI tick. Reuse the last live game monitor
+            // handle (or IntPtr.Zero -> primary monitor) instead.
+            IntPtr hBaseMon;
+            if (gameHwnd != IntPtr.Zero)
+            {
+                hBaseMon = MonitorFromWindow(gameHwnd, MONITOR_DEFAULTTONEAREST);
+                if (hBaseMon != IntPtr.Zero) lastGameMonitorHandle = hBaseMon;
+            }
+            else
+            {
+                hBaseMon = lastGameMonitorHandle;
+            }
 
             ScreenBox work, full;
             bool useSecondary = false;
@@ -326,6 +386,7 @@ internal static class PortableHudPosition
             var winW = !crossDpiMove && rawW >= 100 ? rawW : (int)Math.Ceiling(dipW * targetSx);
             var winH = !crossDpiMove && rawH >= 100 ? rawH : (int)Math.Ceiling(dipH * targetSy);
 
+            var secAnchor = NormalizeAnchor(pref.secondaryAnchor);
             var (x, y) = ComputeClampedOrigin(
                 work,
                 full,
@@ -334,8 +395,9 @@ internal static class PortableHudPosition
                 winH,
                 targetSx,
                 targetSy,
-                magneticSecondaryTopRight: useSecondary);
-            var sig = $"{(useSecondary ? "sec:" + activeSecIdx : "game:" + gameHwnd)}|{targetMonHandle}|{work}|{(useSecondary ? "none" : gameClient?.ToString())}|{winW}x{winH}|{x},{y}";
+                magneticSecondaryTopRight: useSecondary,
+                secondaryAnchor: secAnchor);
+            var sig = $"{(useSecondary ? "sec:" + activeSecIdx + ":" + secAnchor : "game:" + gameHwnd)}|{targetMonHandle}|{work}|{(useSecondary ? "none" : gameClient?.ToString())}|{winW}x{winH}|{x},{y}";
             if (sig == lastSignature && selfRect.Left == x && selfRect.Top == y)
                 return;
 
@@ -399,19 +461,38 @@ internal static class PortableHudPosition
                 throw new Exception($"Windowed game clamp failed: x={x}, y={y}");
         }
 
-        // 5. Secondary monitor magnetic top-right snap (right monitor, negative-X left monitor, top-taskbar work area)
+        // 5. Secondary monitor magnetic 4-corner snap (right monitor, negative-X left monitor, top-taskbar work area)
         {
             var rightWork = new ScreenBox(3840, 0, 5760, 1040);
             var rightFull = new ScreenBox(3840, 0, 5760, 1080);
-            var (rx, ry) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true);
+            var (rx, ry) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "top_right");
             if (rx != 5760 - 404 - 6 || ry != 6)
-                throw new Exception($"Right secondary magnetic snap mismatch: ({rx},{ry})");
+                throw new Exception($"Right secondary top_right snap mismatch: ({rx},{ry})");
+
+            var (rtlX, rtlY) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "top_left");
+            if (rtlX != 3840 + 6 || rtlY != 6)
+                throw new Exception($"Right secondary top_left snap mismatch: ({rtlX},{rtlY})");
+
+            var (rblX, rblY) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "bottom_left");
+            if (rblX != 3840 + 6 || rblY != 1040 - 520 - 6)
+                throw new Exception($"Right secondary bottom_left snap mismatch: ({rblX},{rblY})");
+
+            var (rbrX, rbrY) = ComputeClampedOrigin(rightWork, rightFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "bottom_right");
+            if (rbrX != 5760 - 404 - 6 || rbrY != 1040 - 520 - 6)
+                throw new Exception($"Right secondary bottom_right snap mismatch: ({rbrX},{rbrY})");
 
             var leftWorkTopTaskbar = new ScreenBox(-1920, 40, 0, 1080);
             var leftFull = new ScreenBox(-1920, 0, 0, 1080);
-            var (lx, ly) = ComputeClampedOrigin(leftWorkTopTaskbar, leftFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true);
+            var (lx, ly) = ComputeClampedOrigin(leftWorkTopTaskbar, leftFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "top_right");
             if (lx != -404 - 6 || ly != 46)
                 throw new Exception($"Left secondary magnetic snap mismatch: ({lx},{ly})");
+
+            var (ltlX, ltlY) = ComputeClampedOrigin(leftWorkTopTaskbar, leftFull, null, 404, 520, 1.0, 1.0, magneticSecondaryTopRight: true, secondaryAnchor: "top_left");
+            if (ltlX != -1920 + 6 || ltlY != 46)
+                throw new Exception($"Left secondary top_left snap mismatch: ({ltlX},{ltlY})");
+
+            if (NextAnchor("top_right") != "top_left" || NextAnchor("top_left") != "bottom_right" || NextAnchor("bottom_right") != "bottom_left" || NextAnchor("bottom_left") != "top_right")
+                throw new Exception("Secondary anchor cycle order mismatch");
         }
 
         // 6. Monitor selection & cycling across 1, 2, and 3 monitors
@@ -444,6 +525,13 @@ internal static class PortableHudPosition
             var c2 = NextPreference(c1, 2);
             if (c1.mode != "secondary" || c1.secondaryIndex != 1 || c2.mode != "game")
                 throw new Exception($"3-monitor cycle failed: {c1} -> {c2}");
+
+            // Game-exited stability: passing IntPtr.Zero (never selfHwnd) always anchors on primary,
+            // so secondary stays pinned on mSecA instead of ping-ponging between mGame and mSecA.
+            var (exited1, exitedSec1, _, _) = SelectTargetMonitor(new[] { mGame, mSecA }, IntPtr.Zero, new DisplayPreference("secondary", 0));
+            var (exited2, exitedSec2, _, _) = SelectTargetMonitor(new[] { mGame, mSecA }, IntPtr.Zero, new DisplayPreference("secondary", 0));
+            if (exited1.Handle != (IntPtr)2 || !exitedSec1 || exited2.Handle != (IntPtr)2 || !exitedSec2)
+                throw new Exception($"Game-exit secondary selection unstable: {exited1.Handle}/{exited2.Handle}");
         }
 
         // 7. Display preference persistence round-trip
@@ -455,11 +543,21 @@ internal static class PortableHudPosition
                 ResetPreferenceCacheForTests();
                 if (LoadPreference(tmpDir).mode != "game") throw new Exception("Default display preference must be game");
                 var prefPath = Path.Combine(tmpDir, "hud-display-settings.json");
-                File.WriteAllText(prefPath, JsonSerializer.Serialize(new DisplayPreference("secondary", 1)));
+                // Legacy preference without secondaryAnchor defaults cleanly to top_right
+                File.WriteAllText(prefPath, "{\"mode\":\"secondary\",\"secondaryIndex\":1}");
+                ResetPreferenceCacheForTests();
+                var loadedLegacy = LoadPreference(tmpDir);
+                if (loadedLegacy.mode != "secondary" || loadedLegacy.secondaryIndex != 1 || loadedLegacy.secondaryAnchor != "top_right")
+                    throw new Exception($"Legacy display preference reload mismatch: {loadedLegacy}");
+
+                // Custom secondaryAnchor persists across reloads and monitor toggles
+                File.WriteAllText(prefPath, JsonSerializer.Serialize(new DisplayPreference("secondary", 0, "top_left")));
                 ResetPreferenceCacheForTests();
                 var loaded = LoadPreference(tmpDir);
-                if (loaded.mode != "secondary" || loaded.secondaryIndex != 1)
+                if (loaded.mode != "secondary" || loaded.secondaryIndex != 0 || loaded.secondaryAnchor != "top_left")
                     throw new Exception($"Display preference reload mismatch: {loaded}");
+                if (NextPreference(loaded, 1).secondaryAnchor != "top_left")
+                    throw new Exception("NextPreference lost secondaryAnchor");
             }
             finally
             {

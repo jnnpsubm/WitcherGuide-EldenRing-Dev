@@ -17,6 +17,7 @@ import sys
 import zipfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
+import route_receipt
 
 TOOLS_DIR = Path(__file__).resolve().parent
 RELEASE_ROOT = TOOLS_DIR.parents[0]
@@ -106,6 +107,7 @@ def check_dist(dist_dir: Path):
             or proof.get("inventorySha256")!=hashlib.sha256(inventory).hexdigest()
             or proof.get("checkerSha256")!=sha256_file(TOOLS_DIR/"portable_payload.py")):
         raise ValueError("Refresh dist: privacy evidence does not cover this payload")
+    route_receipt.verify_dist(RELEASE_ROOT, dist_dir, meta, json.loads(upstream.read_bytes()))
     verify_installer_build()
     return meta,manifest
 
@@ -178,7 +180,7 @@ def stage_github_repo(repo_dir: Path):
     from installer.build_installer import source_hashes
     # The source staging tree contains only project-maintained scripts and installer sources.
     recipes = ("build_en_i18n.py", "extract_release.py", "launch_detached_hud.py", "local_nav_builder.py", "package_for_publish.py",
-               "portable_hud.py", "portable_payload.py", "PortableFeatures.cs", "PortableFeedback.cs", "PortableHudPosition.cs", "PortableI18n.cs", "PortableSaveSelection.cs")
+               "portable_hud.py", "portable_payload.py", "route_receipt.py", "PortableFeatures.cs", "PortableFeedback.cs", "PortableHudPosition.cs", "PortableI18n.cs", "PortableSaveSelection.cs")
     for rel in sorted({*source_hashes(), *("tools/"+name for name in recipes)}):
         src=RELEASE_ROOT/rel
         dst=repo_dir/rel
@@ -403,11 +405,13 @@ def _find_7z_exe() -> str:
     for cand in (
         os.environ.get("SEVENZIP_EXE"),
         shutil.which("7z"),
+        r"D:\WorkerHub\tools\7zip\7z.exe",
         r"C:\Program Files\7-Zip\7z.exe",
         r"C:\Program Files (x86)\7-Zip\7z.exe",
     ):
         if cand and Path(cand).is_file():
             return str(cand)
+    raise FileNotFoundError("7z.exe not found; install 7-Zip or place 7z.exe + 7z.dll under D:\\WorkerHub\\tools\\7zip\\")
 
 
 def build_portable_7z(dist_dir: Path, out_7z: Path, *, level: int = 5, threads: int = 6) -> tuple[int, str]:
@@ -594,7 +598,7 @@ def _load_baseline_doc(spec: str | Path, publish_dir: Path) -> tuple[str, dict]:
             RELEASE_ROOT / "manifest" / "baselines" / f"{ver}-release-meta.json",
             publish_dir / f"WitcherGuide-EldenRing-PureGuide-{ver}.zip",
         ]
-        found = next((c for c in candidates if c.is_file()), None)
+        found = route_receipt.baseline(RELEASE_ROOT, ver) or next((c for c in candidates if c.is_file()), None)
         if found is None:
             raise FileNotFoundError(
                 f"Baseline {raw!r} not found as path or under {publish_dir} "
@@ -641,6 +645,10 @@ def _load_baseline_doc(spec: str | Path, publish_dir: Path) -> tuple[str, dict]:
     raw_sha = doc.get("sha256")
     if not isinstance(raw_sha, dict) or not raw_sha:
         raise ValueError(f"Baseline manifest missing non-empty sha256 map: {p}")
+    if not VERSION_RE.fullmatch(label):
+        ver_from_doc = str(doc.get("version") or "").strip()
+        if ver_from_doc and VERSION_RE.fullmatch(ver_from_doc):
+            label = ver_from_doc
     return label, doc
 
 
@@ -679,6 +687,38 @@ def compute_cumulative_update_diff(
             if rel not in cur_norm:
                 removed_set.add(rel)
     return changed_or_added, sorted(removed_set)
+
+
+def verify_update_overlay(path, meta, baselines):
+    """Reconstruct each post-update inventory from actual ZIP bytes, without running a user installer."""
+    def payload(index):
+        return {k: v for k, v in index.items() if not _is_update_excluded_rel(k)}
+
+    with zipfile.ZipFile(path) as archive:
+        manifest = json.loads(archive.read("update-manifest.json"))
+        raw = archive.read("release-meta.json")
+        if json.loads(raw) != meta or hashlib.sha256(raw).hexdigest() != manifest["releaseMetaSha256"]:
+            raise ValueError("Update contains a different release receipt")
+        changed, removed = manifest["files"], manifest["removedFiles"]
+        allowed = {"update-manifest.json", "release-meta.json", "Apply-Update.bat", "Apply-Update.ps1",
+                   "Apply-Update-Cleanup.ps1", "UPDATE-README.txt", *changed}
+        if len(archive.namelist()) != len(allowed) or set(archive.namelist()) != allowed:
+            raise ValueError("Unexpected or duplicate update members")
+        for rel in (*changed, *removed):
+            if _normalize_rel_path(rel) != rel or _is_update_excluded_rel(rel):
+                raise ValueError(f"Invalid managed update path: {rel}")
+        for rel, expected in changed.items():
+            with archive.open(rel) as member:
+                if hashlib.file_digest(member, "sha256").hexdigest() != expected:
+                    raise ValueError(f"Changed update member: {rel}")
+        target = payload(meta["sha256"])
+        for label, base in baselines:
+            final = payload(base)
+            final.update(changed)
+            for rel in removed:
+                final.pop(rel, None)
+            if final != target:
+                raise ValueError(f"Update overlay diverges from verified dist for baseline {label}")
 
 
 def render_update_cleanup_ps1(version: str, removed_files: list[str]) -> str:
@@ -1178,7 +1218,7 @@ def build_cumulative_update_zip(
             release_meta_path = dist_dir / "release-meta.json"
             release_meta_sha = sha256_file(release_meta_path)
             archive.write(release_meta_path, "release-meta.json", compress_type=zipfile.ZIP_DEFLATED)
-            compatible_labels = [label for label, _ in baselines]
+            compatible_labels = list(dict.fromkeys(label for label, _ in baselines))
             update_manifest = {
                 "schemaVersion": 2,
                 "minBaseVersion": compatible_labels[0],
@@ -1238,6 +1278,7 @@ def build_cumulative_update_zip(
                 "   然后双击目录内的 Apply-Update.bat 完成旧文件清理与 SHA-256 校验。\n"
             )
             archive.writestr("UPDATE-README.txt", readme_txt, compress_type=zipfile.ZIP_DEFLATED)
+        verify_update_overlay(tmp_zip, meta, baselines)
         os.replace(tmp_zip, out_zip)
     finally:
         tmp_zip.unlink(missing_ok=True)
@@ -1279,10 +1320,17 @@ def main():
     github_assets_dir = publish_dir / "github-assets"
     nexus_dir = publish_dir / "nexus"
 
+    if args.check_only:
+        check_dist(dist_dir)
+        print("PUBLISH_INPUTS_OK")
+        return
+    version = validate_release_version(args.version) if args.version is not None or args.package_7z or args.update_from else "v1.0.0"
+    route_receipt.check_version(dist_dir, version)
     if args.package_7z or args.update_from:
         if args.package_7z:
             out_7z = resolve_portable_7z_path(publish_dir, args.version, args.out_7z)
-            build_portable_7z(dist_dir, out_7z)
+            _, digest = build_portable_7z(dist_dir, out_7z)
+            route_receipt.archive(RELEASE_ROOT, dist_dir, version, out_7z, digest, kind="7z")
         if args.update_from:
             specs: list[str] = []
             for raw_item in args.update_from:
@@ -1294,14 +1342,12 @@ def main():
                 raise ValueError("--update-from requires at least one non-empty baseline version or manifest path")
             ver = validate_release_version(args.version)
             out_zip = resolve_update_zip_path(publish_dir, ver, args.out_update_zip)
-            build_cumulative_update_zip(dist_dir, out_zip, ver, specs, publish_dir)
+            _, _, digest = build_cumulative_update_zip(dist_dir, out_zip, ver, specs, publish_dir)
+            route_receipt.archive(RELEASE_ROOT, dist_dir, ver, out_zip, digest, kind="update")
+            print("UPGRADE_PROOF_PENDING verify_route_upgrade.py must verify each baseline before distribution",flush=True)
         return
-    version = validate_release_version(args.version) if args.version is not None else "v1.0.0"
     check_dist(dist_dir)
     ready=json.loads((dist_dir/"app/data/guides/content-release.json").read_bytes())["ready"]
-    if args.check_only:
-        print("PUBLISH_INPUTS_OK")
-        return
     publish_dir.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".distribution-",dir=publish_dir) as work:
         stage=Path(work)
@@ -1357,8 +1403,9 @@ def main():
                 (previous/name).replace(publish_dir/name)
             raise
         if not old:previous.rmdir()
-        print(f"PACKAGE_FOR_PUBLISH_OK root={publish_dir}",flush=True)
+    full_zip = publish_dir / "nexus" / pure_zip_name
+    route_receipt.archive(RELEASE_ROOT, dist_dir, version, full_zip, sha256_file(full_zip), kind="zip")
+    print(f"PACKAGE_FOR_PUBLISH_OK root={publish_dir}",flush=True)
 
 if __name__ == "__main__":
     main()
-

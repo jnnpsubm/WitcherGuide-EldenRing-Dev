@@ -19,10 +19,12 @@ sealed class FeedbackCategories {
  static readonly Dictionary<string,(string labelEn,string templateEn)> BuiltinEn=new(StringComparer.Ordinal){
   ["collect_earlier"]=("Collect Earlier / On the Way","The item shown in the screenshot should be collected earlier or along the way instead of backtracking."),
   ["grace_earlier"]=("Light Grace Earlier","The Site of Grace shown in the screenshot should be lit on the first pass."),
+  ["nearest_grace"]=("Change Nearest Grace","The nearest Site of Grace for the current goal should be updated to the nearby or selected Site of Grace."),
   ["area_order"]=("Area Order / Backtracking","The collection order or area grouping here causes unnecessary backtracking; please reorder using this snapshot."),
   ["collect_missing"]=("Missing Item / Objective","The item or objective shown in the screenshot appears to be missing from the guide; please verify."),
   ["nav_missing"]=("No Route / Disconnected Navigation","Navigation is missing or disconnected for the current target; please fix using this location and snapshot."),
   ["nav_wrong"]=("Wrong Route / Clipping / Blocked","The current route is inaccurate, clips through geometry, or cannot be traversed as drawn; please check the screenshot."),
+  ["route_simplify"]=("Simplify Route (Follow Field Trace)","The current route can be simplified or shortened; please refine using my field trace."),
   ["completion"]=("Completion / Detection Issue","Completion detection for the current goal is inaccurate; please check the live state and flag condition."),
   ["npc_quest"]=("NPC Dialogue / Quest Step","An NPC dialogue or quest step here needs to be added or adjusted for the current story phase."),
   ["boss_order"]=("Boss / Invasion Order","The boss or invasion encounter here should be added or reordered based on this snapshot."),

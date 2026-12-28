@@ -35,8 +35,8 @@ sealed class DoorGoalDispatch {
   if(GetStateRules().TryGetValue(decision.step.id,out var matchedRules)){
    for(var ri=0;ri<matchedRules.Count;ri++){
     var rule=matchedRules[ri];
-    if(!sample.TryGetProperty("flags",out var fs)||!fs.TryGetProperty(rule.flag,out var v)||v.ValueKind is not (JsonValueKind.True or JsonValueKind.False))return decision with{kind="waiting",step=null,message="正在读取门或机关实际状态，暂不指向未确认通路"};
-    if(v.GetBoolean()!=rule.expected){var stateAction=guide.StepsById[rule.operationStepId];if(stateAction.requires.Any(required=>!guide.Completed.Any(x=>x.id==required)))return decision with{kind="prerequisites_pending",step=null,message="此操作需要先完成："+guide.PrerequisiteNames(stateAction)};return decision with{step=stateAction,next=new(){decision.step},message="先完成门或机关操作，确认后继续："+decision.step.title};}
+    if(!sample.TryGetProperty("flags",out var fs)||!fs.TryGetProperty(rule.flag,out var v)||v.ValueKind is not (JsonValueKind.True or JsonValueKind.False))return decision with{kind="waiting",step=null,message=UiI18n.T("正在读取门或机关实际状态，暂不指向未确认通路","Reading live door/mechanism state; holding route until confirmed.")};
+    if(v.GetBoolean()!=rule.expected){var stateAction=guide.StepsById[rule.operationStepId];if(stateAction.requires.Any(required=>!guide.Completed.Any(x=>x.id==required)))return decision with{kind="prerequisites_pending",step=null,message=UiI18n.T("此操作需要先完成："+guide.PrerequisiteNames(stateAction),"Complete prerequisite first: "+guide.PrerequisiteNames(stateAction))};return decision with{step=stateAction,next=new(){decision.step},message=UiI18n.T("先完成门或机关操作，确认后继续："+decision.step.title,"Complete the door/mechanism action first, then continue to: "+UiI18n.StepTitle(decision.step))};}
    }
   }
   if(owner!=decision.step.id||slot!=guide.CurrentSlot){owner=decision.step.id;operation="";slot=guide.CurrentSlot;ignoreBefore=DateTimeOffset.UtcNow;lastStatusWriteUtc=DateTime.MinValue;lastStatusLength=-1;}
@@ -60,7 +60,7 @@ sealed class DoorGoalDispatch {
    if(dependency==null)break;
    action=guide.StepsById[dependency];
   }
-  return decision with{step=action,next=action.id==step.id?new(){decision.step}:new(){step,decision.step},message="先完成开门／机关目标，确认开启后自动返回："+decision.step.title};
+  return decision with{step=action,next=action.id==step.id?new(){decision.step}:new(){step,decision.step},message=UiI18n.T("先完成开门／机关目标，确认开启后自动返回："+decision.step.title,"Complete the door/mechanism objective first; returns automatically to: "+UiI18n.StepTitle(decision.step))};
  }
  public static void Tests(){
   StateTests();

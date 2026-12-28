@@ -11,7 +11,7 @@ def route(req,root,plan,normalize):
  world,mouth=normalize(entry['map'],entry['position']);_,outside=normalize(entry['map'],entry['exteriorExitPosition']);offset=mouth-normalize(entry['interiorMap'],entry['interiorPosition'])[1]
  head=plan(dict(req,_exitLeg=True,targetMap=entry['interiorMap'],target=entry['interiorPosition'],continuation=None))
  if head.get('state')!='ready' or any(head.get(k) for k in ('waitingForLift','gateOperation','waygate','indoorTransport')):return head
- tail=plan(dict(req,_exitLeg=True,map=world,start=mouth.tolist(),targetMap=world,target=outside.tolist(),continuation=None,bounds=None))
+ tail=plan(dict(req,_exitLeg=True,goalId='',map=world,start=mouth.tolist(),targetMap=world,target=outside.tolist(),continuation=None,bounds=None))
  if tail.get('state')!='ready':return dict(tail,state='exit_'+tail['state'],map=req['map'],points=[])
  def point(p):return [p[i]-float(offset[i]) for i in range(3)]
  points=head['points']+[point(p) for p in tail['points'][1:]];actions=list(head.get('actions',[]))

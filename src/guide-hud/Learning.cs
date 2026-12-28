@@ -50,7 +50,9 @@ sealed class Learning {
   }catch(Exception e){Status="完成样本未配对："+e.Message;return Status;}finally{gate.Release();}
  }
  static async Task<string> Capture(){
-  var psi=new ProcessStartInfo(Path.Combine(Hud.Root,"memory-bin/MemoryProbe.exe")){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};psi.ArgumentList.Add("--read-only");psi.ArgumentList.Add("--capture-flags");
+  var probePath=Path.Combine(Hud.Root,"memory-bin/MemoryProbe.exe");
+  if(!File.Exists(probePath))throw new Exception("离线全量旗标采集工具未安装（精简包不含 MemoryProbe.exe）");
+  var psi=new ProcessStartInfo(probePath){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};psi.ArgumentList.Add("--read-only");psi.ArgumentList.Add("--capture-flags");
   using var p=Process.Start(psi)??throw new Exception("无法启动只读采样");var output=p.StandardOutput.ReadToEndAsync();var error=p.StandardError.ReadToEndAsync();
   try{await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));}catch{try{p.Kill();}catch{}throw;}
   if(p.ExitCode!=0)throw new Exception(await error);return await output;

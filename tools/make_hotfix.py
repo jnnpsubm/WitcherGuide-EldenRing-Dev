@@ -28,6 +28,8 @@ sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from portable_payload import check_name, check_stream, raw_game_asset
+import package_for_publish as package
+import route_receipt
 
 RELEASE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_DIST = RELEASE_ROOT / "dist"
@@ -67,8 +69,13 @@ def build_hotfix_zip(
 ) -> dict:
     base_meta = load_meta(baseline_path)
     cur_meta_path = dist_dir / "release-meta.json"
-    cur_meta = load_meta(cur_meta_path)
+    route_receipt.check_label(hotfix_id)
+    cur_meta, _ = package.check_dist(dist_dir)
     added, changed, removed = compute_delta(base_meta, cur_meta)
+    obsolete = [rel for rel in removed if rel.replace("\\", "/").casefold().startswith(
+        ("app/navigation/", "app/ernav/", "app/data/", "app/python313/"))]
+    if obsolete:
+        raise ValueError(f"Overlay hotfix would leave obsolete route files. Use --update-from: {obsolete[:3]}")
     forced = sorted({p.replace("\\", "/").lstrip("/") for p in (force_include or []) if p.strip()})
     include_rels = sorted(set(added + changed + forced))
     if "release-meta.json" not in include_rels:
@@ -82,7 +89,9 @@ def build_hotfix_zip(
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for rel in include_rels:
-                rel_posix = rel.replace("\\", "/")
+                rel_posix = package._normalize_rel_path(rel)
+                if rel_posix != "release-meta.json" and rel_posix not in cur_meta["sha256"]:
+                    raise ValueError(f"Hotfix file not tracked in release-meta.json: {rel_posix}")
                 if raw_game_asset(rel_posix) or "/__pycache__/" in f"/{rel_posix}" or rel_posix.lower().endswith((".pyc", ".pyo")):
                     raise ValueError(f"Forbidden file in hotfix: {rel_posix}")
                 check_name(rel_posix)
@@ -93,11 +102,11 @@ def build_hotfix_zip(
                     check_stream(fh)
                 digest = sha256_file(src)
                 expected = cur_meta["sha256"].get(rel_posix)
-                if rel_posix != "release-meta.json":
-                    if not expected:
-                        raise ValueError(f"Hotfix file not tracked in release-meta.json: {rel_posix}")
-                    if digest.lower() != expected.lower():
-                        raise ValueError(f"SHA256 mismatch vs release-meta.json for {rel_posix}")
+                if rel_posix == "release-meta.json":
+                    if load_meta(src) != cur_meta:
+                        raise ValueError("Portable metadata changed during hotfix packaging")
+                elif digest.lower() != expected.lower():
+                    raise ValueError(f"SHA256 mismatch vs release-meta.json for {rel_posix}")
                 sz = src.stat().st_size
                 total_raw_bytes += sz
                 file_records[rel_posix] = {"sha256": digest, "bytes": sz}
@@ -145,19 +154,14 @@ def build_hotfix_zip(
                 readme += "\nRemoved files (optional cleanup / 已移除文件):\n" + "".join(f"  - {r}\n" for r in removed)
             zf.writestr("WitcherGuide/APPLY-HOTFIX.txt", readme)
 
+        with zipfile.ZipFile(tmp_zip) as verify:
+            for rel, info in file_records.items():
+                with verify.open(f"WitcherGuide/{rel}") as payload:
+                    if hashlib.file_digest(payload, "sha256").hexdigest() != info["sha256"]:
+                        raise ValueError(f"Hotfix payload changed during packaging: {rel}")
         tmp_zip.replace(out_zip)
     finally:
         tmp_zip.unlink(missing_ok=True)
-
-    # Readback integrity check
-    with zipfile.ZipFile(out_zip, "r") as zf:
-        bad = zf.testzip()
-        if bad is not None:
-            raise ValueError(f"Corrupt ZIP member on readback: {bad}")
-        names = set(zf.namelist())
-        for rel in file_records:
-            if f"WitcherGuide/{rel}" not in names:
-                raise ValueError(f"Missing packaged member on readback: {rel}")
 
     zip_sha = sha256_file(out_zip)
     zip_bytes = out_zip.stat().st_size
@@ -168,6 +172,7 @@ def build_hotfix_zip(
         tmp_sha.replace(sha_path)
     finally:
         tmp_sha.unlink(missing_ok=True)
+    route_receipt.archive(RELEASE_ROOT, dist_dir, hotfix_id, out_zip, zip_sha, kind="hotfix")
     return {
         "ok": True,
         "hotfixId": hotfix_id,
@@ -184,6 +189,15 @@ def build_hotfix_zip(
 
 
 def run_self_test() -> int:
+    # This fixture exercises the delta writer only. test_route_receipt also
+    # runs the public entry point with real sealed and tampered distributions.
+    from unittest.mock import patch
+    with patch.object(package, "check_dist", side_effect=lambda d: (load_meta(d / "release-meta.json"), {})), \
+            patch.object(route_receipt, "archive"):
+        return _self_test_delta()
+
+
+def _self_test_delta() -> int:
     with tempfile.TemporaryDirectory(prefix="wg-hotfix-selftest-") as td:
         root = pathlib.Path(td)
         dist = root / "dist"
@@ -269,7 +283,7 @@ def main() -> int:
 
     if args.save_baseline:
         src = args.dist / "release-meta.json"
-        load_meta(src)
+        package.check_dist(args.dist)
         args.save_baseline.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, args.save_baseline)
         print(f"BASELINE_SAVED -> {args.save_baseline} (sha256={sha256_file(args.save_baseline)[:16]})")

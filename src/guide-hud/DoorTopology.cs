@@ -37,7 +37,7 @@ static class DoorTopology {
  public static WorldDoor Resolve(DoorSource door,JsonElement sample){
   var state="unknown";
   if(door.staticBarrier)state="closed";
-  else if(sample.TryGetProperty("flags",out var f)&&f.TryGetProperty(door.openFlag,out var v)&&v.ValueKind is JsonValueKind.True or JsonValueKind.False)state=v.GetBoolean()?"open":"closed";
+  else if(SampleFlags.TryGetFlagBool(sample,door.openFlag,out var v))state=v?"open":"closed";
   return new(door.id,door.map,door.position,door.yaw,door.halfWidth,door.height,state,door.rotation,door.halfDepth);
  }
  public static void Tests(){

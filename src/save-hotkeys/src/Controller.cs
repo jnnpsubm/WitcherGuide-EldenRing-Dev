@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace EldenSaveHotkeys;
 sealed class Controller {
  public static string Guide=>Path.GetFullPath(Path.Combine(Program.Root,"../elden-guide-lab"));
- public static string SavePath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"EldenRing/00000000000000000/ER0000.sl2");
+ public static string SavePath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"EldenRing/YOUR_STEAM64_ID/ER0000.sl2");
  readonly Store store=new(Path.Combine(Program.Root,"snapshots"),SavePath,Guide);
  readonly Action<string> notify;
  public Controller(Action<string> notify){this.notify=notify;}
@@ -36,6 +36,19 @@ sealed class Controller {
   var guide=await GuideSnapshot();RequireSameCharacter(before,g.Inspect());var automatic=new Store(Path.Combine(Program.Root,"auto-snapshots","slot-"+before.slot),SavePath,Guide,true);
   var snapshot=automatic.Create(data,before.slot,true,guide);Store.WriteDurable(Path.Combine(automatic.Folder(snapshot.id),"trigger.json"),JsonSerializer.SerializeToUtf8Bytes(new{reasons,character=AutoArchive.SafeCharacter(data,before.slot),observedPid=before.pid,slot=before.slot}));
   Log("automatic_save_completed",new{snapshot,reasons,folder=automatic.Folder(snapshot.id)});
+  try{var removed=AutoRetention.Prune(Path.Combine(Program.Root,"auto-snapshots"));if(removed>0)Log("automatic_retention",new{limit=AutoRetention.Limit,removed});}catch(Exception e){Log("automatic_retention_deferred",new{error=e.Message});}
+ }
+ // v0.2.37 (ticket 20261225-215720-0e3f8b42): auto-save triggered once per completed HUD guide step instead of noisy kill/pickup polling.
+ public async Task SaveGuideStep(int expectedSlot,AutoReason[] reasons){
+  if(expectedSlot<0||reasons.Length==0)throw new Exception("无效的步骤存档请求");
+  using var g=new Game(true);var before=g.Inspect();
+  if(!before.loaded||before.hp<=0||before.slot!=expectedSlot)throw new Exception("角色未加载、已死亡或槽位已切换，本次未生成步骤快照");
+  var stamp=File.GetLastWriteTimeUtc(SavePath);g.Save();var data=await Settled(g,stamp);var after=g.Inspect();
+  if(after.pid!=before.pid||after.slot!=before.slot||!after.loaded||after.hp<=0)throw new Exception("角色切换或死亡，本次未生成步骤快照");
+  var guide=await GuideSnapshot();RequireSameCharacter(before,g.Inspect());var automatic=new Store(Path.Combine(Program.Root,"auto-snapshots","slot-"+before.slot),SavePath,Guide,true);
+  var snapshot=automatic.Create(data,before.slot,true,guide);
+  Store.WriteDurable(Path.Combine(automatic.Folder(snapshot.id),"trigger.json"),JsonSerializer.SerializeToUtf8Bytes(new{kind="guide_step",reasons,character=AutoArchive.SafeCharacter(data,before.slot),observedPid=before.pid,slot=before.slot}));
+  Log("guide_step_save_completed",new{snapshot,reasons,folder=automatic.Folder(snapshot.id)});
   try{var removed=AutoRetention.Prune(Path.Combine(Program.Root,"auto-snapshots"));if(removed>0)Log("automatic_retention",new{limit=AutoRetention.Limit,removed});}catch(Exception e){Log("automatic_retention_deferred",new{error=e.Message});}
  }
  // Claude 2026-10-20 (Xiannan): F11 window "save current character with a note" for test reloads. Same native save path as the

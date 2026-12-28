@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 namespace EldenSaveHotkeys;
 static class AutoRetention {
- public const int Limit=1024;
+ public const int Limit=4096;
  static bool HasLink(string directory){
   if((File.GetAttributes(directory)&FileAttributes.ReparsePoint)!=0)return true;
   foreach(var p in Directory.EnumerateFileSystemEntries(directory)){
