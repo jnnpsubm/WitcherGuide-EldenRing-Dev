@@ -60,11 +60,15 @@
 - **Co-existing with other mods**: copy the `[[natives]]` entry from `gracetrail.me3` into your existing `.me3` profile (adjusting `path`).
 - When the game loads, `elden_ground_guide.dll` automatically launches sibling `app/hud-bin/GuideTestHud.exe` (or run `app/hud-bin/GuideTestHud.exe` manually).
 
-### What's New in `v0.3.0-alpha`
-- Includes all 9 feedback fixes from `2026-12-26` (8) and `2026-12-27` (1): 6 local step-order fixes (`5c2dd069`, `da54f154`, `ad0ba09d`, `bb5e2ebc`, `255ed08e`, `10c2a234`), 1 loopy `field_walk` disabled (`be07860a`, `180.57m -> 82.29m`), 1 Furnace Golem live-tracked target (`011cb7e2`, `2246420300`), and 1 goal-scoped `m21_00` crate-hop exclusion (`91ee2da5`, `21007380`, `maxDrop 0.96m -> 0.21m`).
-- Full protected regression gate `20261227T194918Z`: `17/17 ALL PASSED`; `GraceTrail-0.3.0-alpha-Core.zip` zero-script static audit passed and VirusTotal `0/67`.
-- Conditional `DOTNET_ROOT` guard in `hud_launcher.rs` & `launch_detached_hud.py` so zero-bundled-runtime launches cleanly use system `.NET 10 Desktop Runtime`.
-- Packaged required `app/ground-guide/ngp-randomizer/{collectibles-classified,conversion-rules}.json`.
+### What's New (`v0.2.35-alpha` → `v0.3.0-alpha`, Cumulative Since `v0.2.34-alpha`)
+- **Brand, Architecture & Split Release:** Rebranded to **GraceTrail**; in-process Rust named-pipe telemetry (`memory_telemetry.rs`, replacing standalone `MemoryProbe.exe`); optional offline **NG+ loot randomizer & scaling** (`er-ngp-randomizer` + required `ngp-randomizer/*.json`); **zero-script, zero-auto-download split package** (VT **`0/67`**) with conditional `DOTNET_ROOT` guard.
+- **`69` Cumulative Ticket Fixes (`v0.2.35` → `v0.3.0`):**
+  - **`v0.3.0-alpha` (9 tickets, pending live acceptance):** `5c2dd069`, `da54f154`, `ad0ba09d`, `be07860a` (`-54.4%`), `bb5e2ebc`, `011cb7e2` (Furnace Golem `2246420300` live tracking), `255ed08e`, `10c2a234`, `91ee2da5` (`m21_00` `21007380` crate-hop exclusion).
+  - **`v0.2.38-alpha` (2 tickets + extras):** `fe281ba0` (Shadow Keep brick-seam guard), `adac32de` (sluice-gate `42021603`), `igon-bayle` summon sign, `Ctrl+J / Ctrl+K` HUD hover/reorder shortcuts.
+  - **`v0.2.37-alpha` (Snowfield/Haligtree + 7 tickets + playback):** D2/D5 & `m30_17` locks, `ad3-tower`, Castle Sol Death Rite Bird, `65200` move, Haligtree `af9-crystal-loft` rollback, Farum Azula `01715124`/`20119c7c`/`939e93ce` (`-36%`), Ashen Capital `b666c23c`/`d4053fdc`, DLC `74200` (`cae05ee9`), `nearby-entities.json`, `Ctrl+X` playback, `simulateNg`, secondary-monitor exit fix, `honesty-and-deploy-guards`.
+  - **`v0.2.36-alpha` (32 tickets + 1 deferred):** Mountaintops 13+32 reorder, Borealis marker, forge grace `76510`, Snowfield reorder keeping Night's Cavalry, 3 verbatim `m32_11` `field_walk` links, 4 marker coords, Mohgwyn 5 tickets (`215729-877d323c` deferred), Haligtree `af3-plaza`, Dung Eater delayed until after Malenia, checkbox-only skip + cascade warning + auto-prune (`58f1201c`).
+  - **`v0.2.35-alpha` (19 tickets):** Leyndell East Gate 8-step move (`c5b391ea`), `11007170` blocker, `11007660` balcony shortcut (`-45.7%`), stale-route clear on `navmesh_disconnected` (`d08631d2`), Hermit Merchant NG+ filter (`db66e6f7`), grace `76300` handoff, `76521` reorder, multi-segment lookahead map overlay.
+- Full item-by-item changelog: **[CHANGELOG.md](CHANGELOG.md)** and the **[`v0.3.0-alpha` Release](https://github.com/jnnpsubm/WitcherGuide-EldenRing-Dev/releases/tag/v0.3.0-alpha)**.
 
 ---
 
